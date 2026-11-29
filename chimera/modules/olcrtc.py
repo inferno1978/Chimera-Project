@@ -2,26 +2,47 @@
 chimera/modules/olcrtc.py
 ───────────────────────────────────────────────────────────────────────────────
 olcRTC — туннель TCP-over-WebRTC, маскирующий трафик под видеозвонок
-в разрешённых «белым списком» сервисах (WB Stream / Jitsi / Телемост).
+в разрешённых «белым списком» сервисах.
 
-Архитектура (полная переработка):
-  • olcrtc — сам туннель (github.com/openlibrecommunity/olcrtc, master)
-  • olcrtc-manager — веб-панель + API + supervisor (github.com/BigDaddy3334/olcrtc-manager-panel, main)
-  • Manager сам запускает/управляет olcrtc процессами
-  • Веб-панель на https://SERVER_IP:8888/admin (self-signed TLS)
-  • API: /api/state, /api/logs
-  • OlcBox URI для клиента
+v2.0 — слияние функций трёх репо (Wave 7):
+
+  • CORE — ghostlane-project/olcrtc (ветка proofkit, v0.15.x): тот же
+    живой форк, из которого собирает olcRTC-sidecar панель lucx-ui.
+    Провайдеры: WB Stream, Jitsi, Телемост, SaluteJazz (Сбер),
+    VK Calls, МТС Линк (+ max/none — только CLI, панель их не
+    принимает). Wire-формат OLC2 + OLVC v5.
+  • ПАНЕЛЬ — AlexeyLCP/lucx-ui (GPL-3.0 + PolyForm-NC поверх;
+    см. лицензию перед коммерческим использованием): живой форк
+    3x-ui с нативным протоколом-инбаундом «olcrtc». Панель сама
+    супервизит olcrtc-сайдкары (бинарник бандлится из того же форка
+    в /usr/local/x-ui/bin/olcrtc-linux-<arch>), сама отдаёт
+    подписки с olcrtc://-ссылками, квоты и трафик-статистику.
+    Заменяет мёртвый BigDaddy3334/olcrtc-manager-panel (заморожен
+    14.06.2026) один-к-одному: supervisor + sub-сервер + веб-UI.
+  • КОНТРАКТЫ КЛИЕНТОВ — из ghostlane (Kotlin MP клиент) и доков
+    форка: URI v1 (olcrtc://<Provider>?<Transport><payload>@<Room>#<Key>$<MIMO>)
+    и подписки sub v1 (#name/#update/#refresh + olcrtc:// строки +
+    per-server ##used/##available/##ip) — Химера генерирует оба.
+
+Архитектура:
+  • Химера = оркестратор: ставит core + панель, управляет туннелями
+    (olcrtc-инбаундами) и клиентами через REST API панели
+    (Bearer-токен, /panel/api/*).
+  • Одна location = один olcrtc-инбаунд = одна комната = один
+    сайдкар-процесс olcrtc (менеджер панели сам его гарантирует).
 
 Структура на диске:
-  /usr/local/bin/olcrtc                  — туннель (собран из исходников)
-  /usr/local/bin/olcrtc-manager          — панель (собрана из исходников)
-  /etc/olcrtc-manager/config.json        — конфиг manager (JSON, не YAML)
-  /etc/olcrtc-manager/panel.env          — basic auth для панели
-  /etc/olcrtc-manager/tls.crt            — self-signed TLS сертификат
-  /etc/olcrtc-manager/tls.key            — TLS ключ
-  /var/lib/olcrtc/data/                  — runtime данные olcrtc
-  /etc/systemd/system/olcrtc-manager.service — systemd unit
-  /var/lib/xray-installer/olcrtc.json    — состояние модуля
+  /usr/local/bin/olcrtc                        — core (собран из форка)
+  /usr/local/x-ui/                             — панель lucx-ui
+  /usr/local/x-ui/bin/olcrtc-linux-<arch>      — sidecar-core панели (из того же форка)
+  /etc/x-ui/install-result.env                 — креды/порт/токен установки (mode 600)
+  /etc/x-ui/x-ui.db                            — БД панели (sqlite)
+  /var/lib/xray-installer/olcrtc.json          — состояние модуля
+  /var/lib/olcrtc/sub/<sub_id>.txt             — экспорт подписки sub v1
+
+Легаси (до миграции, живёт пока не мигрировано):
+  /etc/olcrtc-manager/                          — старый BigDaddy-manager
+  /etc/systemd/system/olcrtc-manager.service
 
 Точка входа из _core.py:
     from chimera.modules.olcrtc import do_olcrtc_menu
@@ -29,13 +50,11 @@ olcRTC — туннель TCP-over-WebRTC, маскирующий трафик �
 """
 from __future__ import annotations
 
-import getpass
-import hashlib
-import hmac
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,7 +63,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-# ── Цвета ───────────────────────────────────────────────────────────────────────
+# ── Цвета/лог/боксы — общие хелперы Химеры ───────────────────────────────────
 def _detect_colors() -> dict:
     _light = os.environ.get("VLESS_THEME", "").lower() == "light"
     if sys.stdout.isatty():
@@ -61,6 +80,7 @@ def _detect_colors() -> dict:
         )
     return {k: '' for k in ('RED', 'GREEN', 'YELLOW', 'CYAN', 'BLUE', 'BOLD', 'DIM', 'WHITE', 'NC')}
 
+
 _C = _detect_colors()
 RED    = _C['RED']
 GREEN  = _C['GREEN']
@@ -75,24 +95,24 @@ NC     = _C['NC']
 # ── Логирование ────────────────────────────────────────────────────────────────
 _LOG_FILE = Path("/var/log/chimera.log")
 
+
 def _log(level: str, msg: str) -> None:
     try:
         _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _LOG_FILE.open("a") as f:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             clean = re.sub(r'\033\[[0-9;]*m', '', msg)
-            f.write(f"[{ts}] [{OLCRTC_TAG}] [{level}] {clean}\n")
+            f.write(f"[{ts}] [OLCRTC] [{level}] {clean}\n")
     except Exception:
         pass
 
-OLCRTC_TAG = "OLCRTC"
 
 def _info(msg: str)    -> None: print(f"{CYAN}[INFO]{NC}  {msg}");  _log("INFO",    msg)
 def _success(msg: str) -> None: print(f"{GREEN}[OK]{NC}    {msg}"); _log("SUCCESS", msg)
 def _warn(msg: str)    -> None: print(f"{YELLOW}[WARN]{NC}  {msg}"); _log("WARN",    msg)
 def _error(msg: str)   -> None: print(f"{RED}[ERROR]{NC} {msg}");   _log("ERROR",   msg)
 
-# ── Вспомогательные ───────────────────────────────────────────────────────────
+
 def _run(cmd: list, capture: bool = False, check: bool = False,
          quiet: bool = False, timeout: int | None = None,
          env: dict | None = None, cwd: str | None = None,
@@ -117,6 +137,7 @@ def _run(cmd: list, capture: bool = False, check: bool = False,
     except Exception as e:
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=str(e))
 
+
 from chimera.modules.box_renderer import (
     _box_top, _box_bottom, _box_sep, _box_row, _box_item, _box_back,
 )
@@ -124,46 +145,68 @@ from chimera.modules.box_renderer import (
 # =============================================================================
 #  КОНСТАНТЫ
 # =============================================================================
-# Репозитории.
-OLCRTC_REPO          = "https://github.com/openlibrecommunity/olcrtc"
-OLCRTC_MANAGER_REPO  = "https://github.com/BigDaddy3334/olcrtc-manager-panel"
-OLCRTC_BRANCH        = "master"
-OLCRTC_MANAGER_BRANCH = "main"
+# CORE: живой форк (бывш. апстрим openlibrecommunity/olcrtc архивирован).
+OLCRTC_REPO   = "https://github.com/ghostlane-project/olcrtc"
+OLCRTC_BRANCH = "proofkit"      # v0.15.x, OLC2/OLVC v5
 
-# Бинарники.
-OLC_BIN       = Path("/usr/local/bin/olcrtc")
-OLC_MGR_BIN   = Path("/usr/local/bin/olcrtc-manager")
+# ПАНЕЛЬ: lucx-ui (форк 3x-ui, протокол-инбаунд «olcrtc»).
+LUCX_REPO      = "AlexeyLCP/lucx-ui"
+LUCX_BRANCH    = "main"
+_LUCX_SC_DIST  = "https://codeload.sourcecraft.tech/alexeylcp/lucx-ui/tarball/refs/heads/dist"
+
+# install.sh панели: прямой GitHub raw + зеркала (как у geo_mirrors.py).
+LUCX_INSTALL_SH_URLS = [
+    f"https://raw.githubusercontent.com/{LUCX_REPO}/{LUCX_BRANCH}/install.sh",
+    f"https://gh-proxy.com/https://raw.githubusercontent.com/{LUCX_REPO}/{LUCX_BRANCH}/install.sh",
+    f"https://gh.llkk.cc/https://raw.githubusercontent.com/{LUCX_REPO}/{LUCX_BRANCH}/install.sh",
+    f"https://ghps.cc/https://raw.githubusercontent.com/{LUCX_REPO}/{LUCX_BRANCH}/install.sh",
+]
+
+# Бинарники/пути.
+OLC_BIN          = Path("/usr/local/bin/olcrtc")          # core (CLI/экспорт/gen)
+PANEL_DIR        = Path("/usr/local/x-ui")               # lucx-ui
+PANEL_BIN        = PANEL_DIR / "x-ui"
+PANEL_RESULT_ENV = Path("/etc/x-ui/install-result.env")   # креды установки
+PANEL_SERVICE    = "x-ui"
 
 # Go toolchain.
-OLC_GO_DIR    = Path("/usr/local/go")
+OLC_GO_DIR = Path("/usr/local/go")
 
-# Manager panel файлы.
+# Легаси BigDaddy-manager (для миграции/чистки).
 MGR_ETC_DIR   = Path("/etc/olcrtc-manager")
 MGR_CONFIG    = MGR_ETC_DIR / "config.json"
-MGR_PANEL_ENV = MGR_ETC_DIR / "panel.env"
 MGR_TLS_CRT   = MGR_ETC_DIR / "tls.crt"
 MGR_TLS_KEY   = MGR_ETC_DIR / "tls.key"
-MGR_DATA_DIR  = Path("/var/lib/olcrtc/data")
-MGR_UNIT_FILE = Path("/etc/systemd/system/olcrtc-manager.service")
+
+# Легаси-юниты (чистятся при установке/миграции).
+_OLD_UNIT_FILE         = Path("/etc/systemd/system/olcrtc.service")
+_OLD_TEMPLATE_FILE     = Path("/etc/systemd/system/olcrtc@.service")
+_OLD_MANAGER_UNIT_FILE = Path("/etc/systemd/system/olcrtc-manager.service")
 
 # Состояние модуля.
 OLC_STATE_FILE = Path("/var/lib/xray-installer/olcrtc.json")
 
-# Порт manager панели (из гайда).
+# Порт подписочного сервера панели (наследие BigDaddy: sub жил на 8888).
 MGR_PORT = 8888
+SUB_PATH_DEFAULT = "/sub/"
 
-# Service tag для port_registry.
-_OLCRTC_MANAGER_SERVICE_TAG = "olcrtc_manager"
+# Service tags для port_registry.
+_OLCRTC_MANAGER_SERVICE_TAG = "olcrtc_manager"   # sub-сервер (легаси-имя)
+_OLCRTC_PANEL_SERVICE_TAG   = "olcrtc_panel"    # веб-панель
 
 # ── Парольная защита скрытого меню (через access_control.py) ──────────────────
-# Master-пароль (админ) + OTP (одноразовый для пользователя).
 OLCRTC_HASH_FILE = Path("/var/lib/xray-installer/olcrtc_access.hash")
 
-# Carriers / Transports.
+# Carriers — все, что принимает панель (OlcrtcConfig.Validate) и живой форк.
+# Матрица provider×transport — как в lucx-ui (olcrtcTransportOK), она же
+# согласована с docs/settings.ru.md форка.
 CARRIERS = {
-    "1": ("wbstream",  "WB Stream", "комнату нужно создать вручную на stream.wb.ru"),
-    "2": ("jitsi",     "Jitsi",     "комната придумывается на лету — полная автоматизация"),
-    "3": ("telemost",  "Телемост",  "комнату нужно создать вручную на telemost.yandex.ru"),
+    "1": ("wbstream",  "WB Stream",    "комнату создать на stream.wb.ru; гост-токен не возит datachannel → vp8/sei/video"),
+    "2": ("jitsi",     "Jitsi",       "комната генерируется на лету — полная автоматизация; все 4 транспорта"),
+    "3": ("telemost",  "Телемост",    "комната на telemost.yandex.ru; стабилен vp8channel"),
+    "4": ("salutejazz", "SaluteJazz", "SFU Сбера за TURN; только datachannel; комнату умеет генерить сам olcrtc (mode: gen)"),
+    "5": ("vkcalls",   "VK Calls",    "звонок создать в приложении/вебе VK; SFU не мостит data-каналы → vp8/video"),
+    "6": ("mtslink",   "МТС Линк",    "постоянная встреча в кабинете MTS Link; SFU пересылает только VP9/H264 → vp8channel"),
 }
 TRANSPORTS = {
     "1": ("datachannel",  "максимум скорости, минимум маскировки под видео"),
@@ -171,184 +214,122 @@ TRANSPORTS = {
     "3": ("seichannel",   "маскировка под видео H264/SEI, ниже скорость"),
     "4": ("videochannel", "полноценные видео-кадры (QR), самый медленный, лучшая маскировка"),
 }
+# Разрешённые транспорты на провайдера — СТРОГАЯ E2E-матрица форка
+# (docs/settings.ru.md): она же и то, что реально работает; панель
+# (olcrtcTransportOK) местами лаксовее (напр. vkcalls+video) — TUI
+# предлагает только проверенное.
+SUPPORTED_TRANSPORTS = {
+    "wbstream":   {"2", "3", "4"},   # data — только с auth.token, не возим
+    "jitsi":      {"1", "2", "3", "4"},
+    "telemost":   {"2", "4"},
+    "salutejazz": {"1"},             # SFU Сбера: data-каналы комнаты
+    "vkcalls":    {"2"},              # SFU VK: единственный публикуемый видеослой
+    "mtslink":    {"2"},              # SFU МТС: только VP9/H264 → vp8channel
+}
 ROOM_CREATE_URL = {
-    "telemost": "https://telemost.yandex.ru/",
-    "wbstream": "https://stream.wb.ru/",
+    "telemost":   "https://telemost.yandex.ru/",
+    "wbstream":   "https://stream.wb.ru/",
+    "salutejazz": "https://salutejazz.ru/",
+    "vkcalls":    "https://vk.com/calls (создать звонок) → https://vk.ru/call/join/<id>",
+    "mtslink":    "https://my.mts-link.ru/ (кабинет, постоянная встреча)",
 }
 
-# Transport payload defaults — пресеты по умолчанию.
-# Пользователь может выбрать пресет в TUI — они отличаются fps/batch.
+# Transport payload defaults — по докам uri.ru.md форка (ключи = YAML-поля).
+TRANSPORT_PAYLOADS = {
+    "datachannel": {},
+    "vp8channel":  {"vp8-fps": "30", "vp8-batch": "64"},
+    "seichannel":  {"fps": "30", "batch": "64", "frag": "900", "ack-ms": "2000"},
+    "videochannel": {"video-w": "1080", "video-h": "1080", "video-fps": "30", "video-codec": "qrcode"},
+}
+# Пресеты по умолчанию (TUI-выбор, как было для vp8).
 TRANSPORT_PAYLOAD_PRESETS = {
     "vp8channel": {
-        "1": ("Стандарт",     {"vp8-fps": "30", "vp8-batch": "64"},   "30 fps, batch 64 - баланс"),
-        "2": ("Быстрый",      {"vp8-fps": "60", "vp8-batch": "128"},  "60 fps, batch 128 - выше скорость, больше CPU"),
-        "3": ("Максимум",     {"vp8-fps": "60", "vp8-batch": "256"},  "60 fps, batch 256 - макс. скорость, высокий CPU"),
-        "4": ("Лёгкий",       {"vp8-fps": "15", "vp8-batch": "32"},   "15 fps, batch 32 - ниже скорость, меньше CPU"),
+        "1": ("Стандарт", {"vp8-fps": "30", "vp8-batch": "64"},   "30 fps, batch 64 - баланс"),
+        "2": ("Быстрый",   {"vp8-fps": "60", "vp8-batch": "128"},  "60 fps, batch 128 - выше скорость, больше CPU"),
+        "3": ("Максимум", {"vp8-fps": "60", "vp8-batch": "256"},  "60 fps, batch 256 - макс. скорость, высокий CPU"),
+        "4": ("Лёгкий",    {"vp8-fps": "15", "vp8-batch": "32"},   "15 fps, batch 32 - ниже скорость, меньше CPU"),
     },
 }
-# Дефолтный пресет (используется если пользователь не выбирал).
-TRANSPORT_PAYLOADS = {
-    "vp8channel": {"vp8-fps": "30", "vp8-batch": "64"},
-}
+
+# Подписка sub v1 (контракт ghostlane/доки форка): refresh-интервал.
+SUB_REFRESH_DEFAULT = "10m"
+# Куда пишем экспорт sub v1.
+SUB_EXPORT_DIR = Path("/var/lib/olcrtc/sub")
 
 
 # =============================================================================
 #  СОСТОЯНИЕ
 # =============================================================================
-def _sync_state_from_config(st: dict) -> dict:
-    """Синхронизирует state с реальным config.json manager'а.
-    
-    Проблема: state (olcrtc.json) и config.json могут рассинхронизироваться,
-    если пользователь редактировал config.json вручную или через веб-панель
-    manager'а. TUI должен показывать актуальное состояние.
-    
-    Что делает:
-    1. Читает /etc/olcrtc-manager/config.json
-    2. Извлекает locations из ВСЕХ clients[] (не только clients[0])
-    3. Сравнивает с state.config.locations
-    4. Если отличаются — обновляет state (и сохраняет)
-    5. Также читает panel.env для актуальных кредов
-    6. Сохраняет mgr_clients в state для последующего восстановления
-       при _generate_config_json (чтобы не потерять clients, созданные
-       через веб-панель)
-    
-    Returns:
-      Обновлённый state dict.
+def _default_state() -> dict:
+    return {
+        "installed": False,          # core собран
+        "core_commit": "",
+        "built_at": "",
+        "panel": {                    # lucx-ui
+            "installed": False,
+            "url": "",
+            "port": 0,
+            "base_path": "",
+            "username": "",
+            "password": "",
+            "api_token": "",
+            "sub": {"enabled": False, "port": MGR_PORT, "path": SUB_PATH_DEFAULT, "tls": False},
+        },
+        "locations": [],              # кэш olcrtc-инбаундов
+        "clients": [],                # кэш клиентов панели
+        "migrated_from_manager": False,
+    }
+
+
+def _migrate_old_state(st: dict) -> dict:
+    """Старый формат (BigDaddy-manager) → v2.0.
+
+    Старое: {installed, manager_installed, commit, manager_commit,
+             built_at, config: {panel_url, admin_user, admin_pass,
+             public_ip, locations[]}}
+    Новое:  {installed, core_commit, panel{...}, locations[] (кэш)}.
+    Локации не переносим в живые инбаунды автоматически — это делает
+    _flow_migrate() по команде (мог измениться room/key).
     """
-    if not MGR_CONFIG.exists():
+    if isinstance(st.get("panel"), dict):
         return st
-    
-    try:
-        mgr_cfg = json.loads(MGR_CONFIG.read_text())
-    except Exception:
-        return st
-    
-    clients = mgr_cfg.get("clients", [])
-    if not clients:
-        return st
-    
-    # Читаем locations из ВСЕХ clients, не только clients[0].
-    # Каждая location помечается своим client_id, чтобы потом
-    # _generate_config_json мог распределить их обратно.
-    mgr_locations = []
-    mgr_clients_meta = []  # сохраняем метаданные clients для восстановления
-    for client in clients:
-        client_id = client.get("client-id", "wb")
-        client_refresh = client.get("refresh", "5m")
-        client_quota = client.get("quota", {}).get("used_bytes", 0)
-        mgr_clients_meta.append({
-            "client-id": client_id,
-            "refresh": client_refresh,
-            "quota_used_bytes": client_quota,
-        })
-        for loc in client.get("locations", []):
-            transport_type = loc.get("transport", {}).get("type", "vp8channel")
-            payload = loc.get("transport", {}).get("payload", {})
-            room_id = loc.get("endpoint", {}).get("room_id", "")
-            key = loc.get("endpoint", {}).get("key", "")
-            carrier = loc.get("carrier", "")
-            name = loc.get("name", "")
-            olcbox_uri = _generate_olcbox_uri(carrier, transport_type, room_id, key, name)
-            mgr_locations.append({
-                "name": name,
-                "client_id": client_id,  # важно: какому client принадлежит
-                "carrier": carrier,
-                "transport": transport_type,
-                "room_id": room_id,
-                "key": key,
-                "payload": payload,
-                "olcbox_uri": olcbox_uri,
-            })
-    
-    cfg = st.get("config", {})
-    old_locations = cfg.get("locations", [])
-    
-    # Сравниваем — если locations отличаются, обновляем state.
-    def _loc_sig(locs):
-        return sorted([(l.get("name", ""), l.get("room_id", ""),
-                        l.get("carrier", ""), l.get("client_id", "wb")) for l in locs])
-    
-    if _loc_sig(old_locations) != _loc_sig(mgr_locations):
-        _info("Синхронизирую state с config.json manager'а...")
-        cfg["locations"] = mgr_locations
-        # Сохраняем метаданные clients для _generate_config_json.
-        cfg["mgr_clients"] = mgr_clients_meta
-        # Читаем panel.env для кредов.
-        admin_user, admin_pass = _read_panel_env()
-        if admin_user:
-            cfg["admin_user"] = admin_user
-        if admin_pass:
-            cfg["admin_pass"] = admin_pass
-        # Panel URL.
-        public_ip = cfg.get("public_ip", "")
-        if not public_ip:
-            public_ip = _get_public_ip()
-            cfg["public_ip"] = public_ip
-        cfg["panel_url"] = f"https://{public_ip or 'SERVER_IP'}:{MGR_PORT}/admin"
-        st["config"] = cfg
-        _save_state(st)
-        _success(f"State синхронизирован ({len(mgr_locations)} location(s) в {len(clients)} client(s))")
-    
-    return st
-
-
-def _read_panel_env() -> tuple:
-    """Читает (admin_user, admin_pass) из panel.env. Возвращает ("", "") если файла нет."""
-    if not MGR_PANEL_ENV.exists():
-        return ("", "")
-    try:
-        user, pw = "", ""
-        for line in MGR_PANEL_ENV.read_text().splitlines():
-            if line.startswith("OLCRTC_MANAGER_USER="):
-                user = line.split("=", 1)[1].strip().strip("'\"")
-            elif line.startswith("OLCRTC_MANAGER_PASS="):
-                pw = line.split("=", 1)[1].strip().strip("'\"")
-        return (user, pw)
-    except Exception:
-        return ("", "")
+    old_cfg = st.pop("config", {}) or {}
+    old_locs = old_cfg.get("locations", [])
+    new = _default_state()
+    new["installed"] = bool(st.get("installed")) and OLC_BIN.exists()
+    new["core_commit"] = st.get("commit", "") or ""
+    new["built_at"] = st.get("built_at", "") or ""
+    if old_locs:
+        new["pending_legacy_locations"] = old_locs
+    return new
 
 
 def _load_state() -> dict:
     if OLC_STATE_FILE.exists():
         try:
             st = json.loads(OLC_STATE_FILE.read_text())
+            st = _migrate_old_state(st)
             st.setdefault("installed", False)
-            st.setdefault("manager_installed", False)
-            st.setdefault("commit", "")
-            st.setdefault("manager_commit", "")
+            st.setdefault("core_commit", "")
             st.setdefault("built_at", "")
-            st.setdefault("config", {})
-            # Миграция на multi-location формат.
-            # Старый формат: st["config"] = {carrier, transport, room_id, key, ...}
-            # Новый формат:  st["config"] = {panel_url, admin_user, admin_pass,
-            #                                 locations: [{name, carrier, transport, room_id, key, payload}]}
-            cfg = st.get("config", {})
-            if "locations" not in cfg and cfg.get("room_id"):
-                # Старый формат — мигрируем.
-                old_loc = {
-                    "name": cfg.get("location_name", "wb-vps"),
-                    "carrier": cfg.get("carrier", ""),
-                    "transport": cfg.get("transport", "vp8channel"),
-                    "room_id": cfg.get("room_id", ""),
-                    "key": cfg.get("key", ""),
-                    "payload": cfg.get("payload", TRANSPORT_PAYLOADS.get(cfg.get("transport", "vp8channel"), {})),
-                    "olcbox_uri": cfg.get("olcbox_uri", ""),
-                }
-                cfg["locations"] = [old_loc]
-                st["config"] = cfg
-            elif "locations" not in cfg:
-                cfg["locations"] = []
-                st["config"] = cfg
-            # Гарантируем что locations — список.
-            if not isinstance(st["config"].get("locations"), list):
-                st["config"]["locations"] = []
-            # Синхронизируем с config.json manager'а (если он есть).
-            st = _sync_state_from_config(st)
+            if not isinstance(st.get("panel"), dict):
+                st["panel"] = _default_state()["panel"]
+            st["panel"].setdefault("installed", False)
+            st["panel"].setdefault("url", "")
+            st["panel"].setdefault("port", 0)
+            st["panel"].setdefault("base_path", "")
+            st["panel"].setdefault("username", "")
+            st["panel"].setdefault("password", "")
+            st["panel"].setdefault("api_token", "")
+            st["panel"].setdefault("sub", {"enabled": False, "port": MGR_PORT,
+                                           "path": SUB_PATH_DEFAULT, "tls": False})
+            st.setdefault("locations", [])
+            st.setdefault("clients", [])
+            st.setdefault("migrated_from_manager", False)
             return st
         except Exception:
             pass
-    return {"installed": False, "manager_installed": False, "commit": "",
-            "manager_commit": "", "built_at": "", "config": {"locations": []}}
+    return _default_state()
 
 
 def _save_state(st: dict) -> None:
@@ -357,6 +338,11 @@ def _save_state(st: dict) -> None:
         OLC_STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2))
     except Exception as e:
         _warn(f"Не удалось сохранить состояние модуля: {e}")
+
+
+def _panel_cfg(st: dict | None = None) -> dict:
+    st = st if st is not None else _load_state()
+    return st.get("panel", _default_state()["panel"])
 
 
 # =============================================================================
@@ -385,7 +371,7 @@ def unlock_and_open_menu() -> None:
 
 
 # =============================================================================
-#  GO TOOLCHAIN (переиспользуется из старого кода)
+#  GO TOOLCHAIN
 # =============================================================================
 def _go_arch() -> str:
     r = _run(["uname", "-m"], capture=True, check=False)
@@ -411,7 +397,8 @@ def _go_installed_version() -> tuple | None:
 
 
 def _go_required_version() -> str:
-    """Минимальная версия Go — 1.26 (из гайда, golang:1.26-bookworm)."""
+    """Минимальная версия Go — 1.26 (go.mod форка требует 1.26.3;
+    GOTOOLCHAIN=auto при сборке сам доустановит точный тулчейн)."""
     return "1.26.0"
 
 
@@ -421,9 +408,14 @@ def _go_ok(required: str = "1.26.0") -> bool:
 
 
 def _http_get_text(url: str, timeout: int = 15) -> str | None:
+    """GET-запрос, возвращает текст ответа или None при любой ошибке.
+
+    User-Agent обязателен: api.github.com отклоняет запросы без UA (403).
+    """
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace").strip()
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
     except Exception:
         return None
 
@@ -453,34 +445,25 @@ def _find_go_binary() -> str | None:
     go = shutil.which("go")
     if go:
         return go
-    candidates = [
-        "/usr/local/go/bin/go",
-        "/usr/lib/go/bin/go",
-        "/snap/bin/go",
-    ]
-    for c in candidates:
+    for c in ["/usr/local/go/bin/go", "/usr/lib/go/bin/go", "/snap/bin/go"]:
         if Path(c).exists() and os.access(c, os.X_OK):
             return c
     return None
 
 
 # =============================================================================
-#  СБОРКА olcrtc и olcrtc-manager
+#  СБОРКА CORE (ghostlane-project/olcrtc, proofkit)
 # =============================================================================
 def _olcrtc_installed() -> bool:
     return OLC_BIN.exists() and os.access(OLC_BIN, os.X_OK)
 
 
-def _manager_installed() -> bool:
-    return OLC_MGR_BIN.exists() and os.access(OLC_MGR_BIN, os.X_OK)
-
-
 def _git_clone_or_pull(repo: str, dest: Path, branch: str = "master") -> bool:
     """Клонирует или обновляет репозиторий через git.
 
-    ПУНКТ 2: Если прямой git clone не удался (GitHub недоступен из РФ),
-    пробует через codeload.github.com (HTTP tarball) и известные
-    GitHub-зеркала (согласовано с geo_mirrors.py).
+    Если прямой git clone не удался (GitHub недоступен из РФ), пробует
+    codeload.github.com (HTTP tarball) и GitHub-прокси
+    (согласовано с geo_mirrors.py / olcrtc_mirrors.py).
     """
     if dest.exists() and (dest / ".git").exists():
         _info(f"Обновление {dest.name}...")
@@ -492,28 +475,19 @@ def _git_clone_or_pull(repo: str, dest: Path, branch: str = "master") -> bool:
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
 
-    # Попытка 1: прямой git clone.
     r = _run(["git", "clone", "--depth", "1", "--branch", branch,
               repo, str(dest)],
              capture=True, check=False, timeout=120)
     if r.returncode == 0:
         return True
 
-    _warn(f"Прямой clone не удался, пробую зеркала...")
+    _warn("Прямой clone не удался, пробую зеркала...")
 
-    # Попытка 2: codeload.github.com tarball (HTTP, не git).
-    # URL: https://codeload.github.com/<owner>/<repo>/tar.gz/refs/heads/<branch>
     repo_parts = repo.replace("https://github.com/", "").replace(".git", "").split("/")
     if len(repo_parts) == 2:
         owner, repo_name = repo_parts
         tarball_url = f"https://codeload.github.com/{owner}/{repo_name}/tar.gz/refs/heads/{branch}"
-        # Также пробуем через GitHub-прокси (согласовано с geo_mirrors.py).
-        mirror_prefixes = [
-            "",  # прямой codeload
-            "https://gh-proxy.com/",
-            "https://gh.llkk.cc/",
-            "https://ghps.cc/",
-        ]
+        mirror_prefixes = ["", "https://gh-proxy.com/", "https://gh.llkk.cc/", "https://ghps.cc/"]
         for prefix in mirror_prefixes:
             url = f"{prefix}{tarball_url}" if prefix else tarball_url
             _info(f"  Попытка: {url[:80]}...")
@@ -521,7 +495,6 @@ def _git_clone_or_pull(repo: str, dest: Path, branch: str = "master") -> bool:
             r = _run(["curl", "-fsSL", "-o", str(tmp_tar), url],
                      capture=True, check=False, timeout=60)
             if r.returncode == 0 and tmp_tar.exists() and tmp_tar.stat().st_size > 1000:
-                # Распаковка.
                 tmp_extract = Path("/tmp") / f"olcrtc_extract_{repo_name}"
                 shutil.rmtree(tmp_extract, ignore_errors=True)
                 tmp_extract.mkdir(parents=True, exist_ok=True)
@@ -530,7 +503,6 @@ def _git_clone_or_pull(repo: str, dest: Path, branch: str = "master") -> bool:
                          capture=True, check=False, timeout=30)
                 tmp_tar.unlink(missing_ok=True)
                 if r.returncode == 0:
-                    # Копируем в dest и инициализируем .git (для _get_commit_sha).
                     shutil.copytree(tmp_extract, dest, dirs_exist_ok=True)
                     shutil.rmtree(tmp_extract, ignore_errors=True)
                     _run(["git", "init"], capture=True, check=False,
@@ -547,13 +519,11 @@ def _git_clone_or_pull(repo: str, dest: Path, branch: str = "master") -> bool:
 
 
 def _go_mod_download(src_dir: Path) -> bool:
-    """Пытается скачать Go модули с фоллбэком через три прокси.
+    """go mod download с фоллбэком через три GOPROXY (proxy.golang.org →
+    goproxy.io → direct) — на VPS в РФ proxy.golang.org бывает недоступен.
 
-    ПУНКТ 1: На VPS в РФ proxy.golang.org может быть недоступен.
-    Пробуем три GOPROXY по очереди (как в гайде):
-      1. https://proxy.golang.org,direct
-      2. https://goproxy.io,direct
-      3. direct (без прокси, только VCS)
+    GOTOOLCHAIN=auto: go.mod форка требует Go 1.26.3 — при локальном
+    go 1.26.x тулчейн нужной версии скачается автоматически.
     """
     go = _find_go_binary()
     if not go:
@@ -562,10 +532,10 @@ def _go_mod_download(src_dir: Path) -> bool:
                   "https://goproxy.io,direct",
                   "direct"):
         _info(f"  go mod download (GOPROXY={proxy[:30]}...)...")
-        env = {**os.environ, "GOPROXY": proxy}
+        env = {**os.environ, "GOPROXY": proxy, "GOTOOLCHAIN": "auto"}
         r = subprocess.run([go, "mod", "download"], cwd=str(src_dir),
                            env=env, capture_output=True, text=True,
-                           timeout=180)
+                           timeout=300)
         if r.returncode == 0:
             return True
         _warn(f"  не удалось: {(r.stderr or '').strip()[:200]}")
@@ -575,29 +545,28 @@ def _go_mod_download(src_dir: Path) -> bool:
 def _go_build(src_dir: Path, output: Path, pkg_path: str = "./cmd/olcrtc") -> bool:
     """Собирает Go бинарник из src_dir, кладёт в output.
 
-    ПУНКТ 1: Сначала вызывает _go_mod_download() с GOPROXY-фоллбэком,
-    затем go build с системным GOPROXY (модули уже в кэше).
+    Сначала _go_mod_download() с GOPROXY-фоллбэком, затем go build
+    (CGO off, trimpath, GOTOOLCHAIN=auto — см. _go_mod_download).
     """
     go = _find_go_binary()
     if not go:
         _error("Go не найден — установите Go сначала")
         return False
 
-    # Сначала go mod download с фоллбэком через три прокси.
     if not _go_mod_download(src_dir):
         _error("Не удалось скачать Go модули ни через один прокси")
         return False
 
-    env = {**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": _go_arch()}
+    env = {**os.environ, "CGO_ENABLED": "0", "GOOS": "linux",
+           "GOARCH": _go_arch(), "GOTOOLCHAIN": "auto"}
     _info(f"Сборка {output.name} (это может занять несколько минут)...")
-
     r = subprocess.run(
         [go, "build", "-trimpath", "-ldflags", "-s -w",
          "-o", str(output), pkg_path],
         cwd=str(src_dir),
         env=env,
         capture_output=True, text=True,
-        timeout=900,  # 15 минут
+        timeout=900,
     )
     if r.returncode != 0 or not output.exists():
         _error(f"Сборка не удалась: {(r.stderr or '').strip()[:500]}")
@@ -607,38 +576,14 @@ def _go_build(src_dir: Path, output: Path, pkg_path: str = "./cmd/olcrtc") -> bo
 
 
 def _get_commit_sha(src_dir: Path) -> str:
-    """Возвращает короткий SHA коммита."""
     r = _run(["git", "rev-parse", "--short", "HEAD"],
              capture=True, check=False, timeout=10, cwd=str(src_dir))
     return r.stdout.strip()[:7] if r.returncode == 0 else "?"
 
 
-def _http_get_text(url: str, timeout: int = 15) -> str | None:
-    """GET-запрос, возвращает текст ответа или None при любой ошибке.
-
-    Лёгкий хелпер для GitHub API вызовов (без внешних зависимостей).
-    User-Agent обязателен: api.github.com отклоняет запросы без UA (403).
-    """
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return None
-
-
 def _olcrtc_fetch_commit_sha() -> str:
-    """Короткий SHA HEAD ветки olcrtc через GitHub API.
-
-    Зачем API вместо `git rev-parse` (миграция Wave 6, Variant A — см.
-    olcrtc_packages.py / olcrtc_mirrors.py): при скачивании исходников
-    через HTTP-tarball зеркала .git/ отсутствует, а эмуляция
-    `git init + commit` записывала в state file SHA свежесозданного
-    коммита вместо настоящего upstream SHA.
-
-    Возвращает sha[:7]. При любой ошибке (сеть / не-JSON / нет поля
-    sha) — "?": state сохраняется, установка не падает.
-    """
+    """Короткий SHA HEAD ветки proofkit через GitHub API (Variant A:
+    при tarball-зеркале .git/ нет, эмуляция git init давала мусорный SHA)."""
     from chimera.modules.olcrtc_mirrors import get_olcrtc_commits_api_url
     text = _http_get_text(get_olcrtc_commits_api_url())
     if not text:
@@ -652,60 +597,734 @@ def _olcrtc_fetch_commit_sha() -> str:
 
 
 def _olcrtc_commit(src_dir: Path | None = None) -> str:
-    """Commit SHA olcrtc для state file — канонический путь.
-
-    Делегирует к _olcrtc_fetch_commit_sha() (GitHub API вместо
-    `git rev-parse --short HEAD`). Если API недоступен ("?") и передан
-    src_dir с локальным git-репозиторием — fallback на локальный SHA
-    (осмыслен при прямом git clone: там rev-parse даёт настоящий
-    upstream SHA).
-    """
     sha = _olcrtc_fetch_commit_sha()
     if sha == "?" and src_dir is not None:
         return _get_commit_sha(src_dir)
     return sha
 
 
-def _install_or_update() -> bool:
-    """Полная установка/обновление: Go → olcrtc → olcrtc-manager.
+# =============================================================================
+#  ПАНЕЛЬ lucx-ui: установка / обновление / удаление
+# =============================================================================
+def _panel_installed() -> bool:
+    return PANEL_BIN.exists() and os.access(PANEL_BIN, os.X_OK)
+
+
+def _panel_service_active() -> bool:
+    r = _run(["systemctl", "is-active", PANEL_SERVICE],
+             capture=True, check=False, timeout=10)
+    return (r.stdout or "").strip() == "active"
+
+
+def _panel_wait_api(timeout_s: int = 60) -> bool:
+    """Ждём, пока панель поднимется и ответит на API."""
+    for _ in range(timeout_s // 3):
+        if _panel_api("GET", "/panel/api/inbounds/list") is not None:
+            return True
+        time.sleep(3)
+    return False
+
+
+def _read_install_result_env() -> dict:
+    """Парсит /etc/x-ui/install-result.env (shell-quoted значения).
+
+    Возвращает dict с ключами XUI_USERNAME, XUI_PASSWORD, XUI_PANEL_PORT,
+    XUI_WEB_BASE_PATH, XUI_ACCESS_URL, XUI_API_TOKEN (или пустыми).
+    """
+    out = {}
+    if not PANEL_RESULT_ENV.exists():
+        return out
+    try:
+        for line in PANEL_RESULT_ENV.read_text().splitlines():
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            val = val.strip()
+            try:
+                parsed = shlex.split(val)
+                val = parsed[0] if parsed else ""
+            except Exception:
+                val = val.strip("'\"")
+            out[key] = val
+    except Exception:
+        pass
+    return out
+
+
+def _panel_cli_token() -> str:
+    """API-токен через CLI: `x-ui setting -getApiToken`.
+
+    На панели без токенов — создаёт «install»-токен (admin).
+    На панели с токенами — РОТИРУЕТ «cli-fallback» (старый невалиден).
+    """
+    r = _run([str(PANEL_BIN), "setting", "-getApiToken"],
+             capture=True, check=False, timeout=30)
+    text = (r.stdout or "") + (r.stderr or "")
+    m = re.search(r"apiToken:\s*(\S+)", text)
+    return m.group(1) if m else ""
+
+
+def _download_install_sh(dest: Path) -> bool:
+    """Скачивает install.sh панели: прямой GitHub raw → gh-прокси."""
+    for url in LUCX_INSTALL_SH_URLS:
+        _info(f"  Скачиваю install.sh: {url[:70]}...")
+        r = _run(["curl", "-fsSL", "--max-time", "30", "-o", str(dest), url],
+                 capture=True, check=False, timeout=45)
+        if r.returncode == 0 and dest.exists() and dest.stat().st_size > 1000:
+            return True
+    # Последняя попытка: dist-бандл с SourceCraft (Яндекс) — оттуда же
+    # инсталлятор достанет install.sh + сайдкары без GitHub.
+    _info("  Пробую dist-бандл с SourceCraft (Яндекс)...")
+    dist_dir = Path("/tmp/lucx-dist")
+    shutil.rmtree(dist_dir, ignore_errors=True)
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    tarf = Path("/tmp/lucx-dist.tar.gz")
+    r = _run(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "15",
+              "--max-time", "600", "-o", str(tarf), _LUCX_SC_DIST],
+             capture=True, check=False, timeout=620)
+    if r.returncode == 0 and tarf.exists() and tarf.stat().st_size > 1000:
+        r = _run(["tar", "-xzf", str(tarf), "-C", str(dist_dir),
+                  "--strip-components=1"], capture=True, check=False, timeout=60)
+        tarf.unlink(missing_ok=True)
+        if r.returncode == 0 and (dist_dir / "install.sh").exists():
+            shutil.copy2(dist_dir / "install.sh", dest)
+            return True
+    return False
+
+
+def _install_panel() -> bool:
+    """Устанавливает/обновляет панель lucx-ui (неинтерактивно).
 
     Шаги:
-      0. Очистка старого bare olcrtc.service (ПУНКТ 3)
-      0b. Проверка runtime-зависимостей (ПУНКТ 5)
-      1. Проверка/установка Go 1.26+
-      2. Клонирование openlibrecommunity/olcrtc (master)
-      3. Сборка /usr/local/bin/olcrtc
-      4. Клонирование BigDaddy3334/olcrtc-manager-panel (main)
-      5. Сборка /usr/local/bin/olcrtc-manager
-      6. Сохранение state
+      1. Скачиваем install.sh (GitHub raw → gh-прокси → SourceCraft dist).
+      2. XUI_NONINTERACTIVE=1 bash install.sh (github-источник);
+         при неудаче — LUCX_SOURCE=yandex (SourceCraft, без GitHub).
+      3. Парсим /etc/x-ui/install-result.env: порт, base path, креды, токен.
+         Если токена нет (панель стояла раньше) — CLI `-getApiToken`.
+      4. Регистрируем порт панели в port_registry + UFW.
+      5. Ждём API, верифицируем Bearer-токен, сохраняем state.
     """
-    # 0. Очистка старого "голого" olcrtc.service от предыдущей версии
-    # модуля (до переработки на manager-panel архитектуру) — иначе
-    # он может конфликтовать с olcrtc-manager.service, который сам
-    # супервайзит olcrtc как подпроцесс.
+    if not _panel_installed():
+        _info("Устанавливаю панель lucx-ui (AlexeyLCP/lucx-ui)...")
+    else:
+        _info("Обновляю панель lucx-ui...")
+
+    install_sh = Path("/tmp/lucx-install.sh")
+    if not _download_install_sh(install_sh):
+        _error("Не удалось скачать install.sh lucx-ui (ни GitHub, ни зеркала, ни SourceCraft)")
+        return False
+
+    env = {**os.environ, "XUI_NONINTERACTIVE": "1"}
+
+    def _run_installer(extra: dict | None = None) -> bool:
+        e = {**env, **(extra or {})}
+        _info("  Запускаю установщик (XUI_NONINTERACTIVE=1)...")
+        r = _run(["bash", str(install_sh)], check=False, timeout=900, env=e,
+                  cwd="/tmp")
+        if r.returncode != 0:
+            # Установщик пишет в stdout/stderr; не захватываем —
+            # вызываем без capture, чтобы лог шёл в TUI.
+            return False
+        return True
+
+    # Попытка 1: обычный источник (GitHub).
+    ok = _run_installer()
+    if not ok or not _panel_installed():
+        _warn("Установка из GitHub не удалась (или недоступен) — пробую SourceCraft (Яндекс)...")
+        ok = _run_installer({"LUCX_SOURCE": "yandex"})
+    if not _panel_installed():
+        _error("Панель lucx-ui не установилась — см. вывод установщика выше")
+        return False
+
+    # 3. Креды из install-result.env.
+    res = _read_install_result_env()
+    panel_port = 0
+    try:
+        panel_port = int(res.get("XUI_PANEL_PORT", "0") or 0)
+    except Exception:
+        panel_port = 0
+    base_path = res.get("XUI_WEB_BASE_PATH", "")
+    username = res.get("XUI_USERNAME", "")
+    password = res.get("XUI_PASSWORD", "")
+    token = res.get("XUI_API_TOKEN", "")
+
+    if not panel_port:
+        # Фоллбэк: порт из CLI.
+        r = _run([str(PANEL_BIN), "setting", "-show", "true"],
+                 capture=True, check=False, timeout=30)
+        m = re.search(r"port:\s*(\d+)", r.stdout or "")
+        if m:
+            panel_port = int(m.group(1))
+    if not token:
+        _info("Токен в install-result.env отсутствует — получаю через CLI (ротация cli-fallback)...")
+        token = _panel_cli_token()
+
+    # 4. Порт панели в port_registry + UFW.
+    if panel_port:
+        try:
+            from chimera.modules.port_registry import (
+                ufw_open_port, port_register,
+            )
+            port_register(_OLCRTC_PANEL_SERVICE_TAG, panel_port, "tcp",
+                          comment="lucx-ui panel (olcRTC)", force=True)
+            ufw_open_port(panel_port, "tcp", _OLCRTC_PANEL_SERVICE_TAG,
+                          comment="lucx-ui panel (olcRTC)")
+        except Exception as e:
+            _warn(f"UFW: не удалось открыть порт панели {panel_port}: {e}")
+
+    # 5. Сохраняем и проверяем API.
+    st = _load_state()
+    p = _panel_cfg(st)
+    p["installed"] = True
+    p["port"] = panel_port
+    p["base_path"] = base_path
+    p["username"] = username
+    p["password"] = password
+    p["api_token"] = token
+    st["panel"] = p
+    _save_state(st)
+
+    _run(["systemctl", "enable", PANEL_SERVICE], check=False, quiet=True, timeout=30)
+    if not _panel_service_active():
+        _run(["systemctl", "start", PANEL_SERVICE], check=False, quiet=True, timeout=60)
+
+    if token:
+        if _panel_wait_api(60):
+            _success(f"Панель lucx-ui установлена (порт {panel_port}, API-токен подтверждён)")
+            _ensure_sub_server()
+            return True
+        _warn("Панель поднята, но API не отвечает — проверьте: journalctl -u x-ui -n 30")
+        return True
+    _warn("Панель установлена, но API-токен не получен — ручное управление через веб-UI")
+    return True
+
+
+def _uninstall_panel() -> bool:
+    """Удаляет панель: сервис, бинарники, конфиги, порты."""
+    _info("Удаляю панель lucx-ui...")
+    _run(["systemctl", "stop", PANEL_SERVICE], check=False, quiet=True, timeout=30)
+    _run(["systemctl", "disable", PANEL_SERVICE], check=False, quiet=True, timeout=30)
+    for unit in (f"/etc/systemd/system/{PANEL_SERVICE}.service",
+                 f"/etc/systemd/system/{PANEL_SERVICE}@.service"):
+        Path(unit).unlink(missing_ok=True)
+    _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
+
+    # Порты: панель + sub.
+    try:
+        from chimera.modules.port_registry import (
+            ufw_close_port, port_unregister,
+        )
+        st = _load_state()
+        p = _panel_cfg(st)
+        if p.get("port"):
+            ufw_close_port(int(p["port"]), "tcp", _OLCRTC_PANEL_SERVICE_TAG,
+                           legacy_comments=["lucx-ui panel (olcRTC)"])
+            port_unregister(_OLCRTC_PANEL_SERVICE_TAG, int(p["port"]), "tcp")
+        sub = p.get("sub", {})
+        if sub.get("enabled"):
+            ufw_close_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
+                           legacy_comments=["olcrtc-manager panel (TLS)"])
+            port_unregister(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp")
+    except Exception:
+        pass
+
+    shutil.rmtree(PANEL_DIR, ignore_errors=True)
+    shutil.rmtree(Path("/etc/x-ui"), ignore_errors=True)
+    _success("Панель lucx-ui удалена")
+    return True
+
+
+# =============================================================================
+#  PANEL REST API (Bearer)
+# =============================================================================
+def _panel_base_url() -> str:
+    """База API панели: http://127.0.0.1:<port>/<base_path>."""
+    st = _load_state()
+    p = _panel_cfg(st)
+    port = p.get("port") or 0
+    bp = (p.get("base_path") or "").strip()
+    bp = "/" + bp.strip("/") if bp.strip("/") else "/"
+    return f"http://127.0.0.1:{port}{bp}"
+
+
+def _panel_api(method: str, path: str, body: dict | None = None,
+               timeout: int = 60) -> dict | None:
+    """Вызов REST API панели с Bearer-токеном.
+
+    Возвращает распарсенный JSON (обычно {success, msg, obj}) или None.
+    Работает по 127.0.0.1 — сертификат панели не важен.
+    """
+    st = _load_state()
+    token = _panel_cfg(st).get("api_token") or ""
+    if not token:
+        return None
+    url = f"{_panel_base_url().rstrip('/')}/{path.lstrip('/')}"
+    cmd = ["curl", "-s", "--max-time", str(timeout),
+           "-X", method,
+           "-H", f"Authorization: Bearer {token}",
+           "-H", "Accept: application/json",
+           url]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json",
+                "-d", json.dumps(body)]
+    r = _run(cmd, capture=True, check=False, timeout=timeout + 10)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def _panel_api_ok(resp: dict | None) -> bool:
+    return bool(resp) and resp.get("success") is True
+
+
+# ── Работа с инбаундами (туннелями) ───────────────────────────────────────────
+def _api_list_inbounds() -> list:
+    """Список инбаундов панели (все протоколы)."""
+    resp = _panel_api("GET", "/panel/api/inbounds/list")
+    if _panel_api_ok(resp) and isinstance(resp.get("obj"), list):
+        return resp["obj"]
+    return []
+
+
+def _api_olcrtc_inbounds() -> list:
+    """Только olcrtc-инбаунды (наши туннели)."""
+    return [ib for ib in _api_list_inbounds() if ib.get("protocol") == "olcrtc"]
+
+
+def _inbound_settings_dict(loc: dict) -> dict:
+    """Settings-JSON инбаунда «olcrtc» — по OlcrtcConfig (json-теги lucx-ui).
+
+    Поле payload локации (ключи URI v1) маппится в int-поля схемы панели.
+    """
+    transport = loc.get("transport", "vp8channel")
+    payload = dict(loc.get("payload") or TRANSPORT_PAYLOADS.get(transport, {}))
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(payload.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "remark": loc.get("name", ""),
+        "enabled": True,
+        "provider": loc.get("carrier", "jitsi"),
+        "roomId": loc.get("room_id", ""),
+        "cryptoKey": loc.get("key", ""),
+        "transport": transport,
+        "dns": loc.get("dns") or _resolver_for_olcrtc(),
+        "vp8Fps": _int("vp8-fps", 30),
+        "vp8Batch": _int("vp8-batch", 64),
+        "seiFps": _int("fps", 30),
+        "seiBatch": _int("batch", 64),
+        "seiFrag": _int("frag", 900),
+        "seiAck": _int("ack-ms", 2000),
+        "videoW": _int("video-w", 1080),
+        "videoH": _int("video-h", 1080),
+        "videoFps": _int("video-fps", 30),
+        "videoCodec": str(payload.get("video-codec", "qrcode")),
+        "debug": False,
+        "routeThroughXray": False,
+        "outboundTag": "",
+        "routeXrayPort": 0,
+    }
+
+
+def _inbound_body(loc: dict) -> dict:
+    """Тело POST /panel/api/inbounds/add для olcrtc-инбаунда."""
+    return {
+        "remark": loc.get("name", ""),
+        "enable": True,
+        "listen": "",
+        "port": 0,
+        "protocol": "olcrtc",
+        "settings": json.dumps(_inbound_settings_dict(loc), ensure_ascii=False),
+        "streamSettings": "{}",
+        "sniffing": "{}",
+        "tag": f"olc-{re.sub(r'[^a-zA-Z0-9_-]', '-', loc.get('name', 'x'))}",
+    }
+
+
+def _api_add_inbound(loc: dict) -> dict | None:
+    """Создаёт olcrtc-инбаунд. Возвращает объект инбаунда или None."""
+    resp = _panel_api("POST", "/panel/api/inbounds/add", _inbound_body(loc))
+    if _panel_api_ok(resp):
+        return resp.get("obj")
+    _error(f"Панель отклонила инбаунд: {(resp or {}).get('msg', 'нет ответа')}")
+    return None
+
+
+def _api_update_inbound(inbound_id: int, loc: dict) -> bool:
+    """Обновляет olcrtc-инбаунд (полное тело + id + enable)."""
+    body = _inbound_body(loc)
+    body["id"] = inbound_id
+    body["enable"] = bool(loc.get("enabled", True))
+    resp = _panel_api("POST", f"/panel/api/inbounds/update/{inbound_id}", body)
+    return _panel_api_ok(resp)
+
+
+def _api_del_inbound(inbound_id: int) -> bool:
+    resp = _panel_api("POST", f"/panel/api/inbounds/del/{inbound_id}")
+    return _panel_api_ok(resp)
+
+
+def _api_set_inbound_enable(inbound_id: int, enable: bool) -> bool:
+    resp = _panel_api("POST", f"/panel/api/inbounds/setEnable/{inbound_id}",
+                      {"enable": enable})
+    return _panel_api_ok(resp)
+
+
+# ── Клиенты и подписки ────────────────────────────────────────────────────────
+def _api_list_clients() -> list:
+    resp = _panel_api("GET", "/panel/api/clients/list")
+    if _panel_api_ok(resp) and isinstance(resp.get("obj"), list):
+        return resp["obj"]
+    return []
+
+
+def _api_add_client(email: str, sub_id: str, inbound_ids: list,
+                    total_gb: int = 0, expiry_days: int = 0) -> bool:
+    """Создаёт клиента панели с подпиской на указанные инбаунды.
+
+    total_gb: лимит трафика в ГБ (0 = безлимит); expiry_days: срок жизни
+    в днях (0 = бессрочно).
+    """
+    client = {
+        "email": email,
+        "enable": True,
+        "subId": sub_id,
+        "totalGB": total_gb,
+        "expiryTime": (int(time.time() * 1000) + expiry_days * 86400 * 1000) if expiry_days else 0,
+        "reset": 0,
+        "limitIp": 0,
+    }
+    resp = _panel_api("POST", "/panel/api/clients/add",
+                      {"client": client, "inboundIds": inbound_ids})
+    if not _panel_api_ok(resp):
+        _error(f"Панель отклонила клиента: {(resp or {}).get('msg', 'нет ответа')}")
+        return False
+    return True
+
+
+def _api_del_client(email: str) -> bool:
+    resp = _panel_api("POST", f"/panel/api/clients/del/{email}")
+    return _panel_api_ok(resp)
+
+
+def _api_get_settings() -> dict | None:
+    """Все настройки панели (POST /panel/api/setting/all → {success, obj})."""
+    resp = _panel_api("POST", "/panel/api/setting/all")
+    if resp and isinstance(resp.get("obj"), dict):
+        return resp["obj"]
+    return None
+
+
+def _api_update_settings(settings: dict) -> bool:
+    resp = _panel_api("POST", "/panel/api/setting/update", settings)
+    return _panel_api_ok(resp)
+
+
+def _sub_settings_from_panel() -> dict:
+    """Текущие настройки sub-сервера из панели (или дефолты)."""
+    s = _api_get_settings()
+    if not s:
+        return {}
+    cert = (s.get("subCertFile") or "").strip()
+    key = (s.get("subKeyFile") or "").strip()
+    return {
+        "enabled": bool(s.get("subEnable")),
+        "port": int(s.get("subPort") or 0),
+        "path": (s.get("subPath") or SUB_PATH_DEFAULT).strip() or SUB_PATH_DEFAULT,
+        "domain": (s.get("subDomain") or "").strip(),
+        "tls": bool(cert and key),
+    }
+
+
+def _ensure_sub_server() -> bool:
+    """Включает sub-сервер панели: subPort=8888 (наследие BigDaddy),
+    subPath=/sub/, subEncrypt=False (plain text — как у старого менеджера;
+    base64-подписки остаются опцией панели для v2ray-клиентов).
+    Идемпотентно."""
+    s = _api_get_settings()
+    if not s:
+        _warn("Не удалось получить настройки панели — sub-сервер не настроен")
+        return False
+    changed = {}
+    if not s.get("subEnable"):
+        changed["subEnable"] = True
+    if int(s.get("subPort") or 0) != MGR_PORT:
+        changed["subPort"] = MGR_PORT
+    if (s.get("subPath") or "").strip() != SUB_PATH_DEFAULT:
+        changed["subPath"] = SUB_PATH_DEFAULT
+    if s.get("subEncrypt"):
+        changed["subEncrypt"] = False
+    if changed:
+        body = dict(s)
+        body.update(changed)
+        if not _api_update_settings(body):
+            _warn("Панель отклонила настройки sub-сервера — включите вручную в веб-UI")
+            return False
+    # UFW для sub-порта.
+    try:
+        from chimera.modules.port_registry import (
+            ufw_open_port, port_register,
+        )
+        port_register(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp",
+                      comment="olcRTC sub-сервер панели", force=True)
+        ufw_open_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
+                      comment="olcRTC sub-сервер панели")
+    except Exception as e:
+        _warn(f"UFW: не удалось открыть порт {MGR_PORT}: {e}")
+
+    st = _load_state()
+    p = _panel_cfg(st)
+    sub = _sub_settings_from_panel()
+    p["sub"] = {
+        "enabled": sub.get("enabled", True),
+        "port": sub.get("port", MGR_PORT),
+        "path": sub.get("path", SUB_PATH_DEFAULT),
+        "tls": sub.get("tls", False),
+    }
+    st["panel"] = p
+    _save_state(st)
+    if changed:
+        _success(f"Sub-сервер панели включён (порт {MGR_PORT}, путь {SUB_PATH_DEFAULT})")
+    return True
+
+
+def _sub_url(sub_id: str) -> str:
+    """Подписочный URL клиента (http/https по наличию cert+key в панели)."""
+    st = _load_state()
+    sub = _panel_cfg(st).get("sub", {})
+    enabled = sub.get("enabled")
+    port = sub.get("port", MGR_PORT)
+    path = (sub.get("path") or SUB_PATH_DEFAULT).strip()
+    domain = sub.get("domain") or ""
+    tls = sub.get("tls", False)
+    if not enabled:
+        # Перечитаем из панели — вдруг включили руками.
+        sub = _sub_settings_from_panel()
+        enabled, port, path, domain, tls = (sub.get("enabled"), sub.get("port", MGR_PORT),
+                                            sub.get("path", SUB_PATH_DEFAULT),
+                                            sub.get("domain", ""), sub.get("tls", False))
+    host = domain or (_get_public_ip() or "SERVER_IP")
+    scheme = "https" if tls else "http"
+    path = "/" + path.strip("/") + "/"
+    if not enabled:
+        return ""
+    return f"{scheme}://{host}:{port}{path}{sub_id}"
+
+
+# ── Кэш state ↔ панель ───────────────────────────────────────────────────────
+def _inbound_to_location(ib: dict) -> dict:
+    """Инбаунд → локация (кэш state + TUI).
+
+    NB: Inbound.MarshalJSON панели отдаёт settings УЖЕ распарсенным
+    объектом (не экранированной строкой) — поддерживаем оба формата.
+    """
+    raw = ib.get("settings")
+    if isinstance(raw, dict):
+        settings = raw
+    else:
+        try:
+            settings = json.loads(raw or "{}")
+        except Exception:
+            settings = {}
+    transport = settings.get("transport", "vp8channel")
+    payload = {}
+    if transport == "vp8channel":
+        payload = {"vp8-fps": str(settings.get("vp8Fps", 30)),
+                   "vp8-batch": str(settings.get("vp8Batch", 64))}
+    elif transport == "seichannel":
+        payload = {"fps": str(settings.get("seiFps", 30)),
+                   "batch": str(settings.get("seiBatch", 64)),
+                   "frag": str(settings.get("seiFrag", 900)),
+                   "ack-ms": str(settings.get("seiAck", 2000))}
+    elif transport == "videochannel":
+        payload = {"video-w": str(settings.get("videoW", 1080)),
+                   "video-h": str(settings.get("videoH", 1080)),
+                   "video-fps": str(settings.get("videoFps", 30)),
+                   "video-codec": str(settings.get("videoCodec", "qrcode"))}
+    carrier = settings.get("provider", "jitsi")
+    room_id = settings.get("roomId", "")
+    key = settings.get("cryptoKey", "")
+    name = ib.get("remark") or settings.get("remark") or f"inbound-{ib.get('id')}"
+    return {
+        "id": ib.get("id"),
+        "name": name,
+        "carrier": carrier,
+        "transport": transport,
+        "room_id": room_id,
+        "key": key,
+        "payload": payload,
+        "enabled": bool(ib.get("enable", True)),
+        "uri": _generate_olcbox_uri(carrier, transport, room_id, key, name, payload),
+    }
+
+
+def _sync_state_from_panel() -> dict:
+    """Обновляет кэш state по живым данным панели (инбаунды+клиенты)."""
+    st = _load_state()
+    inbounds = _api_olcrtc_inbounds()
+    clients = _api_list_clients()
+    st["locations"] = [_inbound_to_location(ib) for ib in inbounds]
+    st["clients"] = [
+        {
+            "email": c.get("email", ""),
+            "sub_id": c.get("subId", ""),
+            "enable": c.get("enable", True),
+            "total_gb": c.get("totalGB", 0),
+            "expiry_time": c.get("expiryTime", 0),
+            "up": c.get("up", 0),
+            "down": c.get("down", 0),
+        }
+        for c in clients
+    ]
+    _save_state(st)
+    return st
+
+
+# =============================================================================
+#  URI v1 / SUB v1 (контракты ghostlane + форка)
+# =============================================================================
+def _uri_payload_str(transport: str, payload: dict | None) -> str:
+    """Payload-блок <k=v&...> для URI (ключи — как в uri.ru.md)."""
+    payload = payload or TRANSPORT_PAYLOADS.get(transport, {})
+    if not payload:
+        return ""
+    items = sorted(payload.items())
+    return "<" + "&".join(f"{k}={v}" for k, v in items) + ">"
+
+
+def _generate_olcbox_uri(carrier: str, transport: str, room_id: str,
+                         key: str, location_name: str,
+                         payload: dict | None = None) -> str:
+    """olcrtc:// URI v1 (грамматика uri.ru.md — совпадает с ClientURI()
+    панели и с OlcBox/ghostlane-клиентами).
+
+    Формат: olcrtc://<Provider>?<Transport><payload>@<RoomID>#<Key>$<MIMO>
+    Пример: olcrtc://wbstream?vp8channel<vp8-batch=64&vp8-fps=30>@ROOM#KEY$name
+    """
+    payload_str = _uri_payload_str(transport, payload)
+    return f"olcrtc://{carrier}?{transport}{payload_str}@{room_id}#{key}${location_name}"
+
+
+def _fmt_size(n: float) -> str:
+    """Байты → человекочитаемо (для sub v1: kb/mb/gb/tb)."""
+    n = float(n or 0)
+    for unit in ("b", "kb", "mb", "gb", "tb"):
+        if n < 1024 or unit == "tb":
+            return f"{n:.2f}{unit}" if unit != "b" else f"{int(n)}{unit}"
+        n /= 1024
+    return f"{n:.2f}tb"
+
+
+def _generate_sub_v1_text(sub_name: str, refresh: str, used_bytes: int,
+                          total_bytes: int, entries: list) -> str:
+    """Файл подписки sub v1 (контракт sub.ru.md — формат ghostlane/OlcBox).
+
+    entries: [{"uri", "name", "ip", "comment", "used", "available"}].
+    Глобальные поля — #; per-server — ##; URI-строки между ними.
+    """
+    lines = [
+        f"#name: {sub_name}",
+        f"#update: {int(time.time())}",
+        f"#refresh: {refresh}",
+    ]
+    if total_bytes:
+        lines.append(f"#used: {_fmt_size(used_bytes)}/{_fmt_size(total_bytes)}")
+        lines.append(f"#available: {_fmt_size(max(total_bytes - used_bytes, 0))}")
+    lines.append("")
+    for e in entries:
+        lines.append(e.get("uri", ""))
+        if e.get("name"):
+            lines.append(f"##name: {e['name']}")
+        if e.get("ip"):
+            lines.append(f"##ip: {e['ip']}")
+        if e.get("used") is not None and e.get("available"):
+            lines.append(f"##used: {e['used']}/{e['available']}")
+            lines.append(f"##available: {e['available']}")
+        if e.get("comment"):
+            lines.append(f"##comment: {e['comment']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# =============================================================================
+#  SERVER IP / RESOLVER
+# =============================================================================
+def _get_public_ip() -> str:
+    """Определяет публичный IP сервера (через mtproto-хелпер с NAT-логикой)."""
+    try:
+        from chimera.modules.mtproto import _get_public_ip as _mtproto_get_public_ip
+        ipv4, _ipv6 = _mtproto_get_public_ip()
+        return ipv4
+    except Exception:
+        pass
+    r = _run(["curl", "-s", "--max-time", "5", "ifconfig.me"],
+             capture=True, check=False, timeout=10)
+    ip = r.stdout.strip() if r.returncode == 0 else ""
+    if ip and re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', ip):
+        return ip
+    return ""
+
+
+def _resolver_for_olcrtc() -> str:
+    """(agh-aware): DNS-резолвер для туннелей.
+
+    Порядок (как у генераторов Xray — см. agh_probe.py):
+      1. AdGuardHome 127.0.0.1:53 — живая проба end-to-end;
+      2. DNSCrypt-proxy 127.0.0.1:5300;
+      3. 8.8.8.8:53 — прежний дефолт.
+    """
+    try:
+        from chimera.modules.agh_probe import agh_dns_available
+        agh_ok, _note = agh_dns_available(run=_run, autostart=True)
+        if agh_ok:
+            return "127.0.0.1:53"
+    except Exception:
+        pass
+    r = _run(["systemctl", "is-active", "dnscrypt-proxy"],
+             capture=True, check=False)
+    if (getattr(r, "stdout", "") or "").strip() == "active":
+        return "127.0.0.1:5300"
+    return "8.8.8.8:53"
+
+
+# =============================================================================
+#  УСТАНОВКА / ОБНОВЛЕНИЕ ВСЕГО МОДУЛЯ
+# =============================================================================
+def _install_or_update() -> bool:
+    """Полная установка/обновление: Go → core (форк) → панель lucx-ui.
+
+    Шаги:
+      0. Чистка старого голого olcrtc.service (не менеджера!) —
+         менеджер-панель BigDaddy не трогаем, её заберёт миграция.
+      0b. Runtime-зависимости.
+      1. Go 1.26+ (GOTOOLCHAIN=auto дотянет до 1.26.3).
+      2. ghostlane-project/olcrtc (proofkit) → /usr/local/bin/olcrtc.
+      3. lucx-ui (install.sh, XUI_NONINTERACTIVE=1; GitHub → SourceCraft).
+    """
+    # 0. Старый «голый» olcrtc.service (до-manager эпоха).
     _run(["systemctl", "disable", "--now", "olcrtc.service"],
          check=False, quiet=True, timeout=15)
-    old_unit = Path("/etc/systemd/system/olcrtc.service")
-    if old_unit.exists():
-        old_unit.unlink()
+    if _OLD_UNIT_FILE.exists():
+        _OLD_UNIT_FILE.unlink()
         _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
-        _info("Удалён старый olcrtc.service от предыдущей версии модуля")
-    # Также чистим template unit если был.
-    old_template = Path("/etc/systemd/system/olcrtc@.service")
-    if old_template.exists():
-        old_template.unlink()
+        _info("Удалён старый olcrtc.service")
+    if _OLD_TEMPLATE_FILE.exists():
+        _OLD_TEMPLATE_FILE.unlink()
         _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
         _info("Удалён старый olcrtc@.service template")
 
-    # 0b. Проверка runtime-зависимостей (ПУНКТ 5).
-    # Гайд требует: ca-certificates, curl, iproute2, iptables, openssl.
-    # Bootstrap Химеры обеспечивает базовые пакеты, но olcrtc может
-    # быть установлен на сервере где Chimera только что поставлена —
-    # проверяем явно.
+    # 0b. Runtime-зависимости.
     _missing_deps = []
     for cmd, pkg in [("curl", "curl"), ("openssl", "openssl"),
-                     ("ip", "iproute2"), ("tar", "tar"),
-                     ("git", "git")]:
+                     ("ip", "iproute2"), ("tar", "tar"), ("git", "git")]:
         if not shutil.which(cmd):
             _missing_deps.append(pkg)
     if _missing_deps:
@@ -716,7 +1335,7 @@ def _install_or_update() -> bool:
         except Exception as e:
             _warn(f"Не удалось установить пакеты ({e}) — продолжаю, могут быть ошибки")
 
-    # 1. Go toolchain
+    # 1. Go toolchain.
     required = _go_required_version()
     if not _go_ok(required):
         _info(f"Требуется Go {required}+, устанавливаю...")
@@ -725,857 +1344,183 @@ def _install_or_update() -> bool:
             return False
     _success(f"Go OK ({_go_installed_version()})")
 
-    # Временные директории для исходников.
+    # 2-3. Core (форк proofkit).
     tmp_base = Path("/tmp/olcrtc-build")
     tmp_base.mkdir(parents=True, exist_ok=True)
     olcrtc_src = tmp_base / "olcrtc-src"
-    mgr_src    = tmp_base / "panel-src"
-
-    # 2-3. Клонирование и сборка olcrtc.
+    core_ok = False
     if not _git_clone_or_pull(OLCRTC_REPO, olcrtc_src, OLCRTC_BRANCH):
-        _error("Не удалось клонировать olcrtc")
-        return False
-    if not _go_build(olcrtc_src, OLC_BIN, "./cmd/olcrtc"):
-        return False
-    # SHA из GitHub API (миграция Wave 6): при tarball-зеркале .git/
-    # эмулируется и rev-parse дал бы мусорный SHA; при недоступном API —
-    # fallback на локальный git (прямой clone).
-    olc_commit = _olcrtc_commit(olcrtc_src)
-    _success(f"olcrtc собран (коммит {olc_commit})")
+        _warn("Не удалось клонировать core-форк — пробую без него (панель бандлит свой бинарь)")
+    else:
+        core_ok = _go_build(olcrtc_src, OLC_BIN, "./cmd/olcrtc")
+        if core_ok:
+            olc_commit = _olcrtc_commit(olcrtc_src)
+            st = _load_state()
+            st["installed"] = True
+            st["core_commit"] = olc_commit
+            st["built_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _save_state(st)
+            _success(f"olcrtc core собран (коммит {olc_commit})")
 
-    # 4-5. Клонирование и сборка olcrtc-manager.
-    if not _git_clone_or_pull(OLCRTC_MANAGER_REPO, mgr_src, OLCRTC_MANAGER_BRANCH):
-        _error("Не удалось клонировать olcrtc-manager-panel")
-        return False
-    if not _go_build(mgr_src, OLC_MGR_BIN, "./cmd/olcrtc-manager"):
-        return False
-    mgr_commit = _get_commit_sha(mgr_src)
-    _success(f"olcrtc-manager собран (коммит {mgr_commit})")
+    # 4. Панель lucx-ui (sub-сервер включается внутри).
+    if not _install_panel():
+        if not core_ok:
+            _error("Не установился ни core, ни панель")
+            return False
+        _warn("Панель не установилась, но core собран — можно продолжить позже")
 
-    # 6. Сохранение state.
-    st = _load_state()
-    st["installed"] = True
-    st["manager_installed"] = True
-    st["commit"] = olc_commit
-    st["manager_commit"] = mgr_commit
-    st["built_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    _save_state(st)
-
-    # Cleanup.
     shutil.rmtree(olcrtc_src, ignore_errors=True)
-    shutil.rmtree(mgr_src, ignore_errors=True)
-
+    _sync_state_from_panel()
     return True
 
 
 # =============================================================================
-#  CONFIG.JSON ГЕНЕРАЦИЯ (точно по гайду)
+#  МИГРАЦИЯ СО СТАРОГО BigDaddy-MANAGER
 # =============================================================================
-def _resolver_for_olcrtc() -> str:
-    """ (agh-aware): DNS-резолвер для locations olcrtc-manager.
-
-    Порядок (как у генераторов Xray — см. agh_probe.py):
-      1. AdGuardHome 127.0.0.1:53 — если сервис активен, владеет :53 и
-         РЕАЛЬНО резолвит (живая проба end-to-end AGH → upstream → интернет);
-      2. DNSCrypt-proxy 127.0.0.1:5300 — если AGH нет/болен, а dnscrypt жив;
-      3. 8.8.8.8:53 — прежний дефолт (нет локального DNS-стека).
-
-    Любой сбой проверки → автооткат на следующий уровень: olcrtc-manager
-    никогда не остаётся с мёртвым резолвером.
-    """
-    # 1. AGH: глубокий health-check (сервис → владение :53 → проба резолва)
-    try:
-        from chimera.modules.agh_probe import agh_dns_available
-        agh_ok, _note = agh_dns_available(run=_run, autostart=True)
-        if agh_ok:
-            return "127.0.0.1:53"
-    except Exception:
-        pass
-
-    # 2. DNSCrypt на 5300 (порождён chimera; порт дефолтный)
-    r = _run(["systemctl", "is-active", "dnscrypt-proxy"],
-             capture=True, check=False)
-    if (getattr(r, "stdout", "") or "").strip() == "active":
-        return "127.0.0.1:5300"
-
-    # 3. Прежний дефолт
-    return "8.8.8.8:53"
+def _old_manager_detected() -> bool:
+    return MGR_CONFIG.exists() or Path("/etc/systemd/system/olcrtc-manager.service").exists()
 
 
-def _generate_config_json(locations: list, quota_used_bytes: int = 0,
-                          mgr_clients_meta: list = None) -> str:
-    """Генерирует config.json для olcrtc-manager с поддержкой нескольких locations
-    и нескольких clients.
-
-    Args:
-      locations: список словарей вида:
-        {
-          "name": "wb-stream",
-          "client_id": "wb",  # опционально, по умолчанию "wb"
-          "carrier": "wbstream",
-          "transport": "vp8channel",
-          "room_id": "<ROOM_ID>",
-          "key": "<KEY>",
-          "payload": {"vp8-fps": "30", "vp8-batch": "64"}
-        }
-      quota_used_bytes: счётчик трафика для client "wb" (для совместимости).
-      mgr_clients_meta: список метаданных clients из предыдущего config.json
-        (сохраняется _sync_state_from_config). Если передан — используем его
-        для восстановления структуры clients, чтобы не потерять clients,
-        созданные через веб-панель. Формат:
-        [{"client-id": "wb", "refresh": "5m", "quota_used_bytes": 0}, ...]
-
-    Format (точно по гайду olcrtc-manager):
-    {
-      "version": 1,
-      "name": "Chimera olcRTC",
-      "port": 8888,
-      "subscription_path": "sub",
-      "refresh": "10m",
-      "clients": [
-        {
-          "client-id": "<client_id>",
-          "refresh": "5m",
-          "quota": {"used_bytes": 0},
-          "locations": [...]
-        },
-        ...
-      ]
-    }
-    """
-    # Группируем locations по client_id.
-    # Если у location нет client_id — используем "wb".
-    locations_by_client = {}
-    for loc in locations:
-        cid = loc.get("client_id", "wb")
-        locations_by_client.setdefault(cid, []).append(loc)
-
-    # Определяем список clients для записи.
-    # Если есть mgr_clients_meta — используем его (сохраняем clients из панели).
-    # Иначе — один client "wb".
-    if mgr_clients_meta:
-        clients_meta = mgr_clients_meta
-    else:
-        clients_meta = [{
-            "client-id": "wb",
-            "refresh": "5m",
-            "quota_used_bytes": quota_used_bytes,
-        }]
-
-    # Гарантируем что client "wb" есть (если в locations есть loc без client_id).
-    existing_cids = [c["client-id"] for c in clients_meta]
-    for cid in locations_by_client:
-        if cid not in existing_cids:
-            clients_meta.append({
-                "client-id": cid,
-                "refresh": "5m",
-                "quota_used_bytes": 0,
-            })
-
-    # (agh-aware): резолвер locations — через живой AGH (:53), при сбое
-    # проверки → dnscrypt:5300, без локального стека → 8.8.8.8 (прежний дефолт)
-    resolver = _resolver_for_olcrtc()
-
-    clients_json = []
-    for meta in clients_meta:
-        cid = meta["client-id"]
-        locs = locations_by_client.get(cid, [])
-        locs_json = []
-        for loc in locs:
-            transport = loc.get("transport", "vp8channel")
-            payload = loc.get("payload") or TRANSPORT_PAYLOADS.get(transport, {})
-            locs_json.append({
-                "name": loc["name"],
-                "client-id": cid,
-                "endpoint": {
-                    "room_id": loc["room_id"],
-                    "key": loc["key"],
-                },
-                "carrier": loc["carrier"],
-                "transport": {
-                    "type": transport,
-                    "payload": payload,
-                },
-                "link": "direct",
-                "data": str(MGR_DATA_DIR),
-                "dns": resolver,
-                "proxy": {},
-            })
-        clients_json.append({
-            "client-id": cid,
-            "refresh": meta.get("refresh", "5m"),
-            "quota": {"used_bytes": meta.get("quota_used_bytes", 0) if cid != "wb" else quota_used_bytes},
-            "locations": locs_json,
-        })
-
-    config = {
-        "version": 1,
-        "name": "Chimera olcRTC",
-        "port": MGR_PORT,
-        "subscription_path": "sub",
-        "refresh": "10m",
-        "clients": clients_json,
-    }
-    return json.dumps(config, indent=2, ensure_ascii=False)
-
-
-def _generate_panel_env(admin_user: str, admin_pass: str) -> str:
-    """Генерирует panel.env для basic auth."""
-    return (
-        f"OLCRTC_MANAGER_USER='{admin_user}'\n"
-        f"OLCRTC_MANAGER_PASS='{admin_pass}'\n"
-        f"OLCRTC_MANAGER_ADMIN_PATH='/admin'\n"
-        f"OLCRTC_MANAGER_TLS_CERT='{MGR_TLS_CRT}'\n"
-        f"OLCRTC_MANAGER_TLS_KEY='{MGR_TLS_KEY}'\n"
-    )
-
-
-def _generate_systemd_unit() -> str:
-    """Генерирует systemd unit для olcrtc-manager (точно по гайду)."""
-    return (
-        "[Unit]\n"
-        "Description=OlcRTC Manager Panel\n"
-        f"Documentation={OLCRTC_MANAGER_REPO}\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
-        "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        f"Environment=OLCRTC_PATH={OLC_BIN}\n"
-        f"EnvironmentFile=-{MGR_PANEL_ENV}\n"
-        f"ExecStart={OLC_MGR_BIN} -addr 0.0.0.0 -config {MGR_CONFIG}\n"
-        "ExecReload=/bin/kill -HUP $MAINPID\n"
-        "Restart=on-failure\n"
-        "RestartSec=5s\n"
-        "KillSignal=SIGTERM\n"
-        "TimeoutStopSec=10s\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
-    )
-
-
-def _generate_tls_cert(public_ip: str) -> bool:
-    """Генерирует self-signed TLS сертификат (точно по гайду)."""
-    _info("Генерация self-signed TLS сертификата...")
-    r = _run([
-        "openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-        "-sha256", "-days", "825",
-        "-keyout", str(MGR_TLS_KEY),
-        "-out", str(MGR_TLS_CRT),
-        "-subj", "/CN=olcrtc-manager",
-        "-addext", f"subjectAltName=IP:{public_ip},DNS:localhost",
-    ], capture=True, check=False, timeout=30)
-    if r.returncode != 0:
-        _error(f"openssl failed: {(r.stderr or '').strip()[:300]}")
-        return False
-    try:
-        MGR_TLS_KEY.chmod(0o600)
-        MGR_TLS_CRT.chmod(0o644)
-    except Exception:
-        pass
-    return True
-
-
-def _generate_olcbox_uri(carrier: str, transport: str, room_id: str,
-                          key: str, location_name: str) -> str:
-    """Генерирует OlcBox URI (точно по гайду).
-
-    Формат: olcrtc://<carrier>?<transport><payload>@<room_id>#<key>$<location>
-    Пример: olcrtc://wbstream?vp8channel<vp8-batch=64&vp8-fps=30>@ROOM_ID#KEY$wb-vps
-    """
-    payload = TRANSPORT_PAYLOADS.get(transport, {})
-    payload_str = "&".join(f"{k}={v}" for k, v in payload.items())
-    if payload_str:
-        payload_str = f"<{payload_str}>"
-    return f"olcrtc://{carrier}?{transport}{payload_str}@{room_id}#{key}${location_name}"
-
-
-# =============================================================================
-#  SERVER IP
-# =============================================================================
-def _get_public_ip() -> str:
-    """Определяет публичный IP сервера.
-
-    ПУНКТ 4: Переиспользует _get_public_ip() из mtproto.py, который
-    правильно обрабатывает NAT (сравнение локального IP с внешним
-    echo-сервисом, а не просто is_private-эвристика). Это тот же
-    класс бага, что был исправлен в mtproto.py — некоторые хостеры
-    (<hoster-2>, Azure) используют NAT с адресами, которые выглядят
-    как публичные, но публичными не являются.
-    """
-    try:
-        from chimera.modules.mtproto import _get_public_ip as _mtproto_get_public_ip
-        ipv4, _ipv6 = _mtproto_get_public_ip()
-        return ipv4
-    except Exception:
-        pass
-    # Fallback: простой curl ifconfig.me (если mtproto недоступен).
-    r = _run(["curl", "-s", "--max-time", "5", "ifconfig.me"],
-             capture=True, check=False, timeout=10)
-    ip = r.stdout.strip() if r.returncode == 0 else ""
-    if ip and re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', ip):
-        return ip
-    return ""
-
-
-# =============================================================================
-#  УСТАНОВКА / НАСТРОЙКА / УДАЛЕНИЕ MANAGER PANEL
-# =============================================================================
-def _read_existing_quota() -> int:
-    """Читает текущий quota.used_bytes из существующего config.json.
-    
-    Нужно чтобы при добавлении/удалении location не сбрасывать счётчик трафика.
-    """
-    if not MGR_CONFIG.exists():
-        return 0
-    try:
-        cfg = json.loads(MGR_CONFIG.read_text())
-        clients = cfg.get("clients", [])
-        if clients:
-            return int(clients[0].get("quota", {}).get("used_bytes", 0))
-    except Exception:
-        pass
-    return 0
-
-
-def _apply_config(locations: list) -> bool:
-    """Применяет список locations к config.json и перезапускает manager.
-    
-    НЕ трогает panel.env (пароль остаётся прежним).
-    НЕ трогает TLS сертификат.
-    НЕ трогает systemd unit.
-    
-    Сохраняет существующие clients (созданные через веб-панель) благодаря
-    передаче mgr_clients_meta из state в _generate_config_json.
-    
-    Args:
-      locations: список словарей [{name, carrier, transport, room_id, key, payload, client_id?}, ...]
-    
-    Returns:
-      True если сервис успешно перезапущен, False при ошибке.
-    """
-    if not locations:
-        _warn("Список locations пуст — config.json не записан")
-        return False
-    
-    # 1. Директории.
-    MGR_ETC_DIR.mkdir(parents=True, exist_ok=True)
-    MGR_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    
-    # 2. Сохранить quota из существующего config.
-    quota = _read_existing_quota()
-    
-    # 3. Получить mgr_clients_meta из state (если есть — сохранит clients из панели).
-    st = _load_state()
-    mgr_clients_meta = st.get("config", {}).get("mgr_clients")
-    
-    # 4. Записать новый config.json.
-    config_text = _generate_config_json(
-        locations,
-        quota_used_bytes=quota,
-        mgr_clients_meta=mgr_clients_meta,
-    )
-    MGR_CONFIG.write_text(config_text)
-    MGR_CONFIG.chmod(0o600)
-    
-    # 5. Перезапустить сервис.
-    _run(["systemctl", "restart", "olcrtc-manager"],
-          check=False, quiet=True, timeout=30)
-    time.sleep(4)
-    
-    active = _manager_service_active()
-    if not active:
-        _warn("olcrtc-manager не поднялся — проверьте: journalctl -u olcrtc-manager -n 30")
-    
-    return active
-
-
-def _ensure_panel_initialized(public_ip: str) -> tuple[str, str]:
-    """Гарантирует что panel.env, TLS и systemd unit существуют.
-    
-    Если уже есть — не трогает (пароль не меняется!).
-    Если нет — создаёт с новыми кредами.
-    
-    Returns:
-      (admin_user, admin_pass) — текущие креды панели.
-    """
-    # 1. Директории.
-    MGR_ETC_DIR.mkdir(parents=True, exist_ok=True)
-    MGR_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    
-    # 2. panel.env — только если не существует.
-    if MGR_PANEL_ENV.exists():
-        # Читаем существующие креды.
-        admin_user = "admin"
-        admin_pass = ""
-        try:
-            for line in MGR_PANEL_ENV.read_text().splitlines():
-                if line.startswith("OLCRTC_MANAGER_USER="):
-                    admin_user = line.split("=", 1)[1].strip().strip("'\"")
-                elif line.startswith("OLCRTC_MANAGER_PASS="):
-                    admin_pass = line.split("=", 1)[1].strip().strip("'\"")
-        except Exception:
-            pass
-        return admin_user, admin_pass
-    
-    # Создаём новый panel.env.
-    admin_user = "admin"
-    admin_pass = secrets.token_hex(16)
-    env_text = _generate_panel_env(admin_user, admin_pass)
-    MGR_PANEL_ENV.write_text(env_text)
-    MGR_PANEL_ENV.chmod(0o600)
-    _info(f"Создан новый panel.env (admin/{admin_pass})")
-    return admin_user, admin_pass
-
-
-def _ensure_tls_and_unit(public_ip: str) -> None:
-    """Гарантирует что TLS сертификат и systemd unit существуют."""
-    # TLS — только если не существует.
-    if not (MGR_TLS_CRT.exists() and MGR_TLS_KEY.exists()):
-        if not _generate_tls_cert(public_ip):
-            _warn("TLS не сгенерирован — панель будет без HTTPS")
-    
-    # systemd unit — только если не существует.
-    if not MGR_UNIT_FILE.exists():
-        unit_text = _generate_systemd_unit()
-        MGR_UNIT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MGR_UNIT_FILE.write_text(unit_text)
-        _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
-    
-    # UFW — открыть порт (идемпотентно).
-    try:
-        from chimera.modules.port_registry import (
-            ufw_open_port, port_register,
-        )
-        port_register(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp",
-                      comment="olcrtc-manager panel (TLS)", force=True)
-        ufw_open_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
-                      comment="olcrtc-manager panel (TLS)")
-    except Exception as e:
-        _warn(f"UFW: не удалось открыть порт {MGR_PORT}: {e}")
-    
-    # Enable + start.
-    _run(["systemctl", "enable", "--now", "olcrtc-manager"],
-          check=False, quiet=True, timeout=20)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  LET'S ENCRYPT TLS SUPPORT (domain access)
-# ══════════════════════════════════════════════════════════════════════════════
-# olcrtc-manager берёт TLS cert/key из env-переменных OLCRTC_MANAGER_TLS_CERT
-# и OLCRTC_MANAGER_TLS_KEY (см. _generate_panel_env). Это значит — можно
-# подсунуть Let's Encrypt сертификат просто сменив пути в panel.env.
-# 
-# Раньше поддерживался только self-signed (по IP). Теперь добавлена опция
-# Let's Encrypt — для доступа по домену с доверенным сертификатом.
-# 
-# Архитектура:
-#   1. obtain_ssl_cert(domain) → /etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem
-#   2. chgrp olcrtc-manager /etc/letsencrypt/live/<domain>/* — чтобы бинарник мог читать
-#   3. panel.env: OLCRTC_MANAGER_TLS_CERT='/etc/letsencrypt/live/<domain>/fullchain.pem'
-#                 OLCRTC_MANAGER_TLS_KEY='/etc/letsencrypt/live/<domain>/privkey.pem'
-#   4. systemctl restart olcrtc-manager
-
-
-def _find_le_cert(domain: str) -> tuple[Path, Path] | None:
-    """Ищет Let's Encrypt сертификат для домена.
-    
-    Returns:
-      (cert_path, key_path) или None если не найден.
-    """
-    cert = Path(f"/etc/letsencrypt/live/{domain}/fullchain.pem")
-    key  = Path(f"/etc/letsencrypt/live/{domain}/privkey.pem")
-    if cert.exists() and key.exists():
-        return (cert, key)
-    return None
-
-
-def _grant_cert_read_access(cert_path: Path, group: str = "olcrtc-manager") -> bool:
-    """Даёт группе olcrtc-manager право читать сертификат Let's Encrypt.
-    
-    По умолчанию /etc/letsencrypt/live/ доступен только root. olcrtc-manager
-    бинарник запускается от пользователя olcrtc-manager (если есть) или root.
-    
-    Returns:
-      True если права настроены или не нужны (запуск от root).
-    """
-    # Если пользователь olcrtc-manager не существует — менеджер запускается
-    # от root (через systemd unit), права не нужны.
-    r = _run(["getent", "passwd", group], capture=True, check=False, quiet=True)
-    if r.returncode != 0:
-        return True  # запуск от root, ок
-    
-    # chgrp -R olcrtc-manager /etc/letsencrypt/live/<domain>/
-    domain_dir = cert_path.parent
-    parent_dir = domain_dir.parent
-    
-    # Даём группе olcrtc-manager traverse право на /etc/letsencrypt/live/
-    _run(["chmod", "o+x", str(parent_dir)], check=False, quiet=True)
-    # chgrp на директорию домена + рекурсивно на файлы
-    _run(["chgrp", "-R", group, str(domain_dir)], check=False, quiet=True)
-    _run(["chmod", "-R", "g+rX", str(domain_dir)], check=False, quiet=True)
-    
-    return True
-
-
-def _apply_letsencrypt_tls(domain: str) -> bool:
-    """Переключает olcrtc-manager на Let's Encrypt сертификат для домена.
-    
-    1. Получает сертификат через obtain_ssl_cert(domain) если его нет.
-    2. Даёт группе olcrtc-manager право читать сертификат.
-    3. Обновляет panel.env: OLCRTC_MANAGER_TLS_CERT/KEY → пути к LE сертификату.
-    4. Перезапускает olcrtc-manager.
-    
-    Returns:
-      True при успехе.
-    """
-    if not MGR_PANEL_ENV.exists():
-        _error("panel.env не найден — сначала установите olcrtc-manager.")
-        return False
-    
-    # 1. Получаем сертификат.
-    cert_key = _find_le_cert(domain)
-    if cert_key is None:
-        _info(f"SSL-сертификат для {domain} не найден, получаем через certbot...")
-        try:
-            from chimera.modules.ssl_certbot import obtain_ssl_cert
-            obtain_ssl_cert(domain)
-        except Exception as e:
-            _error(f"Не удалось получить SSL-сертификат: {e}")
-            return False
-        cert_key = _find_le_cert(domain)
-        if cert_key is None:
-            _error(f"SSL-сертификат для {domain} так и не получен")
-            return False
-    
-    cert_path, key_path = cert_key
-    _info(f"Используем Let's Encrypt сертификат: {cert_path}")
-    
-    # 2. Даём olcrtc-manager права читать.
-    _grant_cert_read_access(cert_path)
-    
-    # 3. Обновляем panel.env — заменяем TLS_CERT и TLS_KEY пути.
-    env_text = MGR_PANEL_ENV.read_text()
-    new_lines = []
-    for line in env_text.splitlines():
-        if line.startswith("OLCRTC_MANAGER_TLS_CERT="):
-            new_lines.append(f"OLCRTC_MANAGER_TLS_CERT='{cert_path}'")
-        elif line.startswith("OLCRTC_MANAGER_TLS_KEY="):
-            new_lines.append(f"OLCRTC_MANAGER_TLS_KEY='{key_path}'")
-        else:
-            new_lines.append(line)
-    MGR_PANEL_ENV.write_text("\n".join(new_lines) + "\n")
-    MGR_PANEL_ENV.chmod(0o600)
-    _info("panel.env обновлён — пути к Let's Encrypt сертификату прописаны")
-    
-    # 4. Перезапуск.
-    _run(["systemctl", "restart", "olcrtc-manager"],
-         check=False, quiet=True, timeout=20)
-    _success(f"olcrtc-manager переключён на Let's Encrypt сертификат для домена {domain}")
-    return True
-
-
-def _apply_self_signed_tls(public_ip: str) -> bool:
-    """Переключает olcrtc-manager обратно на self-signed сертификат.
-    
-    1. Генерирует новый self-signed сертификат (если его нет).
-    2. Обновляет panel.env: TLS_CERT/KEY → пути к self-signed.
-    3. Перезапускает olcrtc-manager.
-    
-    Returns:
-      True при успехе.
-    """
-    if not MGR_PANEL_ENV.exists():
-        _error("panel.env не найден — сначала установите olcrtc-manager.")
-        return False
-    
-    # 1. Генерируем self-signed если его нет.
-    if not (MGR_TLS_CRT.exists() and MGR_TLS_KEY.exists()):
-        if not _generate_tls_cert(public_ip):
-            _error("Не удалось сгенерировать self-signed TLS")
-            return False
-    
-    # 2. Обновляем panel.env.
-    env_text = MGR_PANEL_ENV.read_text()
-    new_lines = []
-    for line in env_text.splitlines():
-        if line.startswith("OLCRTC_MANAGER_TLS_CERT="):
-            new_lines.append(f"OLCRTC_MANAGER_TLS_CERT='{MGR_TLS_CRT}'")
-        elif line.startswith("OLCRTC_MANAGER_TLS_KEY="):
-            new_lines.append(f"OLCRTC_MANAGER_TLS_KEY='{MGR_TLS_KEY}'")
-        else:
-            new_lines.append(line)
-    MGR_PANEL_ENV.write_text("\n".join(new_lines) + "\n")
-    MGR_PANEL_ENV.chmod(0o600)
-    _info("panel.env обновлён — пути к self-signed сертификату прописаны")
-    
-    # 3. Перезапуск.
-    _run(["systemctl", "restart", "olcrtc-manager"],
-         check=False, quiet=True, timeout=20)
-    _success("olcrtc-manager переключён на self-signed сертификат (доступ по IP)")
-    return True
-
-
-def _tls_mode_status() -> dict:
-    """Возвращает текущий режим TLS для olcrtc-manager.
-    
-    Returns:
-      dict с ключами:
-        mode: 'letsencrypt' | 'self_signed' | 'unknown'
-        domain: str | None (для letsencrypt)
-        cert_path: str
-        key_path: str
-    """
-    if not MGR_PANEL_ENV.exists():
-        return {"mode": "unknown"}
-    
-    cert_path = ""
-    key_path  = ""
-    for line in MGR_PANEL_ENV.read_text().splitlines():
-        if line.startswith("OLCRTC_MANAGER_TLS_CERT="):
-            cert_path = line.split("=", 1)[1].strip().strip("'\"")
-        elif line.startswith("OLCRTC_MANAGER_TLS_KEY="):
-            key_path = line.split("=", 1)[1].strip().strip("'\"")
-    
-    if "/etc/letsencrypt/live/" in cert_path:
-        # Let's Encrypt режим — извлекаем домен.
-        parts = cert_path.split("/")
-        if len(parts) >= 5 and parts[3] == "live":
-            domain = parts[4]
-            return {"mode": "letsencrypt", "domain": domain,
-                    "cert_path": cert_path, "key_path": key_path}
-        return {"mode": "letsencrypt", "domain": None,
-                "cert_path": cert_path, "key_path": key_path}
-    
-    if cert_path == str(MGR_TLS_CRT) and key_path == str(MGR_TLS_KEY):
-        return {"mode": "self_signed", "domain": None,
-                "cert_path": cert_path, "key_path": key_path}
-    
-    return {"mode": "unknown", "cert_path": cert_path, "key_path": key_path}
-
-
-def _toggle_tls_mode() -> None:
-    """Меню переключения режима TLS для olcrtc-manager.
-    
-    Показывает текущий режим и позволяет переключиться:
-      - Let's Encrypt (домен) — доверенный сертификат
-      - Self-signed (IP) — браузер предупредит
-    """
-    if not _manager_installed():
-        _warn("olcrtc-manager не установлен.")
-        return
-    
-    status = _tls_mode_status()
-    mode = status.get("mode", "unknown")
-    domain = status.get("domain")
-    
-    if mode == "letsencrypt":
-        mode_label = "Let's Encrypt"
-    elif mode == "self_signed":
-        mode_label = "Self-signed"
-    else:
-        mode_label = "неизвестно"
-    
-    if domain:
-        _info(f"Текущий режим TLS: {mode_label} ({domain})")
-    else:
-        _info(f"Текущий режим TLS: {mode_label}")
-    
-    print()
-    print(f"  {CYAN}1{NC}. Let's Encrypt (домен) — доверенный сертификат")
-    print(f"  {CYAN}2{NC}. Self-signed (по IP) — браузер предупредит")
-    try:
-        ch = input(f"{CYAN}Выбор [Enter=отмена]: {NC}").strip()
-    except (EOFError, KeyboardInterrupt):
-        return
-    
-    if ch == "1":
-        # Спрашиваем домен.
-        try:
-            from chimera._core import PARAM_DOMAIN
-        except Exception:
-            PARAM_DOMAIN = ""
-        default_domain = PARAM_DOMAIN or ""
-        prompt = f"{CYAN}Домен"
-        if default_domain:
-            prompt += f" (Enter={default_domain})"
-        prompt += f": {NC}"
-        try:
-            domain = input(prompt).strip() or default_domain
-        except (EOFError, KeyboardInterrupt):
-            return
-        if not domain:
-            _warn("Домен не указан — отмена.")
-            return
-        _apply_letsencrypt_tls(domain)
-    elif ch == "2":
-        public_ip = _get_public_ip() or "127.0.0.1"
-        _apply_self_signed_tls(public_ip)
-    # else: отмена
-
-
-def _configure_manager(locations: list) -> bool:
-    """Настраивает manager panel со списком locations.
-    
-    НЕ перегенерирует panel.env если уже существует (пароль не меняется!).
-    НЕ перегенерирует TLS если уже существует.
-    
-    Args:
-      locations: список [{name, carrier, transport, room_id, key, payload}, ...]
-    
-    Returns:
-      True при успехе.
-    """
-    st = _load_state()
-    
-    # Публичный IP.
-    public_ip = _get_public_ip()
-    if not public_ip:
-        _warn("Не удалось определить публичный IP — TLS будет без IP SAN")
-        public_ip = "127.0.0.1"
-    
-    # 1. Гарантировать panel.env, TLS, systemd, UFW (без перегенерации если уже есть).
-    admin_user, admin_pass = _ensure_panel_initialized(public_ip)
-    _ensure_tls_and_unit(public_ip)
-    
-    # 2. Применить config.json + перезапуск.
-    active = _apply_config(locations)
-    
-    # 3. Сохранение state.
-    # Генерируем OlcBox URI для каждого location.
-    for loc in locations:
-        loc["olcbox_uri"] = _generate_olcbox_uri(
-            loc["carrier"], loc["transport"], loc["room_id"],
-            loc["key"], loc["name"]
-        )
-    
-    st["config"] = {
-        "panel_url": f"https://{public_ip}:{MGR_PORT}/admin",
-        "admin_user": admin_user,
-        "admin_pass": admin_pass,
-        "public_ip": public_ip,
-        "locations": locations,
-    }
-    _save_state(st)
-    
-    return active
-
-
-def _uninstall_manager() -> bool:
-    """Полное удаление manager panel: сервис, бинарники, конфиги, UFW."""
-    _info("Удаление olcrtc-manager...")
-
-    # 1. Остановить сервис.
-    _run(["systemctl", "stop", "olcrtc-manager"], check=False, quiet=True, timeout=20)
-    _run(["systemctl", "disable", "olcrtc-manager"], check=False, quiet=True, timeout=20)
-
-    # 2. Удалить systemd unit.
-    MGR_UNIT_FILE.unlink(missing_ok=True)
-    _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
-
-    # 3. UFW — закрыть порт через port_registry.
-    try:
-        from chimera.modules.port_registry import (
-            ufw_close_port, port_unregister,
-        )
-        ufw_close_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
-                       legacy_comments=["olcrtc-manager panel (TLS)"])
-        port_unregister(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp")
-    except Exception:
-        pass
-
-    # 4. Удалить конфиги.
-    shutil.rmtree(MGR_ETC_DIR, ignore_errors=True)
-    shutil.rmtree(MGR_DATA_DIR.parent, ignore_errors=True)
-
-    # 5. Удалить бинарники.
-    OLC_BIN.unlink(missing_ok=True)
-    OLC_MGR_BIN.unlink(missing_ok=True)
-
-    # 6. Сброс state.
-    st = _load_state()
-    st["installed"] = False
-    st["manager_installed"] = False
-    st["config"] = {}
-    _save_state(st)
-
-    _success("olcrtc-manager полностью удалён")
-    return True
-
-
-# =============================================================================
-#  СТАТУС / API ПРОВЕРКИ
-# =============================================================================
-def _manager_service_active() -> bool:
+def _old_manager_running() -> bool:
     r = _run(["systemctl", "is-active", "olcrtc-manager"],
              capture=True, check=False, timeout=10)
-    return r.stdout.strip() == "active"
+    return (r.stdout or "").strip() == "active"
 
 
-def _api_state() -> dict | None:
-    """Запрашивает /api/state через curl (с basic auth из panel.env)."""
-    if not MGR_PANEL_ENV.exists():
-        return None
-    # Читаем креды из panel.env.
-    env_text = MGR_PANEL_ENV.read_text()
-    user = ""
-    passwd = ""
-    for line in env_text.splitlines():
-        if line.startswith("OLCRTC_MANAGER_USER="):
-            user = line.split("=", 1)[1].strip().strip("'\"")
-        elif line.startswith("OLCRTC_MANAGER_PASS="):
-            passwd = line.split("=", 1)[1].strip().strip("'\"")
-    if not user or not passwd:
-        return None
+def _flow_migrate() -> None:
+    """Миграция со старого BigDaddy-manager на lucx-ui.
 
-    r = _run([
-        "curl", "-sk", "--max-time", "10",
-        "-u", f"{user}:{passwd}",
-        f"https://127.0.0.1:{MGR_PORT}/api/state",
-    ], capture=True, check=False, timeout=15)
-    if r.returncode != 0 or not r.stdout:
-        return None
+    Что делает:
+      1. Читает /etc/olcrtc-manager/config.json (locations + clients).
+      2. Для каждой location создаёт olcrtc-инбаунд в панели
+         (провайдер/комната/ключ/транспорт/пресеты сохраняются —
+         клиентские URI НЕ меняются).
+      3. Для каждого client-id создаёт клиента с subId=client-id
+         (старые sub-URL https://IP:8888/sub/<client-id> остаются валидны:
+         subPort=8888, subPath=/sub/).
+      4. TLS: если у старого менеджера был self-signed сертификат —
+         копируем в /etc/x-ui/sub-{tls,tls}.pem и включаем sub-TLS.
+      5. Останавливает и снимает старый olcrtc-manager.service,
+         закрывает конфликт (порт 8888 переходит панели).
+    """
+    print()
+    _box_top("🚚 Миграция BigDaddy-manager → lucx-ui")
+    if not _panel_installed() or not _panel_service_active():
+        _box_row(f"  {RED}Сначала установите панель lucx-ui (пункт 1){NC}")
+        _box_bottom()
+        input(f"{BLUE}  Нажмите Enter...{NC}")
+        return
+    if not MGR_CONFIG.exists():
+        _box_row(f"  {YELLOW}Старый config.json не найден — мигрировать нечего{NC}")
+        _box_bottom()
+        input(f"{BLUE}  Нажмите Enter...{NC}")
+        return
     try:
-        return json.loads(r.stdout)
-    except Exception:
-        return None
+        mgr_cfg = json.loads(MGR_CONFIG.read_text())
+    except Exception as e:
+        _box_row(f"  {RED}config.json не читается: {e}{NC}")
+        _box_bottom()
+        input(f"{BLUE}  Нажмите Enter...{NC}")
+        return
 
+    confirm = input(f"  {YELLOW}Мигрировать {len(mgr_cfg.get('clients', []))} client(s) и их locations? [y/N]:{NC} ").strip().lower()
+    if confirm not in ("y", "yes", "д", "да"):
+        _info("Отменено")
+        input(f"{BLUE}  Нажмите Enter...{NC}")
+        return
 
-def _api_logs(room_id: str) -> str:
-    """Запрашивает /api/logs через curl."""
-    if not MGR_PANEL_ENV.exists():
-        return ""
-    env_text = MGR_PANEL_ENV.read_text()
-    user = ""
-    passwd = ""
-    for line in env_text.splitlines():
-        if line.startswith("OLCRTC_MANAGER_USER="):
-            user = line.split("=", 1)[1].strip().strip("'\"")
-        elif line.startswith("OLCRTC_MANAGER_PASS="):
-            passwd = line.split("=", 1)[1].strip().strip("'\"")
-    if not user or not passwd:
-        return ""
+    # 1. Инбаунды из locations всех клиентов (location без client_id → "wb").
+    all_locs = []
+    for client in mgr_cfg.get("clients", []):
+        cid = client.get("client-id", "wb")
+        for loc in client.get("locations", []):
+            room_id = loc.get("endpoint", {}).get("room_id", "")
+            key = loc.get("endpoint", {}).get("key", "")
+            carrier = loc.get("carrier", "wbstream")
+            transport = loc.get("transport", {}).get("type", "vp8channel")
+            payload = loc.get("transport", {}).get("payload", {})
+            all_locs.append({
+                "name": loc.get("name", f"loc-{len(all_locs) + 1}"),
+                "client_id": cid,
+                "carrier": carrier,
+                "transport": transport,
+                "room_id": room_id,
+                "key": key,
+                "payload": payload,
+            })
 
-    # transport из state.
+    created_ids = []
+    for loc in all_locs:
+        _info(f"Инбаунд: {loc['name']} ({loc['carrier']}/{loc['transport']})...")
+        ib = _api_add_inbound(loc)
+        if ib:
+            created_ids.append(ib.get("id"))
+        else:
+            _warn(f"  Инбаунд {loc['name']} не создан — проверьте провайдера/комнату")
+
+    # 2. Клиенты: subId = старый client-id (URL подписки сохраняется).
+    for client in mgr_cfg.get("clients", []):
+        cid = client.get("client-id", "wb")
+        email = f"{cid}@olcrtc.local"
+        quota = int(client.get("quota", {}).get("used_bytes", 0) or 0)
+        _info(f"Клиент: {cid} (subId={cid}, перенесён трафик {_fmt_size(quota)})...")
+        if _api_add_client(email, cid, created_ids):
+            _success(f"  {cid}: sub-URL сохранён → {_sub_url(cid)}")
+        else:
+            _warn(f"  Клиент {cid} не создан")
+
+    # 3. Sub-сервер: порт 8888, путь /sub/ (совместимость URL).
+    _ensure_sub_server()
+
+    # 4. TLS от старого менеджера (если был) — на sub-сервер панели.
+    s = _api_get_settings()
+    if s and MGR_TLS_CRT.exists() and MGR_TLS_KEY.exists():
+        try:
+            sub_crt = Path("/etc/x-ui/sub-tls.crt")
+            sub_key = Path("/etc/x-ui/sub-tls.key")
+            shutil.copy2(MGR_TLS_CRT, sub_crt)
+            shutil.copy2(MGR_TLS_KEY, sub_key)
+            body = dict(s)
+            body["subCertFile"] = str(sub_crt)
+            body["subKeyFile"] = str(sub_key)
+            if _api_update_settings(body):
+                st = _load_state()
+                _panel_cfg(st)["sub"]["tls"] = True
+                _save_state(st)
+                _info("Self-signed TLS старого менеджера перенесён на sub-сервер (https сохранён)")
+        except Exception as e:
+            _warn(f"TLS-перенос не удался: {e}")
+
+    # 5. Останавливаем и снимаем старый менеджер (порт 8888 → панели).
+    _info("Останавливаю olcrtc-manager.service...")
+    _run(["systemctl", "stop", "olcrtc-manager"], check=False, quiet=True, timeout=30)
+    _run(["systemctl", "disable", "olcrtc-manager"], check=False, quiet=True, timeout=30)
+    _OLD_MANAGER_UNIT_FILE.unlink(missing_ok=True)
+    _run(["systemctl", "daemon-reload"], check=False, quiet=True, timeout=15)
+    _run(["systemctl", "restart", PANEL_SERVICE], check=False, quiet=True, timeout=60)
+
     st = _load_state()
-    transport = st.get("config", {}).get("transport", "vp8channel")
+    st["migrated_from_manager"] = True
+    st.pop("pending_legacy_locations", None)
+    _save_state(st)
+    _sync_state_from_panel()
 
-    r = _run([
-        "curl", "-sk", "--max-time", "10",
-        "-u", f"{user}:{passwd}",
-        f"https://127.0.0.1:{MGR_PORT}/api/logs/?client_id=wb&room_id={room_id}&transport={transport}",
-    ], capture=True, check=False, timeout=15)
-    return r.stdout if r.returncode == 0 else ""
+    print()
+    _box_top("✅ Миграция завершена")
+    _box_row(f"  {BOLD}Туннелей создано:{NC} {len(created_ids)}")
+    _box_row(f"  {BOLD}Sub-URL клиента wb:{NC} {CYAN}{_sub_url('wb')}{NC}")
+    _box_row(f"  {DIM}Старый менеджер остановлен; /etc/olcrtc-manager оставлен как архив.{NC}")
+    _box_bottom()
+    input(f"{BLUE}  Нажмите Enter...{NC}")
 
 
 # =============================================================================
-#  TUI: КОНФИГУРАЦИЯ
+#  TUI: КОНФИГУРАЦИЯ ТУННЕЛЕЙ (locations = olcrtc-инбаунды)
 # =============================================================================
 def _ask_carrier() -> str | None:
-    """Спрашивает carrier (провайдера). Возвращает строку ('wbstream'/'jitsi'/'telemost') или None."""
+    """Спрашивает carrier. Возвращает имя или None."""
     print()
-    _box_top("Выберите провайдера")
+    _box_top("Выберите провайдера (карьер-переносчик)")
     _box_row()
     for k, (_, title, hint) in CARRIERS.items():
         _box_item(k, f"{title}  {DIM}— {hint}{NC}")
@@ -1591,17 +1536,10 @@ def _ask_carrier() -> str | None:
 
 
 def _ask_transport(carrier: str) -> str | None:
-    """Спрашивает transport для выбранного carrier. Возвращает строку или None."""
+    """Спрашивает transport для carrier (по матрице совместимости)."""
     carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == carrier), carrier)
-    # Не все комбинации carrier+transport поддерживаются olcrtc-manager.
-    # WB Stream поддерживает ТОЛЬКО vp8channel.
-    SUPPORTED_TRANSPORTS = {
-        "wbstream": {"2"},  # только vp8channel
-        "jitsi":    {"1", "2", "3", "4"},  # все
-        "telemost": {"1", "2", "3", "4"},  # все
-    }
     allowed = SUPPORTED_TRANSPORTS.get(carrier, {"2"})
-    default_t = "2" if "2" in allowed else sorted(allowed)[0]
+    default_t = "2" if "2" in allowed else sorted(allowed, key=int)[0]
 
     print()
     _box_top("Транспорт (маскировка)")
@@ -1623,8 +1561,32 @@ def _ask_transport(carrier: str) -> str | None:
     return TRANSPORTS[t_choice][0]
 
 
+def _salutejazz_gen_room() -> str | None:
+    """Генерирует комнату SaluteJazz через core: `olcrtc` с mode: gen.
+
+    Провайдер умеет создавать комнату анонимным POST и печатает
+    <code>:<password> (configuration.ru.md форка).
+    """
+    if not _olcrtc_installed():
+        return None
+    gen_yaml = Path("/tmp/olcrtc-gen.yaml")
+    try:
+        gen_yaml.write_text("mode: gen\nauth:\n  provider: salutejazz\n")
+        r = _run([str(OLC_BIN), str(gen_yaml)], capture=True, check=False, timeout=60)
+        text = (r.stdout or "") + (r.stderr or "")
+        # Печатает комнату вида <code>:<password>.
+        m = re.search(r"([A-Za-z0-9_-]{4,}:[A-Za-z0-9_-]{4,})", text)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    finally:
+        gen_yaml.unlink(missing_ok=True)
+    return None
+
+
 def _ask_room_id(carrier: str) -> str | None:
-    """Спрашивает room_id для выбранного carrier. Возвращает строку или None."""
+    """Спрашивает room_id по провайдеру (форматы — configuration.ru.md)."""
     carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == carrier), carrier)
     print()
     if carrier == "jitsi":
@@ -1632,38 +1594,63 @@ def _ask_room_id(carrier: str) -> str | None:
         _box_row(f"  {DIM}Для Jitsi комната генерируется автоматически.{NC}")
         _box_row(f"  {DIM}Просто нажмите Enter.{NC}")
         _box_bottom()
-        room_id = f"https://meet.jitsi.ru/{secrets.token_hex(8)}"
+        room_id = f"https://meet.jit.si/{secrets.token_hex(8)}"
         _info(f"Сгенерирована комната: {room_id}")
         return room_id
-    else:
-        _box_top(f"Комната {carrier_title}")
-        _box_row(f"  {YELLOW}Комнату нужно создать вручную:{NC}")
-        _box_row(f"  {CYAN}{ROOM_CREATE_URL[carrier]}{NC}")
-        _box_row(f"  {DIM}Откройте ссылку в браузере, начните звонок{NC}")
-        _box_row(f"  {DIM}и скопируйте ID комнаты из URL.{NC}")
-        _box_sep()
-        _box_row(f"  {DIM}Для WB Stream: https://stream.wb.ru/room/<ROOM_ID>{NC}")
-        _box_row(f"  {DIM}ROOM_ID — последняя часть URL после /room/{NC}")
+
+    if carrier == "salutejazz":
+        _box_top("SaluteJazz — комната")
+        _box_row(f"  {DIM}olcrtc умеет создавать комнату SaluteJazz сам{NC}")
+        _box_row(f"  {DIM}(анонимный POST, формат <code>:<password>).{NC}")
         _box_bottom()
         try:
-            room_id = input(f"{CYAN}  Вставьте ROOM_ID:{NC} ").strip()
+            ch = input(f"{CYAN}  [1] Сгенерировать автоматически / [2] Вставить вручную [1]:{NC} ").strip() or "1"
         except (EOFError, KeyboardInterrupt):
             return None
-        if not room_id:
-            _warn("ROOM_ID не указан")
-            return None
-        return room_id
+        if ch == "1":
+            room_id = _salutejazz_gen_room()
+            if room_id:
+                _success(f"Сгенерирована комната: {room_id}")
+                return room_id
+            _warn("Автогенерация не удалась (core не собран/сеть) — введите вручную")
+        room_id = input(f"{CYAN}  Комната <code>:<password> (или ID):{NC} ").strip()
+        if room_id:
+            return room_id
+        _warn("Комната не указана")
+        return None
+
+    # telemost / wbstream / vkcalls / mtslink — ручное создание.
+    _box_top(f"Комната {carrier_title}")
+    _box_row(f"  {YELLOW}Комнату нужно создать вручную:{NC}")
+    _box_row(f"  {CYAN}{ROOM_CREATE_URL.get(carrier, '?')}{NC}")
+    _box_row(f"  {DIM}Откройте сервис, начните звонок/встречу{NC}")
+    _box_row(f"  {DIM}и скопируйте ID/ссылку комнаты из URL.{NC}")
+    _box_sep()
+    if carrier == "wbstream":
+        _box_row(f"  {DIM}WB Stream: https://stream.wb.ru/room/<ROOM_ID>{NC}")
+        _box_row(f"  {DIM}ROOM_ID — последняя часть URL после /room/{NC}")
+    elif carrier == "vkcalls":
+        _box_row(f"  {DIM}VK Calls: ссылка входа https://vk.ru/call/join/<id>{NC}")
+        _box_row(f"  {DIM}— вставляется как есть{NC}")
+    elif carrier == "mtslink":
+        _box_row(f"  {DIM}МТС Линк: постоянная встреча https://my.mts-link.ru/j/<owner>/<event>{NC}")
+        _box_row(f"  {DIM}— вставляется как есть (гость входит без организатора){NC}")
+    _box_bottom()
+    try:
+        room_id = input(f"{CYAN}  Вставьте комнату/ссылку:{NC} ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not room_id:
+        _warn("Комната не указана")
+        return None
+    return room_id
 
 
 def _ask_location_name(existing_names: list) -> str | None:
-    """Спрашивает имя для новой location. Возвращает строку или None.
-    
-    Имя должно быть уникальным (не в existing_names).
-    Дефолтное имя генерируется на основе carrier.
-    """
+    """Имя локации (уникальное, латиница/цифры/дефис)."""
     print()
     _box_top("Имя location")
-    _box_row(f"  {DIM}Имя используется в OlcBox URI ($name в конце).{NC}")
+    _box_row(f"  {DIM}Имя используется в OlcBox URI ($name в конце) и в панели.{NC}")
     _box_row(f"  {DIM}Должно быть уникальным. Допустимы латиница, цифры, дефис.{NC}")
     _box_bottom()
     try:
@@ -1682,32 +1669,45 @@ def _ask_location_name(existing_names: list) -> str | None:
     return name
 
 
+def _ask_payload(transport: str) -> dict:
+    """Пресеты payload по транспорту (для vp8 — как раньше)."""
+    presets = TRANSPORT_PAYLOAD_PRESETS.get(transport)
+    payload = dict(TRANSPORT_PAYLOADS.get(transport, {}))
+    if not presets:
+        return payload
+    print()
+    _box_top("Пресет производительности")
+    for k, (title, _pl, hint) in presets.items():
+        _box_item(k, f"{title}  {DIM}— {hint}{NC}")
+    _box_bottom()
+    try:
+        ch = input(f"{CYAN}  Пресет [1]:{NC} ").strip() or "1"
+    except (EOFError, KeyboardInterrupt):
+        return payload
+    if ch in presets:
+        payload = dict(presets[ch][1])
+    return payload
+
+
 def _collect_location(existing_names: list) -> dict | None:
-    """Интерактивно собирает параметры для новой/изменяемой location.
-    
-    Returns:
-      dict {name, carrier, transport, room_id, key, payload} или None при отмене.
+    """Интерактивно собирает параметры новой локации.
+
+    Returns: {name, carrier, transport, room_id, key, payload} или None.
     """
     carrier = _ask_carrier()
     if not carrier:
         return None
-    
     transport = _ask_transport(carrier)
     if not transport:
         return None
-    
     room_id = _ask_room_id(carrier)
     if not room_id:
         return None
-    
     name = _ask_location_name(existing_names)
     if not name:
         return None
-    
-    # Генерация key (hex 32, как в гайде).
+    payload = _ask_payload(transport)
     key = secrets.token_hex(32)
-    payload = TRANSPORT_PAYLOADS.get(transport, {}).copy()
-    
     return {
         "name": name,
         "carrier": carrier,
@@ -1718,86 +1718,76 @@ def _collect_location(existing_names: list) -> dict | None:
     }
 
 
-def _flow_configure() -> None:
-    """Интерактивное управление locations manager panel.
-    
-    Меню:
-      - Показать список существующих locations
-      - [1] Добавить новую location
-      - [2] Удалить location
-      - [3] Изменить location
-      - [4] Показать все OlcBox URI
-    """
+def _flow_tunnels() -> None:
+    """Управление туннелями (olcrtc-инбаундами) через панель."""
     while True:
-        st = _load_state()
-        cfg = st.get("config", {})
-        locations = cfg.get("locations", [])
-        
+        st = _sync_state_from_panel()
+        locations = st.get("locations", [])
+
         print()
-        _box_top("⚙️  Настройка olcRTC Manager Panel — Locations")
+        _box_top("⚙️  Туннели olcRTC (инбаунды панели lucx-ui)")
         _box_row()
-        _box_row(f"  {BOLD}Текущие locations ({len(locations)}):{NC}")
+        _box_row(f"  {BOLD}Текущие туннели ({len(locations)}):{NC}")
         if not locations:
-            _box_row(f"  {DIM}  (нет — добавьте первую){NC}")
+            _box_row(f"  {DIM}  (нет — добавьте первый){NC}")
         else:
             for i, loc in enumerate(locations, 1):
                 carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == loc.get("carrier", "")), loc.get("carrier", "?"))
-                _box_row(f"  {GREEN}[{i}]{NC} {BOLD}{loc.get('name', '?')}{NC}  {DIM}— {carrier_title}/{loc.get('transport', '?')}, room={loc.get('room_id', '?')[:40]}...{NC}")
+                mark = f"{GREEN}●{NC}" if loc.get("enabled", True) else f"{RED}○{NC}"
+                _box_row(f"  {GREEN}[{i}]{NC} {mark} {BOLD}{loc.get('name', '?')}{NC}  {DIM}— {carrier_title}/{loc.get('transport', '?')}, room={str(loc.get('room_id', '?'))[:40]}{NC}")
         _box_sep()
-        _box_item("1", f"{GREEN}➕  Добавить location{NC}")
+        _box_item("1", f"{GREEN}➕  Добавить туннель{NC}")
         if locations:
-            _box_item("2", f"{YELLOW}🗑️  Удалить location{NC}")
-            _box_item("3", "✏️  Изменить location")
-            _box_item("4", "📄  Показать все OlcBox URI")
+            _box_item("2", f"{YELLOW}🗑️  Удалить туннель{NC}")
+            _box_item("3", "✏️  Изменить туннель")
+            _box_item("4", "⏯️  Вкл/выкл туннель")
+            _box_item("5", "📄  Показать все OlcBox URI")
         _box_row()
         _box_back()
         _box_bottom()
-        
+
         try:
             ch = input(f"{CYAN}Выбор:{NC} ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return
-        
         if ch in ("q", ""):
             return
-        
+
         if ch == "1":
-            # Добавить location.
             existing_names = [loc.get("name", "") for loc in locations]
             new_loc = _collect_location(existing_names)
             if not new_loc:
                 input(f"{BLUE}  Нажмите Enter...{NC}")
                 continue
-            
             print()
-            _info(f"Добавляю location '{new_loc['name']}' ({new_loc['carrier']}/{new_loc['transport']})...")
-            locations.append(new_loc)
-            ok = _configure_manager(locations)
-            
-            if ok:
-                _success("Location добавлена, manager перезапущен!")
-                # Показать OlcBox URI для новой location.
+            _info(f"Создаю инбаунд '{new_loc['name']}' ({new_loc['carrier']}/{new_loc['transport']})...")
+            ib = _api_add_inbound(new_loc)
+            if ib:
+                loc_out = dict(new_loc)
+                loc_out["id"] = ib.get("id")
+                loc_out["uri"] = _generate_olcbox_uri(
+                    new_loc["carrier"], new_loc["transport"], new_loc["room_id"],
+                    new_loc["key"], new_loc["name"], new_loc.get("payload"))
+                _success("Туннель создан, сайдкар olcrtc поднят панелью!")
                 print()
-                _box_top("✅ Location добавлена")
-                _box_row(f"  {BOLD}Имя:{NC}        {new_loc['name']}")
-                _box_row(f"  {BOLD}Carrier:{NC}    {new_loc['carrier']}")
-                _box_row(f"  {BOLD}Transport:{NC}  {new_loc['transport']}")
-                _box_row(f"  {BOLD}Room ID:{NC}    {new_loc['room_id']}")
-                _box_row(f"  {BOLD}Key:{NC}        {new_loc['key']}")
+                _box_top("✅ Туннель добавлен")
+                _box_row(f"  {BOLD}Имя:{NC}        {loc_out['name']}")
+                _box_row(f"  {BOLD}Carrier:{NC}    {loc_out['carrier']}")
+                _box_row(f"  {BOLD}Transport:{NC}  {loc_out['transport']}")
+                _box_row(f"  {BOLD}Room ID:{NC}    {loc_out['room_id']}")
+                _box_row(f"  {BOLD}Key:{NC}        {loc_out['key']}")
                 _box_sep()
                 _box_row(f"  {BOLD}OlcBox URI:{NC}")
-                _box_row(f"  {CYAN}{new_loc.get('olcbox_uri', '?')}{NC}")
+                _box_row(f"  {CYAN}{loc_out['uri']}{NC}")
                 _box_bottom()
             else:
-                _warn("Location добавлена в state, но сервис не активен.")
-                _warn("Проверьте: journalctl -u olcrtc-manager -n 30")
+                _warn("Панель отклонила инбаунд — см. ошибку выше")
             input(f"{BLUE}  Нажмите Enter...{NC}")
-        
+
         elif ch == "2" and locations:
-            # Удалить location.
             print()
             try:
-                idx_str = input(f"{CYAN}  Номер location для удаления:{NC} ").strip()
+                idx_str = input(f"{CYAN}  Номер туннеля для удаления:{NC} ").strip()
                 idx = int(idx_str) - 1
             except (ValueError, EOFError, KeyboardInterrupt):
                 _warn("Неверный номер")
@@ -1807,36 +1797,22 @@ def _flow_configure() -> None:
                 _warn("Номер вне диапазона")
                 input(f"{BLUE}  Нажмите Enter...{NC}")
                 continue
-            
             loc = locations[idx]
             confirm = input(f"  {RED}Удалить '{loc.get('name', '?')}'? [y/N]:{NC} ").strip().lower()
             if confirm not in ("y", "yes", "д", "да"):
                 _info("Отменено")
                 input(f"{BLUE}  Нажмите Enter...{NC}")
                 continue
-            
-            del locations[idx]
-            if locations:
-                _info("Удаляю location и перезапускаю manager...")
-                ok = _configure_manager(locations)
-                if ok:
-                    _success("Location удалена, manager перезапущен!")
-                else:
-                    _warn("Location удалена из state, но сервис не активен.")
+            if _api_del_inbound(loc.get("id")):
+                _success(f"Туннель '{loc.get('name')}' удалён (сайдкар снят панелью)")
             else:
-                # Нет больше locations — остановить сервис.
-                _info("Последняя location удалена — останавливаю сервис...")
-                _run(["systemctl", "stop", "olcrtc-manager"],
-                      check=False, quiet=True, timeout=20)
-                _save_state({**st, "config": {**cfg, "locations": []}})
-                _success("Сервис остановлен, locations пусты")
+                _warn("Панель отклонила удаление")
             input(f"{BLUE}  Нажмите Enter...{NC}")
-        
+
         elif ch == "3" and locations:
-            # Изменить location.
             print()
             try:
-                idx_str = input(f"{CYAN}  Номер location для изменения:{NC} ").strip()
+                idx_str = input(f"{CYAN}  Номер туннеля для изменения:{NC} ").strip()
                 idx = int(idx_str) - 1
             except (ValueError, EOFError, KeyboardInterrupt):
                 _warn("Неверный номер")
@@ -1846,101 +1822,269 @@ def _flow_configure() -> None:
                 _warn("Номер вне диапазона")
                 input(f"{BLUE}  Нажмите Enter...{NC}")
                 continue
-            
             old_loc = locations[idx]
-            # Для изменения исключаем имя старой location из existing_names.
             other_names = [loc.get("name", "") for i, loc in enumerate(locations) if i != idx]
             new_loc = _collect_location(other_names)
             if not new_loc:
                 input(f"{BLUE}  Нажмите Enter...{NC}")
                 continue
-            
             print()
-            _info(f"Изменяю location '{old_loc.get('name', '?')}' → '{new_loc['name']}'...")
-            locations[idx] = new_loc
-            ok = _configure_manager(locations)
-            if ok:
-                _success("Location изменена, manager перезапущен!")
+            _info(f"Изменяю туннель '{old_loc.get('name')}' → '{new_loc['name']}'...")
+            if _api_update_inbound(old_loc.get("id"), new_loc):
+                _success("Туннель изменён (сайдкар перезапущен панелью)")
             else:
-                _warn("Location изменена в state, но сервис не активен.")
+                _warn("Панель отклонила изменение")
             input(f"{BLUE}  Нажмите Enter...{NC}")
-        
+
         elif ch == "4" and locations:
-            # Показать все OlcBox URI.
+            print()
+            try:
+                idx_str = input(f"{CYAN}  Номер туннеля для вкл/выкл:{NC} ").strip()
+                idx = int(idx_str) - 1
+            except (ValueError, EOFError, KeyboardInterrupt):
+                continue
+            if idx < 0 or idx >= len(locations):
+                _warn("Номер вне диапазона")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            loc = locations[idx]
+            new_state = not loc.get("enabled", True)
+            if _api_set_inbound_enable(loc.get("id"), new_state):
+                _success(f"Туннель '{loc.get('name')}': {'включён' if new_state else 'выключен'}")
+            else:
+                _warn("Панель отклонила переключение")
+            input(f"{BLUE}  Нажмите Enter...{NC}")
+
+        elif ch == "5" and locations:
             print()
             _box_top("📄 Все OlcBox URI")
             _box_row()
             for i, loc in enumerate(locations, 1):
                 carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == loc.get("carrier", "")), loc.get("carrier", "?"))
                 _box_row(f"  {GREEN}[{i}]{NC} {BOLD}{loc.get('name', '?')}{NC}  {DIM}({carrier_title}/{loc.get('transport', '?')}){NC}")
-                _box_row(f"  {CYAN}{loc.get('olcbox_uri', '?')}{NC}")
+                _box_row(f"  {CYAN}{loc.get('uri', '?')}{NC}")
                 _box_row()
             _box_sep()
-            _box_row(f"  {DIM}Panel: {cfg.get('panel_url', '?')}{NC}")
-            _box_row(f"  {DIM}User:  {cfg.get('admin_user', 'admin')}{NC}")
-            _box_row(f"  {DIM}Pass:  {cfg.get('admin_pass', '?')}{NC}")
+            _box_row(f"  {DIM}Panel: {_panel_url_for_display()}{NC}")
             _box_bottom()
             input(f"{BLUE}  Нажмите Enter...{NC}")
 
 
 # =============================================================================
-#  TUI: СТАТУС
+#  TUI: КЛИЕНТЫ И ПОДПИСКИ
 # =============================================================================
+def _panel_url_for_display() -> str:
+    st = _load_state()
+    p = _panel_cfg(st)
+    ip = _get_public_ip() or "SERVER_IP"
+    bp = (p.get("base_path") or "").strip("/")
+    return f"http://{ip}:{p.get('port', '?')}/{bp}"
+
+
+def _flow_clients() -> None:
+    """Клиенты и подписки (sub-сервер панели)."""
+    while True:
+        st = _sync_state_from_panel()
+        clients = st.get("clients", [])
+        locations = st.get("locations", [])
+
+        print()
+        _box_top("👥 Клиенты и подписки olcRTC")
+        _box_row()
+        _box_row(f"  {BOLD}Клиенты ({len(clients)}):{NC}")
+        if not clients:
+            _box_row(f"  {DIM}  (нет — добавьте первого){NC}")
+        else:
+            for i, c in enumerate(clients, 1):
+                quota = f"{_fmt_size((c.get('up', 0) or 0) + (c.get('down', 0) or 0))}"
+                limit = f"/{_fmt_size((c.get('total_gb', 0) or 0) * 1024**3)}" if c.get("total_gb") else " (безлимит)"
+                _box_row(f"  {GREEN}[{i}]{NC} {BOLD}{c.get('email', '?')}{NC}  {DIM}subId={c.get('sub_id', '?')}, трафик {quota}{limit}{NC}")
+        _box_sep()
+        _box_row(f"  {DIM}Подписки: {SUB_REFRESH_DEFAULT} refresh; формат панели + sub v1 (ghostlane){NC}")
+        _box_row()
+        _box_item("1", f"{GREEN}➕  Добавить клиента{NC}")
+        if clients:
+            _box_item("2", f"{YELLOW}🗑️  Удалить клиента{NC}")
+            _box_item("3", "🔗  Показать sub-URL всех клиентов")
+            _box_item("4", "📦  Экспорт sub v1 файла (ghostlane-контракт)")
+        _box_row()
+        _box_back()
+        _box_bottom()
+
+        try:
+            ch = input(f"{CYAN}Выбор:{NC} ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ch in ("q", ""):
+            return
+
+        if ch == "1":
+            print()
+            try:
+                email = input(f"{CYAN}  Имя клиента (email):{NC} ").strip()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if not email:
+                _warn("Имя не указано")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            try:
+                sub_id = input(f"{CYAN}  SubId [Enter=авто]:{NC} ").strip() or secrets.token_hex(8)
+                gb_str = input(f"{CYAN}  Квота в ГБ [Enter=безлимит]:{NC} ").strip()
+                days_str = input(f"{CYAN}  Срок в днях [Enter=бессрочно]:{NC} ").strip()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            try:
+                total_gb = int(float(gb_str)) if gb_str else 0
+            except ValueError:
+                total_gb = 0
+            try:
+                expiry_days = int(days_str) if days_str else 0
+            except ValueError:
+                expiry_days = 0
+            if not locations:
+                _warn("Нет olcrtc-инбаундов — сначала создайте туннель")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            inbound_ids = [loc.get("id") for loc in locations]
+            _info(f"Добавляю клиента {email} на {len(inbound_ids)} туннель(ей)...")
+            if _api_add_client(email, sub_id, inbound_ids, total_gb, expiry_days):
+                _success(f"Клиент создан; sub-URL: {_sub_url(sub_id)}")
+            input(f"{BLUE}  Нажмите Enter...{NC}")
+
+        elif ch == "2" and clients:
+            print()
+            try:
+                idx_str = input(f"{CYAN}  Номер клиента для удаления:{NC} ").strip()
+                idx = int(idx_str) - 1
+            except (ValueError, EOFError, KeyboardInterrupt):
+                continue
+            if idx < 0 or idx >= len(clients):
+                _warn("Номер вне диапазона")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            c = clients[idx]
+            confirm = input(f"  {RED}Удалить '{c.get('email')}'? [y/N]:{NC} ").strip().lower()
+            if confirm not in ("y", "yes", "д", "да"):
+                _info("Отменено")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            if _api_del_client(c.get("email", "")):
+                _success(f"Клиент '{c.get('email')}' удалён")
+            else:
+                _warn("Панель отклонила удаление")
+            input(f"{BLUE}  Нажмите Enter...{NC}")
+
+        elif ch == "3" and clients:
+            print()
+            _box_top("🔗 Sub-URL клиентов")
+            _box_row()
+            for c in clients:
+                _box_row(f"  {BOLD}{c.get('email', '?')}{NC}  {DIM}(subId={c.get('sub_id', '?')}){NC}")
+                _box_row(f"  {CYAN}{_sub_url(c.get('sub_id', ''))}{NC}")
+                _box_row()
+            _box_bottom()
+            input(f"{BLUE}  Нажмите Enter...{NC}")
+
+        elif ch == "4" and clients:
+            # Экспорт sub v1 (контракт ghostlane/sub.ru.md) для клиента.
+            print()
+            try:
+                idx_str = input(f"{CYAN}  Номер клиента для экспорта sub v1:{NC} ").strip()
+                idx = int(idx_str) - 1
+            except (ValueError, EOFError, KeyboardInterrupt):
+                continue
+            if idx < 0 or idx >= len(clients):
+                _warn("Номер вне диапазона")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            c = clients[idx]
+            st2 = _sync_state_from_panel()
+            locations2 = st2.get("locations", [])
+            ip = _get_public_ip() or ""
+            entries = [{
+                "uri": loc.get("uri", ""),
+                "name": loc.get("name", ""),
+                "ip": ip,
+                "comment": f"{loc.get('carrier')}/{loc.get('transport')}",
+            } for loc in locations2]
+            text = _generate_sub_v1_text(
+                sub_name=f"Chimera olcRTC {c.get('sub_id', '')}",
+                refresh=SUB_REFRESH_DEFAULT,
+                used_bytes=int(c.get("up", 0) or 0) + int(c.get("down", 0) or 0),
+                total_bytes=int(c.get("total_gb", 0) or 0) * 1024**3,
+                entries=entries,
+            )
+            SUB_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            out_file = SUB_EXPORT_DIR / f"{c.get('sub_id', 'client')}.txt"
+            out_file.write_text(text)
+            print()
+            _box_top(f"📦 Sub v1 → {out_file}")
+            _box_row()
+            for line in text.splitlines()[:14]:
+                _box_row(f"  {DIM}{line[:110]}{NC}")
+            _box_bottom()
+            input(f"{BLUE}  Нажмите Enter...{NC}")
+
+
+# =============================================================================
+#  TUI: СТАТУС / ЛОГИ
+# =============================================================================
+def _sidecar_process_for(inbound_id: int) -> bool:
+    """Жив ли сайдкар olcrtc-{id} (процесс с tunnel/olcrtc-{id}.yaml)."""
+    r = _run(["pgrep", "-af", "olcrtc"], capture=True, check=False, timeout=10)
+    for line in (r.stdout or "").splitlines():
+        if re.search(rf"olcrtc-{int(inbound_id)}\.yaml", line):
+            return True
+    return False
+
+
 def _flow_status() -> None:
-    """Показывает статус manager panel через API."""
     print()
-    active = _manager_service_active()
-    _box_top("📊 Статус olcRTC Manager")
-    _box_row(f"  Сервис: {GREEN+'● активен' if active else RED+'○ остановлен'}{NC}")
+    active = _panel_service_active()
+    st = _load_state()
+    p = _panel_cfg(st)
+    _box_top("📊 Статус olcRTC (панель lucx-ui)")
+    _box_row(f"  Панель:    {GREEN+'● активна' if active else RED+'○ остановлена'}{NC}"
+             f"  {DIM}({PANEL_SERVICE}, порт {p.get('port', '?')}){NC}")
+    _box_row(f"  Core:      {GREEN if _olcrtc_installed() else RED}{'● собран' if _olcrtc_installed() else '○ нет'}{NC}"
+             f"  {DIM}(коммит {st.get('core_commit', '?')}){NC}")
+    sub = p.get("sub", {})
+    _box_row(f"  Sub-сервер: {GREEN if sub.get('enabled') else YELLOW}{'● ' + str(sub.get('port', MGR_PORT)) if sub.get('enabled') else '○ выключен'}{NC}")
 
     if active:
-        state = _api_state()
-        if state:
-            _box_sep()
-            # Показываем ключевые поля из API.
-            for client in state.get("clients", []):
-                cid = client.get("client-id", "?")
-                _box_row(f"  Client: {CYAN}{cid}{NC}")
-                for loc in client.get("locations", []):
-                    name = loc.get("name", "?")
-                    status = loc.get("status", "?")
-                    peers = loc.get("peers", "?")
-                    _box_row(f"    Location: {name}")
-                    _box_row(f"    Status:   {status}")
-                    _box_row(f"    Peers:    {peers}")
-        else:
-            _box_row(f"  {YELLOW}API недоступен — проверьте journalctl{NC}")
+        locations = _api_olcrtc_inbounds()
+        clients = _api_list_clients()
+        _box_sep()
+        _box_row(f"  {BOLD}Туннели ({len(locations)}):{NC}")
+        for ib in locations:
+            loc = _inbound_to_location(ib)
+            side = _sidecar_process_for(ib.get("id", -1))
+            mark = f"{GREEN}● туннель/сайдкар жив{NC}" if side and loc.get("enabled") else (
+                f"{YELLOW}○ сайдкар не найден{NC}" if loc.get("enabled") else f"{DIM}отключён{NC}")
+            _box_row(f"    {loc.get('name')}: {mark}  {DIM}({loc.get('carrier')}/{loc.get('transport')}){NC}")
+        _box_row(f"  {BOLD}Клиенты ({len(clients)}):{NC}")
+        for c in clients[:8]:
+            _box_row(f"    {c.get('email', '?')}  {DIM}subId={c.get('subId', '?')}{NC}")
+        if len(clients) > 8:
+            _box_row(f"    {DIM}...и ещё {len(clients) - 8}{NC}")
     _box_bottom()
     input(f"{BLUE}  Нажмите Enter...{NC}")
 
 
-# =============================================================================
-#  TUI: ЛОГИ
-# =============================================================================
 def _flow_logs() -> None:
-    """Показывает логи через API."""
-    st = _load_state()
-    room_id = st.get("config", {}).get("room_id", "")
-    if not room_id:
-        _warn("Нет настроенной комнаты")
-        input(f"{BLUE}  Нажмите Enter...{NC}")
-        return
-
+    """Логи: journalctl панели + сайдкаров olcrtc."""
     print()
-    logs = _api_logs(room_id)
-    _box_top("📋 Логи olcRTC (API)")
-    if not logs:
-        _box_row(f"  {DIM}(пусто или API недоступен){NC}")
+    _box_top("📋 Логи olcRTC (journalctl панели)")
+    r = _run(["journalctl", "-u", PANEL_SERVICE, "-n", "300", "--no-pager"],
+             capture=True, check=False, timeout=30)
+    lines = [ln for ln in (r.stdout or "").splitlines()
+             if "olcrtc" in ln.lower()][-40:]
+    if not lines:
+        _box_row(f"  {DIM}(пусто или панель не запущена){NC}")
     else:
-        try:
-            data = json.loads(logs)
-            lines = data if isinstance(data, list) else [data]
-            for entry in lines[:30]:
-                msg = entry.get("message", str(entry)) if isinstance(entry, dict) else str(entry)
-                _box_row(f"  {DIM}{msg[:120]}{NC}")
-        except Exception:
-            for line in logs.splitlines()[:30]:
-                _box_row(f"  {DIM}{line[:120]}{NC}")
+        for ln in lines:
+            _box_row(f"  {DIM}{ln[:120]}{NC}")
     _box_bottom()
     input(f"{BLUE}  Нажмите Enter...{NC}")
 
@@ -1951,36 +2095,42 @@ def _flow_logs() -> None:
 def _show_guide() -> None:
     os.system("clear")
     print()
-    _box_top("📖 olcRTC — как это работает")
+    _box_top("📖 olcRTC — как это работает (v2.0)")
     _box_row(f"  {DIM}TCP-over-WebRTC: маскирует трафик под видеозвонок{NC}")
-    _box_row(f"  {DIM}в WB Stream / Jitsi / Телемост. Для обхода блокировок{NC}")
-    _box_row(f"  {DIM}по белым спискам.{NC}")
+    _box_row(f"  {DIM}в белосписочных сервисах. Обход блокировок.{NC}")
     _box_sep()
     _box_row(f"  {BOLD}Архитектура:{NC}")
-    _box_row(f"  {WHITE}olcrtc — туннель (TCP-over-WebRTC){NC}")
-    _box_row(f"  {WHITE}olcrtc-manager — веб-панель + API + supervisor{NC}")
-    _box_row(f"  {WHITE}Manager сам запускает и управляет olcrtc процессами.{NC}")
+    _box_row(f"  {WHITE}olcrtc core — форк ghostlane-project/olcrtc (proofkit){NC}")
+    _box_row(f"  {WHITE}lucx-ui — панель (форк 3x-ui, протокол-инбаунд «olcrtc»){NC}")
+    _box_row(f"  {WHITE}Панель сама супервизит olcrtc-сайдкары и отдаёт подписки.{NC}")
+    _box_row(f"  {WHITE}Химера управляет туннелями/клиентами через REST API панели.{NC}")
+    _box_sep()
+    _box_row(f"  {BOLD}Провайдеры (6):{NC}")
+    _box_row(f"  {CYAN}WB Stream{NC}   {DIM}— vp8/sei/video (гост-токен без data){NC}")
+    _box_row(f"  {CYAN}Jitsi{NC}      {DIM}— все 4 транспорта, комната авто{NC}")
+    _box_row(f"  {CYAN}Телемост{NC}   {DIM}— vp8 стабилен{NC}")
+    _box_row(f"  {CYAN}SaluteJazz{NC} {DIM}— datachannel, комната авто (mode: gen){NC}")
+    _box_row(f"  {CYAN}VK Calls{NC}   {DIM}— vp8/video, ссылка vk.ru/call/join/<id>{NC}")
+    _box_row(f"  {CYAN}МТС Линк{NC}  {DIM}— vp8, встреча my.mts-link.ru/j/...{NC}")
+    _box_row(f"  {DIM}(max/none — только CLI core, панель их не принимает){NC}")
     _box_sep()
     _box_row(f"  {BOLD}Что получает пользователь:{NC}")
-    _box_row(f"  {WHITE}1. Веб-панель на https://SERVER_IP:8888/admin{NC}")
-    _box_row(f"  {WHITE}   (self-signed TLS, basic auth){NC}")
-    _box_row(f"  {WHITE}2. API: /api/state, /api/logs{NC}")
-    _box_row(f"  {WHITE}3. OlcBox URI для клиента{NC}")
+    _box_row(f"  {WHITE}1. Веб-панель lucx-ui (порт/креды — в меню «Показать URI»){NC}")
+    _box_row(f"  {WHITE}2. OlcBox URI для клиента: olcrtc://…{NC}")
+    _box_row(f"  {WHITE}3. Подписки: sub-сервер панели + экспорт sub v1{NC}")
     _box_sep()
-    _box_row(f"  {BOLD}Что нужно клиенту:{NC}")
-    _box_row(f"  {WHITE}OlcBox (community клиент olcrtc, alpha) — вводит URI.{NC}")
-    _box_row(f"  {WHITE}Или olcrtc CLI: go build ./cmd/olcrtc{NC}")
-    _box_row(f"  {WHITE}На устройстве появится SOCKS5 прокси.{NC}")
-    _box_sep()
-    _box_row(f"  {BOLD}Провайдеры:{NC}")
-    _box_row(f"  {CYAN}WB Stream{NC}  — комната на stream.wb.ru (нужно создать)")
-    _box_row(f"  {CYAN}Jitsi{NC}      — комната генерируется автоматически")
-    _box_row(f"  {CYAN}Телемост{NC}   — комната на telemost.yandex.ru")
+    _box_row(f"  {BOLD}Клиенты:{NC}")
+    _box_row(f"  {WHITE}OlcBox / owenclave — вводит URI или URL подписки.{NC}")
+    _box_row(f"  {WHITE}ghostlane — KMP-клиент (Android/Desktop/CLI),{NC}")
+    _box_row(f"  {WHITE}подписки sub v1 + olcRTC+VLESS/HySteria2 и др.{NC}")
     _box_sep()
     _box_row(f"  {BOLD}Транспорт (скорость по убыванию):{NC}")
     _box_row(f"  {DIM}datachannel > vp8channel > seichannel > videochannel{NC}")
     _box_sep()
-    _box_row(f"  {YELLOW}Beta-проект. Используйте как запасной канал.{NC}")
+    _box_row(f"  {YELLOW}Wire: OLC2 + OLVC v5 — сервер и клиенты комнаты{NC}")
+    _box_row(f"  {YELLOW}должны быть на совместимых сборках (v0.15+).{NC}")
+    _box_row(f"  {YELLOW}Панель lucx-ui: GPL-3.0 + PolyForm-NC (коммерческое{NC}")
+    _box_row(f"  {YELLOW}использование — по письменному разрешению автора).{NC}")
     _box_bottom()
     input(f"{BLUE}  Нажмите Enter...{NC}")
 
@@ -1992,65 +2142,59 @@ def do_olcrtc_menu() -> None:
     """Интерактивное управление olcRTC: установка, настройка, статус."""
     while True:
         st = _load_state()
-        installed = _olcrtc_installed() and _manager_installed()
-        locations = st.get("config", {}).get("locations", [])
+        p = _panel_cfg(st)
+        installed = _olcrtc_installed() or p.get("installed")
+        locations = st.get("locations", [])
         configured = len(locations) > 0
-        active = _manager_service_active() if installed else False
+        active = _panel_service_active() if p.get("installed") else False
+        old_manager = _old_manager_detected() and not st.get("migrated_from_manager")
 
         os.system("clear")
         print()
-        _box_top("📹 olcRTC — ТУННЕЛЬ ПОД ВИДЕОЗВОНОК (Beta)")
-        _box_row(f"  {DIM}TCP-over-WebRTC: маскирует трафик под звонок в{NC}")
-        _box_row(f"  {DIM}WB Stream / Jitsi / Телемост.{NC}")
+        _box_top("📹 olcRTC — ТУННЕЛЬ ПОД ВИДЕОЗВОНОК (v2.0)")
+        _box_row(f"  {DIM}TCP-over-WebRTC в WB Stream / Jitsi / Телемост /{NC}")
+        _box_row(f"  {DIM}SaluteJazz / VK Calls / МТС Линк. Панель lucx-ui.{NC}")
         _box_sep()
         if not installed:
             _box_row(f"  Статус: {RED}не установлен{NC}")
         else:
-            _box_row(f"  Статус:   {GREEN}● собран{NC}  {DIM}(olcrtc: {st.get('commit','?')}, manager: {st.get('manager_commit','?')}){NC}")
+            _box_row(f"  Core:     {GREEN}● собран{NC}  {DIM}({st.get('core_commit', '?')}){NC}")
+            _box_row(f"  Панель:   {GREEN if active else YELLOW}{'● active' if active else '○ stopped'}{NC}"
+                     f"  {DIM}({PANEL_SERVICE} :{p.get('port', '?')}){NC}")
             if configured:
-                _box_row(f"  Настроен: {GREEN if active else YELLOW}{'● active' if active else '○ stopped'}{NC}  {DIM}({len(locations)} location{'s' if len(locations) != 1 else ''}){NC}")
-                cfg = st.get("config", {})
-                _box_row(f"  Panel:    {CYAN}{cfg.get('panel_url', '?')}{NC}")
-                # Показать первые 3 location.
+                _box_row(f"  Туннели:  {GREEN}{len(locations)}{NC}  {DIM}(см. «Статус»){NC}")
+                _box_row(f"  Panel:    {CYAN}{_panel_url_for_display()}{NC}")
                 for loc in locations[:3]:
                     carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == loc.get("carrier", "")), loc.get("carrier", "?"))
                     _box_row(f"  {DIM}  • {loc.get('name', '?')} — {carrier_title}/{loc.get('transport', '?')}{NC}")
                 if len(locations) > 3:
                     _box_row(f"  {DIM}  • ...и ещё {len(locations) - 3}{NC}")
             else:
-                _box_row(f"  Настроен: {DIM}нет (нужно настроить){NC}")
+                _box_row(f"  Туннели:  {DIM}нет (нужно настроить){NC}")
+        if old_manager:
+            _box_row(f"  {YELLOW}⚠ Обнаружен старый BigDaddy-manager — доступна миграция{NC}")
         _box_sep()
 
         if not installed:
-            _box_item("1", "📥 Установить (сборка olcrtc + olcrtc-manager из исходников)")
+            _box_item("1", "📥 Установить (core форк + панель lucx-ui)")
         else:
-            _box_item("1", "🔄 Обновить (пересборка)")
+            _box_item("1", "🔄 Обновить (core + панель)")
         _box_item("2", "📖 Гайд — как это работает")
         if installed:
-            _box_item("3", "⚙️  Настроить Manager Panel (locations: добавить/удалить/изменить)")
-        if configured:
-            _box_item("4", "📊 Статус (через API)")
-            _box_item("5", "📋 Логи (через API)")
-            _box_item("6", "📄 Показать все OlcBox URI и креды")
-        if installed and configured:
+            _box_item("3", "⚙️  Туннели (добавить/удалить/изменить/вкл-выкл)")
+        if p.get("installed") and active:
+            _box_item("4", "👥 Клиенты и подписки (sub-URL, квоты, sub v1)")
+            _box_item("5", "📊 Статус (панель + сайдкары)")
+            _box_item("6", "📋 Логи olcRTC")
+            _box_item("7", "📄 Показать все OlcBox URI и креды")
+        if old_manager:
+            _box_item("8", f"{YELLOW}🚚 Мигрировать со старого manager{NC}")
+        if p.get("installed"):
             if active:
-                _box_item("7", f"{YELLOW}⏸️  Остановить сервис{NC}")
+                _box_item("9", f"{YELLOW}⏸️  Остановить панель{NC}")
             else:
-                _box_item("7", f"{GREEN}▶️  Запустить сервис{NC}")
-        if installed:
-            _box_item("8", f"{RED}🗑️  Удалить полностью{NC}")
-        if installed:
-            # Показать текущий TLS режим + пункт переключения.
-            _tls_st = _tls_mode_status()
-            _tls_mode = _tls_st.get("mode", "unknown")
-            _tls_domain = _tls_st.get("domain")
-            if _tls_mode == "letsencrypt":
-                _tls_label = f"Let's Encrypt ({_tls_domain or '?'})"
-            elif _tls_mode == "self_signed":
-                _tls_label = "Self-signed (по IP)"
-            else:
-                _tls_label = "неизвестно"
-            _box_item("9", f"🔒  Режим TLS: {CYAN}{_tls_label}{NC}  {DIM}(переключить){NC}")
+                _box_item("9", f"{GREEN}▶️  Запустить панель{NC}")
+            _box_item("0", f"{RED}🗑️  Удалить полностью{NC}")
         _box_row()
         _box_back()
         _box_bottom()
@@ -2066,7 +2210,7 @@ def do_olcrtc_menu() -> None:
         if ch == "1":
             print()
             if _install_or_update():
-                _success("olcrtc и olcrtc-manager установлены/обновлены")
+                _success("olcRTC установлен/обновлён (core форка + панель lucx-ui)")
             else:
                 _error("Установка не удалась — см. сообщения выше")
             input(f"{BLUE}  Нажмите Enter...{NC}")
@@ -2075,88 +2219,81 @@ def do_olcrtc_menu() -> None:
             _show_guide()
 
         elif ch == "3" and installed:
-            _flow_configure()
+            if not (p.get("installed") and active):
+                _warn("Панель не активна — запустите её (пункт 9) или установите")
+                input(f"{BLUE}  Нажмите Enter...{NC}")
+                continue
+            _flow_tunnels()
 
-        elif ch == "4" and configured:
+        elif ch == "4" and p.get("installed") and active:
+            _flow_clients()
+
+        elif ch == "5" and p.get("installed"):
             _flow_status()
 
-        elif ch == "5" and configured:
+        elif ch == "6" and p.get("installed"):
             _flow_logs()
 
-        elif ch == "6" and configured:
-            cfg = st.get("config", {})
+        elif ch == "7" and configured:
             print()
             _box_top("📄 OlcBox URI и креды")
-            _box_row(f"  Panel URL:  {CYAN}{cfg.get('panel_url', '?')}{NC}")
-            _box_row(f"  User:       {CYAN}{cfg.get('admin_user', 'admin')}{NC}")
-            _box_row(f"  Password:   {YELLOW}{cfg.get('admin_pass', '?')}{NC}")
+            _box_row(f"  Panel URL:  {CYAN}{_panel_url_for_display()}{NC}")
+            _box_row(f"  User:       {CYAN}{p.get('username', 'admin')}{NC}")
+            _box_row(f"  Password:   {YELLOW}{p.get('password', '?')}{NC}")
+            _box_row(f"  API Token:  {DIM}{(p.get('api_token', '') or '?')[:24]}…{NC}")
+            _box_row(f"  Sub-URL:    {CYAN}{_sub_url('SUB_ID')}{NC}")
             _box_sep()
-            _box_row(f"  {BOLD}Locations ({len(locations)}):{NC}")
+            _box_row(f"  {BOLD}Туннели ({len(locations)}):{NC}")
             _box_row()
             for i, loc in enumerate(locations, 1):
                 carrier_title = next((t for k, (c, t, _) in CARRIERS.items() if c == loc.get("carrier", "")), loc.get("carrier", "?"))
                 _box_row(f"  {GREEN}[{i}]{NC} {BOLD}{loc.get('name', '?')}{NC}  {DIM}({carrier_title}/{loc.get('transport', '?')}){NC}")
-                _box_row(f"  {CYAN}{loc.get('olcbox_uri', '?')}{NC}")
+                _box_row(f"  {CYAN}{loc.get('uri', '?')}{NC}")
                 _box_row(f"  {DIM}Room ID: {loc.get('room_id', '?')}{NC}")
                 _box_row(f"  {DIM}Key:     {loc.get('key', '?')}{NC}")
                 _box_row()
             _box_bottom()
             input(f"{BLUE}  Нажмите Enter...{NC}")
 
-        elif ch == "7" and installed and configured:
+        elif ch == "8" and old_manager:
+            _flow_migrate()
+
+        elif ch == "9" and p.get("installed"):
             print()
             if active:
-                # Остановить сервис + закрыть порт в UFW.
-                _info("Останавливаю olcrtc-manager...")
-                _run(["systemctl", "stop", "olcrtc-manager"],
-                     check=False, quiet=True, timeout=20)
+                _info("Останавливаю панель...")
+                _run(["systemctl", "stop", PANEL_SERVICE],
+                     check=False, quiet=True, timeout=30)
                 time.sleep(1)
-                # Закрыть порт 8888 через port_registry.
-                try:
-                    from chimera.modules.port_registry import (
-                        ufw_close_port, port_unregister,
-                    )
-                    ufw_close_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
-                                   legacy_comments=["olcrtc-manager panel (TLS)"])
-                    port_unregister(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp")
-                except Exception as e:
-                    _warn(f"UFW: не удалось закрыть порт {MGR_PORT}: {e}")
-                _success("Сервис остановлен, порт 8888 закрыт в UFW")
+                _success(f"Панель остановлена (сайдкары olcrtc сняты)")
             else:
-                # Запустить сервис + открыть порт в UFW.
-                _info("Запускаю olcrtc-manager...")
-                _run(["systemctl", "start", "olcrtc-manager"],
-                     check=False, quiet=True, timeout=20)
+                _info("Запускаю панель...")
+                _run(["systemctl", "start", PANEL_SERVICE],
+                     check=False, quiet=True, timeout=60)
                 time.sleep(3)
-                # Открыть порт 8888 через port_registry.
-                try:
-                    from chimera.modules.port_registry import (
-                        ufw_open_port, port_register,
-                    )
-                    port_register(_OLCRTC_MANAGER_SERVICE_TAG, MGR_PORT, "tcp",
-                                  comment="olcrtc-manager panel (TLS)", force=True)
-                    ufw_open_port(MGR_PORT, "tcp", _OLCRTC_MANAGER_SERVICE_TAG,
-                                  comment="olcrtc-manager panel (TLS)")
-                except Exception as e:
-                    _warn(f"UFW: не удалось открыть порт {MGR_PORT}: {e}")
-                if _manager_service_active():
-                    _success("Сервис запущен, порт 8888 открыт в UFW")
+                if _panel_service_active():
+                    _success("Панель запущена (сайдкары восстановятся автоматически)")
                 else:
-                    _warn("Сервис не поднялся — проверьте: journalctl -u olcrtc-manager -n 30")
+                    _warn("Панель не поднялась — проверьте: journalctl -u x-ui -n 30")
             input(f"{BLUE}  Нажмите Enter...{NC}")
 
-        elif ch == "8" and installed:
+        elif ch == "0" and p.get("installed"):
             print()
-            confirm = input(f"  {RED}Полностью удалить olcRTC (бинарники, конфиги, сервис)? [y/N]:{NC} ").strip().lower()
+            confirm = input(f"  {RED}Полностью удалить olcRTC (core, панель, конфиги)? [y/N]:{NC} ").strip().lower()
             if confirm in ("y", "yes", "д", "да"):
-                _uninstall_manager()
+                _uninstall_panel()
+                OLC_BIN.unlink(missing_ok=True)
+                st2 = _load_state()
+                st2["installed"] = False
+                st2["core_commit"] = ""
+                st2["locations"] = []
+                st2["clients"] = []
+                st2["panel"] = _default_state()["panel"]
+                _save_state(st2)
+                shutil.rmtree(SUB_EXPORT_DIR, ignore_errors=True)
+                _success("olcRTC полностью удалён")
             else:
                 _info("Отменено")
-            input(f"{BLUE}  Нажмите Enter...{NC}")
-
-        elif ch == "9" and installed:
-            print()
-            _toggle_tls_mode()
             input(f"{BLUE}  Нажмите Enter...{NC}")
 
         else:
