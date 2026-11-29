@@ -10425,7 +10425,6 @@ def main_menu() -> None:
             _box_row(f"     {DIM}mTLS + random padding — маскировка без домена{NC}")
             _box_row()
             _box_sep()
-            # olcRTC скрыт из меню — доступ через ввод "olcrtc" (как "cdn")
             _box_row(f"  {CYAN}12{NC} ☁️  {TITLE}WebDAV Tunnel{NC}")
             _box_row(f"     {DIM}TCP/SOCKS5 поверх WebDAV-файлов — маскировка под облако{NC}")
             _box_row()
@@ -10452,11 +10451,16 @@ def main_menu() -> None:
             _box_row(f"     {DIM}Канал через Яндекс.Документы — клиентский leg целиком домашний{NC}")
             _box_row()
             _box_sep()
+            _box_row()
+            _box_row(f"  {CYAN}18{NC} 📹 {TITLE}olcRTC — туннель под видеозвонок{NC}")
+            _box_row(f"     {DIM}TCP-over-WebRTC: WB Stream / Jitsi / Телемост / SaluteJazz / VK Calls / МТС Линк{NC}")
+            _box_row()
+            _box_sep()
             _box_row(f"  {DIM}[{NC}{TITLE}{BOLD}0{NC}{DIM}]{NC}  🚪 Выход")
             _box_bottom()
             _BOX_W = _BOX_W_saved
             print()
-            choice = input(f"{CYAN}Выбор (1–17 / 0):{NC} ").strip()
+            choice = input(f"{CYAN}Выбор (1–18 / 0):{NC} ").strip()
         except KeyboardInterrupt:
             print()
             print(f"{GREEN}До свидания! 👋{NC}")
@@ -10569,23 +10573,12 @@ def main_menu() -> None:
                 warn(f"Модуль OpenFlux не найден: {_e}")
                 time.sleep(2)
 
-        # ── Скрытое меню: olcRTC (туннель под видеозвонок) ────────────────
-        # Активируется вводом строки "olcrtc" (без кавычек) в главном меню.
-        # Не отображается в списке пунктов — пользователь должен знать
-        # о существовании этого раздела.
-        elif choice.lower() == "olcrtc":
+        elif choice == "18":
             try:
-                from chimera.modules.olcrtc import unlock_and_open_menu
-                unlock_and_open_menu()
-            except ImportError:
-                # Тихая ошибка — не выдаём существование скрытого меню.
-                warn(f"Неверный выбор: {choice}")
-                time.sleep(1)
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as _e:
-                warn(f"Ошибка в скрытом разделе: {_e}")
-                warn(f"Тип: {type(_e).__name__}")
+                from chimera.modules.olcrtc import do_olcrtc_menu
+                do_olcrtc_menu()
+            except ImportError as _e:
+                warn(f"Модуль olcRTC не найден: {_e}")
                 time.sleep(2)
 
         # ── Скрытое меню: CDN masking (обход белых списков через Beeline CDN) ─
