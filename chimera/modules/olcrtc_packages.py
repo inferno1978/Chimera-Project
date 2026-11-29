@@ -1,7 +1,10 @@
 """
 chimera/modules/olcrtc_packages.py
 ───────────────────────────────────────────────────────────────────────────────
-PackageSpec для olcrtc source tarball (openlibrecommunity/olcrtc).
+PackageSpec для olcrtc source tarball (ghostlane-project/olcrtc, proofkit).
+
+Wave 7 (см. olcrtc.py v2.0): живой форк вместо архивного апстрима
+openlibrecommunity/olcrtc — тот же core, что бандлит панель lucx-ui.
 
 Используется olcrtc.py::_olcrtc_clone_or_update() для скачивания исходников
 и их сборки. До миграции olcrtc.py делал это через `git clone --depth 1`
@@ -14,9 +17,10 @@ Variant A (HTTP tarball вместо git clone) применим согласн�
     (см. olcrtc.py::_olcrtc_fetch_commit_sha), вместо `git rev-parse`.
 
 Особенности post_install:
-  • extract tarball → olcrtc-master/ директория
+  • extract tarball → olcrtc-proofkit/ директория
   • go build -trimpath -ldflags "-s -w" -o /usr/local/bin/olcrtc ./cmd/olcrtc
-    (env: CGO_ENABLED=0, GOOS=linux, GOARCH={amd64,arm64}, timeout 900s)
+    (env: CGO_ENABLED=0, GOOS=linux, GOARCH={amd64,arm64}, GOTOOLCHAIN=auto
+    — go.mod форка требует Go 1.26.3, тулчейн дотянется сам; timeout 900s)
   • cleanup временной директории
 
 Go toolchain должен быть установлен ДО вызова fetch_package(OLCRTC_SOURCE_SPEC)
@@ -67,7 +71,7 @@ def _olcrtc_source_mirror_urls(filename: str, **kw) -> list[str]:
     """Собирает URL для olcrtc source через olcrtc_mirrors.
 
     filename параметр принимается для совместимости с PackageSpec API,
-    но игнорируется — имя файла фиксировано (olcrtc-master.tar.gz).
+    но игнорируется — имя файла фиксировано (olcrtc-proofkit.tar.gz).
     """
     return get_olcrtc_source_mirrors()
 
@@ -116,8 +120,8 @@ def _post_install_olcrtc_source(src: Path, install_dests: list[Path]) -> bool:
     """Распаковывает olcrtc source tarball, собирает через go build,
     копирует бинарник в /usr/local/bin/olcrtc (chmod 0o755).
 
-    Шаги (повторяют логику из старого olcrtc.py::_olcrtc_build):
-      1. extract tarball → olcrtc-master/ директория
+    Шаги (повторяют логику из olcrtc.py::_go_build):
+      1. extract tarball → olcrtc-proofkit/ директория
       2. go build -trimpath -ldflags "-s -w" -o /usr/local/bin/olcrtc ./cmd/olcrtc
          (env: CGO_ENABLED=0, GOOS=linux, GOARCH={amd64,arm64}, timeout 900s)
       3. cleanup временной директории
@@ -139,7 +143,8 @@ def _post_install_olcrtc_source(src: Path, install_dests: list[Path]) -> bool:
         if r.returncode != 0:
             return False
 
-        # 2. Поиск директории с исходниками (olcrtc-master/)
+        # 2. Поиск директории с исходниками (olcrtc-proofkit/ — glob
+        # olcrtc-* срабатывает для обеих веток)
         src_dirs = list(tmp.glob("olcrtc-*"))
         if not src_dirs:
             return False
@@ -150,8 +155,10 @@ def _post_install_olcrtc_source(src: Path, install_dests: list[Path]) -> bool:
         if not go:
             return False
 
-        # 4. go build (timeout 900s = 15 min, как в старом коде)
-        env = {**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": _go_arch()}
+        # 4. go build (timeout 900s = 15 мин; GOTOOLCHAIN=auto —
+        # go.mod форка требует Go 1.26.3, тулчейн дотянется сам)
+        env = {**os.environ, "CGO_ENABLED": "0", "GOOS": "linux",
+               "GOARCH": _go_arch(), "GOTOOLCHAIN": "auto"}
         dest_dir = install_dests[0]
         dest_dir.mkdir(parents=True, exist_ok=True)
         olc_bin = dest_dir / _OLCRTC_DEST_FILENAME
@@ -183,7 +190,7 @@ def _post_install_olcrtc_source(src: Path, install_dests: list[Path]) -> bool:
 # ============================================================================
 OLCRTC_SOURCE_SPEC = PackageSpec(
     name="olcrtc source",
-    filename_builder=lambda **kw: "olcrtc-master.tar.gz",
+    filename_builder=lambda **kw: "olcrtc-proofkit.tar.gz",
     mirror_urls_builder=_olcrtc_source_mirror_urls,
     install_dests=_OLCRTC_INSTALL_DESTS,        # [/usr/local/bin]
     manual_incoming_dir=_MANUAL_DIR,            # /root/

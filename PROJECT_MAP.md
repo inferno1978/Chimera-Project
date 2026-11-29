@@ -211,7 +211,7 @@
 | `turntunnel.py` | FreeTurn — vk-turn-proxy + FreeTurn Android |
 | `turntunnel_links.py` | Менеджер VK-call ссылок (для FreeTurn) |
 | `turnable.py` | WireTurn — Turnable + WireTurn Android |
-| `olcrtc.py` | OLC RTC (WebRTC-based) |
+| `olcrtc.py` | OLC RTC v2.0 (WebRTC-туннель): core из ghostlane-project/olcrtc (proofkit, OLC2/OLVC v5) + панель lucx-ui (протокол-инбаунд «olcrtc», супервизит сайдкары, подписки, квоты) — Химера = REST-API-оркестратор; провайдеры 6 (WB/Jitsi/Телемост/SaluteJazz/VK Calls/МТС Линк); URI v1 + sub v1 (контракты ghostlane); миграция BigDaddy-manager с сохранением sub-URL |
 | `wdtt.py` | qWDTT — WireGuard-over-TURN (Android + Go server) |
 | `wdtt_packages.py` | PackageSpec для qWDTT (Go source) |
 | `wdtt_mirrors.py` | Зеркала qWDTT source |

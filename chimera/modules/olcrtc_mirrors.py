@@ -1,29 +1,33 @@
 """
 chimera/modules/olcrtc_mirrors.py
 ───────────────────────────────────────────────────────────────────────────────
-Централизованный реестр зеркал для скачивания olcrtc source tarball
-(openlibrecommunity/olcrtc, branch master).
+Централизованный реестр зеркал для скачивания olcrtc source tarball.
 
-ПРОБЛЕМА (до миграции):
-  olcrtc.py::_olcrtc_clone_or_update() использовал `git clone --depth 1`
-  (или `git pull --ff-only` для обновления), БЕЗ зеркал, БЕЗ fallback.
+ИСТОЧНИК (после слияния Wave 7 — см. olcrtc.py v2.0):
+  Раньше: openlibrecommunity/olcrtc, branch master — архивный апстрим
+  (заморожен, PR #157; старый crypto record format → OLC2 без fallback).
+  Теперь: ghostlane-project/olcrtc, branch proofkit — живой форк,
+  тот же core, который бандлит lucx-ui (pack-sidecars.sh: v0.15.1,
+  commit 42dd44d2). Провайдеры сверх jitsi: telemost, wbstream,
+  salutejazz (Сбер), vkcalls (VK), mtslink (МТС), max (VK MAX).
 
-  Если github.com заблокирован, установка olcrtc невозможна.
-
-РЕШЕНИЕ (Wave 6 — Variant A согласно анализу):
+РЕШЕНИЕ (Variant A, без git):
   • HTTP tarball через github_mirrors.build_source_archive_mirror_urls():
     прямой GitHub + codeload + 3 gh-proxy = 5 URL.
   • Build: `go build` (pure Go, не требует .git/).
-  • Commit SHA для state file: получается через отдельный GitHub API call
-    к /commits/master (вместо `git rev-parse --short HEAD`).
+  • Commit SHA для state file: через отдельный GitHub API call
+    к /commits/proofkit (вместо `git rev-parse --short HEAD`).
 
-Особенность olcrtc:
-  • Branch: master (НЕ main — подтверждено через GitHub API).
+Особенности olcrtc (форк):
+  • Branch: proofkit (живая ветка релизов форка; НЕ main).
   • Build: `go build -trimpath -ldflags "-s -w" -o /usr/local/bin/olcrtc
-    ./cmd/olcrtc` (env: CGO_ENABLED=0, GOOS=linux, GOARCH={amd64,arm64}).
-  • go.mod требует Go 1.26.3+.
-  • Commit SHA ранее получался через `git rev-parse --short HEAD` — теперь
-    через отдельный API call (см. olcrtc.py::_olcrtc_fetch_commit_sha).
+    ./cmd/olcrtc` (env: CGO_ENABLED=0, GOOS=linux, GOARCH={amd64,arm64},
+    GOTOOLCHAIN=auto — go.mod требует Go 1.26.3, авто-скачивание
+    тулчейна при локальном go 1.26.0).
+  • Панель lucx-ui бандлит ЭТОТ ЖЕ core из ЭТОГО ЖЕ репозитория —
+    версия core в /usr/local/bin/olcrtc и в sidecar-бинарнике панели
+    (/usr/local/x-ui/bin/olcrtc-linux-<arch>) совместимы по wire-формату
+    (OLC2 + OLVC v5).
 
 Пути ручного размещения:
   /root/  ← РЕКОМЕНДУЕТСЯ (WinSCP-friendly)
@@ -48,9 +52,13 @@ from chimera.modules.github_mirrors import build_source_archive_mirror_urls
 # ============================================================================
 #  ПУБЛИЧНЫЕ КОНСТАНТЫ — репозиторий
 # ============================================================================
-_OLCRTC_OWNER = "openlibrecommunity"
+# Wave 7: апстрим openlibrecommunity/olcrtc архивирован (заморожен),
+# core живёт в форке ghostlane-project/olcrtc, ветка proofkit.
+# Тот же источник, из которого собирает olcRTC sidecar панель lucx-ui
+# (см. её bin/pack-sidecars.sh: ghostlane-project/olcrtc v0.15.1, 42dd44d2).
+_OLCRTC_OWNER = "ghostlane-project"
 _OLCRTC_REPO  = "olcrtc"
-_OLCRTC_BRANCH = "master"   # подтверждено через GitHub API (НЕ main)
+_OLCRTC_BRANCH = "proofkit"   # живая ветка форка (релизы v0.15.x)
 
 # GitHub API endpoint для получения SHA последнего коммита.
 # Используется вместо `git rev-parse --short HEAD` (т.к. .git/ отсутствует
@@ -67,7 +75,7 @@ def get_olcrtc_source_mirrors() -> list[str]:
     """Упорядоченный список URL для скачивания olcrtc source tarball.
 
     Использует build_source_archive_mirror_urls (прямой GitHub + codeload +
-    3 gh-proxy = 5 URL). Branch: master.
+    3 gh-proxy = 5 URL). Branch: proofkit (форк ghostlane-project).
 
     Build: `go build` (pure Go, не требует .git/).
     """

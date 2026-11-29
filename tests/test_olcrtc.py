@@ -2,18 +2,27 @@
 """
 tests/test_olcrtc.py
 ───────────────────────────────────────────────────────────────────────────────
-Unit-тесты для chimera/modules/olcrtc.py — переработанная версия с manager panel.
+Unit-тесты для chimera/modules/olcrtc.py v2.0 — слияние
+ghostlane-project/olcrtc (proofkit) + контракты ghostlane + панель lucx-ui.
 
 Покрывает:
-  1. _generate_config_json — генерация JSON конфига (формат из гайда)
-  2. _generate_panel_env — basic auth env
-  3. _generate_systemd_unit — systemd unit
-  4. _generate_olcbox_uri — OlcBox URI формат
-  5. _load_state / _save_state — JSON I/O
-  6. _go_arch — архитектура
-  7. _ver_tuple — парсинг версии
-  8. _go_required_version — требует Go 1.26+
-  9. Интеграция с port_registry — SERVICE_OLCRTC_MANAGER существует
+  1.  _inbound_settings_dict / _inbound_body — JSON инбаунда «olcrtc»
+      (json-теги OlcrtcConfig lucx-ui: provider/roomId/cryptoKey/transport/
+      dns/vp8Fps/vp8Batch/sei*/video*, int-типы)
+  2.  _generate_olcbox_uri / _uri_payload_str — URI v1 для всех транспортов
+      (ключи payload — как в uri.ru.md форка)
+  3.  _generate_sub_v1_text — подписка sub v1 (контракт sub.ru.md)
+  4.  _read_install_result_env — парсинг /etc/x-ui/install-result.env
+      (shell-quoted значения, %q)
+  5.  State I/O: _default_state/_load_state/_save_state +
+      миграция старого формата BigDaddy-manager
+  6.  CARRIERS — 6 провайдеров; SUPPORTED_TRANSPORTS — строгая матрица
+  7.  _inbound_to_location — инбаунд → локация (round-trip payload)
+  8.  _panel_base_url / _sub_url — URL-нормализация
+  9.  _panel_api — Bearer-аутентификация через curl
+  10. Go toolchain — _ver_tuple/_go_required_version (GOTOOLCHAIN=auto)
+  11. _salutejazz_gen_room — парсинг <code>:<password> от core
+  12. Интеграция с port_registry — сервис-теги существуют
 """
 from __future__ import annotations
 
@@ -45,848 +54,738 @@ def _setup_core_in_sysmodules():
     sys.modules["chimera._core"] = fake_core
 
 
-class TestGenerateConfigJson(unittest.TestCase):
-    """_generate_config_json — генерация JSON конфига (формат из гайда).
+def _import_olcrtc():
+    _setup_core_in_sysmodules()
+    from chimera.modules import olcrtc
+    return olcrtc
 
-    Новый API: принимает список locations вместо отдельных полей.
-    """
+
+# ─── Утилита: подмена STATE-файла на временный ─────────────────────────────────
+def _isolated_state(olcrtc):
+    tmp = tempfile.mkdtemp(prefix="olcrtc_state_")
+    state_file = Path(tmp) / "olcrtc.json"
+    olcrtc.OLC_STATE_FILE = state_file
+    return state_file
+
+
+class TestInboundSettings(unittest.TestCase):
+    """_inbound_settings_dict/_inbound_body — JSON по схеме OlcrtcConfig."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
+        self.olcrtc = _import_olcrtc()
 
-    def test_config_has_required_fields(self):
-        """JSON должен содержать все поля из гайда."""
-        from chimera.modules import olcrtc
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [{
+    def _loc(self, **kw):
+        loc = {
             "name": "wb-vps",
             "carrier": "wbstream",
             "transport": "vp8channel",
             "room_id": "test-room-123",
-            "key": "abc123",
+            "key": "a" * 64,
             "payload": {"vp8-fps": "30", "vp8-batch": "64"},
-        }]
-        # Детерминизм: _resolver_for_olcrtc() пробует ЖИВЫЕ сервисы ноды
-        # (AGH :53 → dnscrypt :5300 → 8.8.8.8). На раннере/живой ноде
-        # dnscrypt-proxy активен → 127.0.0.1:5300, и тест зависит от стенда.
-        # Фиксируем дефолтный уровень — сам резолвер-каскад покрыт своим тестом.
-        with patch.object(olcrtc, "_resolver_for_olcrtc",
-                          return_value="8.8.8.8:53"):
-            config_text = _generate_config_json(locations)
-        config = json.loads(config_text)
+        }
+        loc.update(kw)
+        return loc
 
-        self.assertEqual(config["version"], 1)
-        self.assertEqual(config["port"], 8888)
-        self.assertIn("refresh", config)
-        self.assertIn("clients", config)
-        self.assertEqual(len(config["clients"]), 1)
+    def test_settings_olcrtc_schema_fields(self):
+        s = self.olcrtc._inbound_settings_dict(self._loc())
+        # json-теги lucx-ui (OlcrtcConfig) — точно.
+        self.assertEqual(s["provider"], "wbstream")
+        self.assertEqual(s["roomId"], "test-room-123")
+        self.assertEqual(s["cryptoKey"], "a" * 64)
+        self.assertEqual(s["transport"], "vp8channel")
+        self.assertEqual(s["remark"], "wb-vps")
+        self.assertTrue(s["enabled"])
+        # int-поля из payload (панель ждёт int, а не строки URI).
+        self.assertEqual(s["vp8Fps"], 30)
+        self.assertEqual(s["vp8Batch"], 64)
+        self.assertIsInstance(s["vp8Fps"], int)
+        self.assertEqual(s["routeThroughXray"], False)
+        self.assertEqual(s["routeXrayPort"], 0)
 
-        client = config["clients"][0]
-        self.assertEqual(client["client-id"], "wb")
-        self.assertIn("locations", client)
-        self.assertEqual(len(client["locations"]), 1)
+    def test_settings_sei_video_payload_mapping(self):
+        s = self.olcrtc._inbound_settings_dict(self._loc(
+            transport="seichannel",
+            payload={"fps": "60", "batch": "32", "frag": "700", "ack-ms": "1500"}))
+        self.assertEqual((s["seiFps"], s["seiBatch"], s["seiFrag"], s["seiAck"]),
+                         (60, 32, 700, 1500))
+        s2 = self.olcrtc._inbound_settings_dict(self._loc(
+            transport="videochannel",
+            payload={"video-w": "640", "video-h": "480", "video-fps": "15",
+                     "video-codec": "tile"}))
+        self.assertEqual((s2["videoW"], s2["videoH"], s2["videoFps"], s2["videoCodec"]),
+                         (640, 480, 15, "tile"))
 
-        loc = client["locations"][0]
-        self.assertEqual(loc["name"], "wb-vps")
-        self.assertEqual(loc["carrier"], "wbstream")
-        self.assertEqual(loc["link"], "direct")
-        self.assertEqual(loc["data"], "/var/lib/olcrtc/data")
-        self.assertEqual(loc["dns"], "8.8.8.8:53")
+    def test_settings_dns_resolver_used_when_loc_has_none(self):
+        with patch.object(self.olcrtc, "_resolver_for_olcrtc",
+                          return_value="127.0.0.1:53"):
+            s = self.olcrtc._inbound_settings_dict(self._loc())
+        self.assertEqual(s["dns"], "127.0.0.1:53")
 
-        endpoint = loc["endpoint"]
-        self.assertEqual(endpoint["room_id"], "test-room-123")
-        self.assertEqual(endpoint["key"], "abc123")
+    def test_settings_dns_from_loc_wins(self):
+        with patch.object(self.olcrtc, "_resolver_for_olcrtc",
+                          return_value="127.0.0.1:53"):
+            s = self.olcrtc._inbound_settings_dict(self._loc(dns="8.8.8.8:53"))
+        self.assertEqual(s["dns"], "8.8.8.8:53")
 
-        transport = loc["transport"]
-        self.assertEqual(transport["type"], "vp8channel")
-        self.assertIn("payload", transport)
-        self.assertEqual(transport["payload"]["vp8-fps"], "30")
-        self.assertEqual(transport["payload"]["vp8-batch"], "64")
+    def test_settings_bad_payload_falls_back_to_int_defaults(self):
+        s = self.olcrtc._inbound_settings_dict(self._loc(
+            payload={"vp8-fps": "not-a-number"}))
+        self.assertEqual(s["vp8Fps"], 30)
 
-    def test_config_different_carrier(self):
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [{
-            "name": "jitsi-loc",
-            "carrier": "jitsi",
-            "transport": "datachannel",
-            "room_id": "room",
-            "key": "key",
-            "payload": {},
-        }]
-        config = json.loads(_generate_config_json(locations))
-        self.assertEqual(config["clients"][0]["locations"][0]["carrier"], "jitsi")
-        self.assertEqual(config["clients"][0]["locations"][0]["transport"]["type"], "datachannel")
+    def test_inbound_body_shape(self):
+        body = self.olcrtc._inbound_body(self._loc())
+        self.assertEqual(body["protocol"], "olcrtc")
+        self.assertEqual(body["port"], 0)
+        self.assertTrue(body["enable"])
+        self.assertEqual(body["remark"], "wb-vps")
+        # settings — строка-JSON со схемой OlcrtcConfig.
+        s = json.loads(body["settings"])
+        self.assertEqual(s["provider"], "wbstream")
+        # tag — уникальный и производный от имени.
+        self.assertEqual(body["tag"], "olc-wb-vps")
+        # Имя с недопустимыми для tag символами — санитайзится.
+        body2 = self.olcrtc._inbound_body(self._loc(name="wb vps/2"))
+        self.assertEqual(body2["tag"], "olc-wb-vps-2")
 
-    def test_config_multiple_locations(self):
-        """Тест: несколько locations в одном config (новая фича)."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [
-            {
-                "name": "wb-stream",
-                "carrier": "wbstream",
-                "transport": "vp8channel",
-                "room_id": "019fead4-2cae-7da5-9531-1696c810bbf2",
-                "key": "key1",
-                "payload": {"vp8-fps": "30", "vp8-batch": "64"},
-            },
-            {
-                "name": "yandex-telemost",
-                "carrier": "telemost",
-                "transport": "vp8channel",
-                "room_id": "34996201918043",
-                "key": "key2",
-                "payload": {"vp8-fps": "30", "vp8-batch": "64"},
-            },
+    def test_inbound_body_all_six_carriers_valid(self):
+        for carrier in ("wbstream", "jitsi", "telemost",
+                        "salutejazz", "vkcalls", "mtslink"):
+            body = self.olcrtc._inbound_body(self._loc(carrier=carrier))
+            s = json.loads(body["settings"])
+            self.assertEqual(s["provider"], carrier)
+
+
+class TestOlcBoxUri(unittest.TestCase):
+    """_generate_olcbox_uri/_uri_payload_str — URI v1 (uri.ru.md форка)."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+
+    def test_uri_vp8_default_payload(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "wbstream", "vp8channel", "ROOM-1", "KEY1", "wb-vps",
+            {"vp8-fps": "30", "vp8-batch": "64"})
+        self.assertEqual(
+            uri, "olcrtc://wbstream?vp8channel<vp8-batch=64&vp8-fps=30>@ROOM-1#KEY1$wb-vps")
+
+    def test_uri_payload_sorted_keys(self):
+        # Порядок ключей в payload — детерминированный (sorted), как в OlcBox.
+        p = self.olcrtc._uri_payload_str("vp8channel",
+                                         {"vp8-fps": "30", "vp8-batch": "64"})
+        self.assertEqual(p, "<vp8-batch=64&vp8-fps=30>")
+
+    def test_uri_seichannel_payload(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "wbstream", "seichannel", "r", "k", "n",
+            {"fps": "60", "batch": "64", "frag": "900", "ack-ms": "2000"})
+        # Ключи payload отсортированы: ack-ms, batch, fps, frag.
+        self.assertIn("seichannel<ack-ms=2000&batch=64&fps=60&frag=900>", uri)
+
+    def test_uri_videochannel_payload(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "jitsi", "videochannel", "r", "k", "n",
+            {"video-w": "1080", "video-h": "1080", "video-fps": "30",
+             "video-codec": "qrcode"})
+        self.assertIn("videochannel<video-codec=qrcode&video-fps=30&video-h=1080&video-w=1080>", uri)
+
+    def test_uri_datachannel_no_payload(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "salutejazz", "datachannel", "code:pass", "k", "n", {})
+        self.assertEqual(uri, "olcrtc://salutejazz?datachannel@code:pass#k$n")
+
+    def test_uri_payload_defaults_when_none(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "wbstream", "vp8channel", "r", "k", "n", None)
+        # Дефолты TRANSPORT_PAYLOADS.
+        self.assertIn("<vp8-batch=64&vp8-fps=30>", uri)
+
+    def test_uri_delimiters_grammar(self):
+        uri = self.olcrtc._generate_olcbox_uri(
+            "telemost", "vp8channel", "room-id", "key", "loc",
+            {"vp8-fps": "30", "vp8-batch": "64"})
+        # Грамматика uri.ru.md: provider ? transport <payload> @ room # key $ mimo
+        self.assertTrue(uri.startswith("olcrtc://telemost?"))
+        self.assertEqual(uri.count("?"), 1)
+        self.assertIn("@room-id#key$loc", uri)
+
+
+class TestSubV1(unittest.TestCase):
+    """_generate_sub_v1_text — контракт sub v1 (sub.ru.md, ghostlane)."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+
+    def test_sub_v1_headers_and_entries(self):
+        entries = [
+            {"uri": "olcrtc://wbstream?vp8channel@r1#k1$RU-1", "name": "RU-1",
+             "ip": "203.0.113.10", "comment": "wbstream", "used": None,
+             "available": None},
         ]
-        config = json.loads(_generate_config_json(locations))
-        locs = config["clients"][0]["locations"]
-        self.assertEqual(len(locs), 2)
-        self.assertEqual(locs[0]["name"], "wb-stream")
-        self.assertEqual(locs[0]["carrier"], "wbstream")
-        self.assertEqual(locs[1]["name"], "yandex-telemost")
-        self.assertEqual(locs[1]["carrier"], "telemost")
-        # У каждого location — свой endpoint с правильным room_id.
-        self.assertEqual(locs[0]["endpoint"]["room_id"], "019fead4-2cae-7da5-9531-1696c810bbf2")
-        self.assertEqual(locs[1]["endpoint"]["room_id"], "34996201918043")
+        text = self.olcrtc._generate_sub_v1_text("Chimera sub", "10m",
+                                                 10 * 1024**2, 10 * 1024**3,
+                                                 entries)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("#name: Chimera sub"))
+        self.assertTrue(lines[1].startswith("#update: "))
+        self.assertTrue(lines[2].startswith("#refresh: 10m"))
+        # Глобальные used/available.
+        self.assertTrue(any(l.startswith("#used: 10.00mb/10.00gb") for l in lines))
+        self.assertTrue(any(l.startswith("#available: ") for l in lines))
+        # URI + per-server поля ##.
+        self.assertIn("olcrtc://wbstream?vp8channel@r1#k1$RU-1", lines)
+        self.assertIn("##name: RU-1", lines)
+        self.assertIn("##ip: 203.0.113.10", lines)
+        self.assertIn("##comment: wbstream", lines)
 
-    def test_config_quota_preserved(self):
-        """quota.used_bytes сохраняется при передаче."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [{
-            "name": "loc",
-            "carrier": "wbstream",
-            "transport": "vp8channel",
-            "room_id": "r",
-            "key": "k",
-            "payload": {},
-        }]
-        config = json.loads(_generate_config_json(locations, quota_used_bytes=123456))
-        self.assertEqual(config["clients"][0]["quota"]["used_bytes"], 123456)
+    def test_sub_v1_no_quota_no_used_headers(self):
+        text = self.olcrtc._generate_sub_v1_text("s", "5s", 0, 0,
+                                                  [{"uri": "olcrtc://x?datachannel@r#k$n"}])
+        self.assertNotIn("#used:", text)
+        self.assertNotIn("#available:", text)
+        self.assertIn("#refresh: 5s", text)
 
-
-class TestGeneratePanelEnv(unittest.TestCase):
-    """_generate_panel_env — basic auth env."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    def test_env_has_credentials(self):
-        from chimera.modules.olcrtc import _generate_panel_env
-        env = _generate_panel_env("admin", "secret123")
-        self.assertIn("OLCRTC_MANAGER_USER='admin'", env)
-        self.assertIn("OLCRTC_MANAGER_PASS='secret123'", env)
-        self.assertIn("OLCRTC_MANAGER_ADMIN_PATH='/admin'", env)
-        self.assertIn("OLCRTC_MANAGER_TLS_CERT=", env)
-        self.assertIn("OLCRTC_MANAGER_TLS_KEY=", env)
+    def test_fmt_size_units(self):
+        f = self.olcrtc._fmt_size
+        self.assertEqual(f(0), "0b")
+        self.assertEqual(f(1024), "1.00kb")
+        self.assertEqual(f(1024**2), "1.00mb")
+        self.assertEqual(f(3 * 1024**3), "3.00gb")
 
 
-class TestGenerateSystemdUnit(unittest.TestCase):
-    """_generate_systemd_unit — systemd unit."""
+class TestCarriersMatrix(unittest.TestCase):
+    """CARRIERS — полный набор провайдеров; матрица транспортов."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
+        self.olcrtc = _import_olcrtc()
 
-    def test_unit_has_required_directives(self):
-        from chimera.modules.olcrtc import _generate_systemd_unit
-        unit = _generate_systemd_unit()
-        self.assertIn("[Unit]", unit)
-        self.assertIn("[Service]", unit)
-        self.assertIn("[Install]", unit)
-        self.assertIn("ExecStart=/usr/local/bin/olcrtc-manager", unit)
-        self.assertIn("-addr 0.0.0.0", unit)
-        self.assertIn("-config /etc/olcrtc-manager/config.json", unit)
-        self.assertIn("Environment=OLCRTC_PATH=/usr/local/bin/olcrtc", unit)
-        self.assertIn("EnvironmentFile=-/etc/olcrtc-manager/panel.env", unit)
-        self.assertIn("Restart=on-failure", unit)
+    def test_six_carriers_present(self):
+        names = {v[0] for v in self.olcrtc.CARRIERS.values()}
+        self.assertEqual(names, {"wbstream", "jitsi", "telemost",
+                                 "salutejazz", "vkcalls", "mtslink"})
 
+    def test_matrix_strict_e2e(self):
+        m = self.olcrtc.SUPPORTED_TRANSPORTS
+        self.assertEqual(m["jitsi"], {"1", "2", "3", "4"})
+        self.assertEqual(m["wbstream"], {"2", "3", "4"})
+        self.assertEqual(m["telemost"], {"2", "4"})
+        self.assertEqual(m["salutejazz"], {"1"})
+        self.assertEqual(m["vkcalls"], {"2"})
+        self.assertEqual(m["mtslink"], {"2"})
 
-class TestGenerateOlcBoxUri(unittest.TestCase):
-    """_generate_olcbox_uri — OlcBox URI формат."""
+    def test_room_create_url_for_manual_carriers(self):
+        for carrier in ("telemost", "wbstream", "vkcalls", "mtslink"):
+            self.assertIn(carrier, self.olcrtc.ROOM_CREATE_URL)
 
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    def test_uri_format_vp8channel(self):
-        """URI для vp8channel точно как в гайде."""
-        from chimera.modules.olcrtc import _generate_olcbox_uri
-        uri = _generate_olcbox_uri(
-            carrier="wbstream",
-            transport="vp8channel",
-            room_id="ROOM_ID",
-            key="KEY",
-            location_name="wb-vps",
-        )
-        # Формат: olcrtc://wbstream?vp8channel<vp8-batch=64&vp8-fps=30>@ROOM_ID#KEY$wb-vps
-        self.assertTrue(uri.startswith("olcrtc://wbstream?vp8channel"))
-        self.assertIn("vp8-batch=64", uri)
-        self.assertIn("vp8-fps=30", uri)
-        self.assertIn("@ROOM_ID", uri)
-        self.assertIn("#KEY", uri)
-        self.assertIn("$wb-vps", uri)
-
-    def test_uri_format_datachannel(self):
-        """URI для datachannel — без payload."""
-        from chimera.modules.olcrtc import _generate_olcbox_uri
-        uri = _generate_olcbox_uri(
-            carrier="jitsi",
-            transport="datachannel",
-            room_id="ROOM",
-            key="KEY",
-            location_name="loc",
-        )
-        self.assertTrue(uri.startswith("olcrtc://jitsi?datachannel"))
-        self.assertNotIn("<", uri)  # datachannel не имеет payload
-        self.assertIn("@ROOM#KEY$loc", uri)
+    def test_transports_ids_are_stable(self):
+        self.assertEqual(self.olcrtc.TRANSPORTS["1"][0], "datachannel")
+        self.assertEqual(self.olcrtc.TRANSPORTS["2"][0], "vp8channel")
+        self.assertEqual(self.olcrtc.TRANSPORTS["3"][0], "seichannel")
+        self.assertEqual(self.olcrtc.TRANSPORTS["4"][0], "videochannel")
 
 
 class TestStateIO(unittest.TestCase):
-    """_load_state / _save_state — JSON I/O."""
+    """State I/O + миграция старого формата BigDaddy-manager."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
-        self._tmpdir = Path(tempfile.mkdtemp())
-        self._state_file = self._tmpdir / "olcrtc.json"
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_st_")
+        self.state_file = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc.OLC_STATE_FILE = self.state_file
 
     def tearDown(self):
         import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def test_load_default_state(self):
-        from chimera.modules import olcrtc
-        with patch.object(olcrtc, "OLC_STATE_FILE", self._state_file):
-            st = olcrtc._load_state()
+    def test_default_state_shape(self):
+        st = self.olcrtc._default_state()
         self.assertFalse(st["installed"])
-        self.assertFalse(st["manager_installed"])
-        # Новый формат: config всегда содержит locations (пустой список по умолчанию).
-        self.assertIn("locations", st["config"])
-        self.assertEqual(st["config"]["locations"], [])
+        self.assertIn("panel", st)
+        self.assertIn("sub", st["panel"])
+        self.assertEqual(st["panel"]["sub"]["port"], 8888)
 
-    def test_save_then_load(self):
-        from chimera.modules import olcrtc
-        with patch.object(olcrtc, "OLC_STATE_FILE", self._state_file):
-            olcrtc._save_state({"installed": True, "manager_installed": True,
-                                "config": {"locations": [{"name": "test", "carrier": "wbstream"}]}})
-            st = olcrtc._load_state()
-        self.assertTrue(st["installed"])
-        self.assertTrue(st["manager_installed"])
-        self.assertEqual(st["config"]["locations"][0]["name"], "test")
+    def test_save_load_roundtrip(self):
+        st = self.olcrtc._default_state()
+        st["installed"] = True
+        st["core_commit"] = "42dd44d"
+        st["panel"]["port"] = 54321
+        st["panel"]["api_token"] = "tok123"
+        self.olcrtc._save_state(st)
+        st2 = self.olcrtc._load_state()
+        self.assertTrue(st2["installed"])
+        self.assertEqual(st2["core_commit"], "42dd44d")
+        self.assertEqual(st2["panel"]["port"], 54321)
+        self.assertEqual(st2["panel"]["api_token"], "tok123")
 
-    def test_migrate_old_state_format(self):
-        """Старый формат state (с carrier/room_id) мигрируется в locations."""
-        from chimera.modules import olcrtc
-        old_state = {
+    def test_migration_from_old_manager_state(self):
+        old = {
             "installed": True,
             "manager_installed": True,
+            "commit": "abcdef0",
+            "manager_commit": "1234567",
+            "built_at": "2026-01-01 00:00:00",
             "config": {
-                "carrier": "wbstream",
-                "transport": "vp8channel",
-                "room_id": "old-room-id",
-                "key": "old-key",
-                "location_name": "old-loc",
-                "olcbox_uri": "olcrtc://...",
-            }
+                "panel_url": "https://1.2.3.4:8888/admin",
+                "admin_user": "admin",
+                "admin_pass": "pw",
+                "public_ip": "1.2.3.4",
+                "locations": [{"name": "wb-vps", "carrier": "wbstream",
+                               "transport": "vp8channel", "room_id": "r",
+                               "key": "k", "payload": {}}],
+            },
         }
-        self._state_file.write_text(json.dumps(old_state))
-        with patch.object(olcrtc, "OLC_STATE_FILE", self._state_file):
-            st = olcrtc._load_state()
-        # Должна быть миграция в locations.
-        self.assertIn("locations", st["config"])
-        self.assertEqual(len(st["config"]["locations"]), 1)
-        loc = st["config"]["locations"][0]
-        self.assertEqual(loc["name"], "old-loc")
+        self.state_file.write_text(json.dumps(old))
+        st = self.olcrtc._load_state()
+        # Старые ключи менеджера ушли, новые пришли.
+        self.assertNotIn("manager_installed", st)
+        self.assertNotIn("manager_commit", st)
+        self.assertEqual(st["core_commit"], "abcdef0")
+        self.assertIn("panel", st)
+        # Локации — в pending_legacy_locations до миграции.
+        self.assertEqual(st["pending_legacy_locations"][0]["name"], "wb-vps")
+        self.assertEqual(st["locations"], [])
+        self.assertFalse(st["migrated_from_manager"])
+
+    def test_migration_new_state_passthrough(self):
+        st = self.olcrtc._default_state()
+        st["migrated_from_manager"] = True
+        self.olcrtc._save_state(st)
+        st2 = self.olcrtc._load_state()
+        self.assertTrue(st2["migrated_from_manager"])
+        self.assertNotIn("pending_legacy_locations", st2)
+
+
+class TestInboundToLocation(unittest.TestCase):
+    """_inbound_to_location — round-trip инбаунд→локация→URI."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+
+    def _ib(self, settings: dict, remark="loc-1", ib_id=7, enable=True):
+        return {"id": ib_id, "protocol": "olcrtc", "remark": remark,
+                "enable": enable, "settings": json.dumps(settings)}
+
+    def test_roundtrip_vp8(self):
+        settings = {
+            "provider": "wbstream", "roomId": "room-9", "cryptoKey": "k" * 64,
+            "transport": "vp8channel", "vp8Fps": 30, "vp8Batch": 64,
+        }
+        loc = self.olcrtc._inbound_to_location(self._ib(settings))
+        self.assertEqual(loc["name"], "loc-1")
         self.assertEqual(loc["carrier"], "wbstream")
-        self.assertEqual(loc["room_id"], "old-room-id")
-        self.assertEqual(loc["key"], "old-key")
+        self.assertEqual(loc["transport"], "vp8channel")
+        self.assertEqual(loc["room_id"], "room-9")
+        self.assertEqual(loc["payload"], {"vp8-fps": "30", "vp8-batch": "64"})
+        self.assertTrue(loc["enabled"])
+        self.assertIn("olcrtc://wbstream?vp8channel<vp8-batch=64&vp8-fps=30>@room-9#", loc["uri"])
+        self.assertIn("$loc-1", loc["uri"])
+
+    def test_roundtrip_sei_and_video(self):
+        loc = self.olcrtc._inbound_to_location(self._ib({
+            "provider": "jitsi", "roomId": "r", "cryptoKey": "k", "transport":
+            "seichannel", "seiFps": 60, "seiBatch": 32, "seiFrag": 700, "seiAck": 1500}))
+        self.assertEqual(loc["payload"], {"fps": "60", "batch": "32",
+                                          "frag": "700", "ack-ms": "1500"})
+        loc2 = self.olcrtc._inbound_to_location(self._ib({
+            "provider": "mtslink", "roomId": "r", "cryptoKey": "k",
+            "transport": "vp8channel"}))
+        self.assertEqual(loc2["payload"], {"vp8-fps": "30", "vp8-batch": "64"})
+
+    def test_disabled_inbound_marks_disabled(self):
+        loc = self.olcrtc._inbound_to_location(self._ib({}, enable=False))
+        self.assertFalse(loc["enabled"])
+
+    def test_bad_settings_json_tolerated(self):
+        ib = {"id": 3, "protocol": "olcrtc", "remark": "x", "enable": True,
+              "settings": "not-json{"}
+        loc = self.olcrtc._inbound_to_location(ib)
+        self.assertEqual(loc["carrier"], "jitsi")  # DefaultOlcrtcConfig()
+
+    def test_settings_as_dict_supported(self):
+        # Живой API панели отдаёт settings уже распарсенным объектом
+        # (Inbound.MarshalJSON) — не только строкой.
+        ib = {"id": 9, "protocol": "olcrtc", "remark": "loc-9", "enable": True,
+              "settings": {"provider": "vkcalls", "roomId": "https://vk.ru/call/join/x",
+                           "cryptoKey": "c" * 64, "transport": "vp8channel",
+                           "vp8Fps": 60, "vp8Batch": 128}}
+        loc = self.olcrtc._inbound_to_location(ib)
+        self.assertEqual(loc["carrier"], "vkcalls")
+        self.assertEqual(loc["room_id"], "https://vk.ru/call/join/x")
+        self.assertEqual(loc["payload"], {"vp8-fps": "60", "vp8-batch": "128"})
+        self.assertIn("olcrtc://vkcalls?vp8channel<vp8-batch=128&vp8-fps=60>", loc["uri"])
+
+
+class TestInstallResultEnv(unittest.TestCase):
+    """_read_install_result_env — парсинг shell-quoted значений (%q)."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+
+    def test_parse_quoted_values(self):
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="olcrtc_env_"))
+        env_file = tmp / "install-result.env"
+        env_file.write_text(
+            "XUI_USERNAME=admin\n"
+            "XUI_PASSWORD='pass word!'\n"
+            "XUI_PANEL_PORT=54321\n"
+            "XUI_WEB_BASE_PATH='xYzAbC/'\n"
+            "XUI_ACCESS_URL='http://1.2.3.4:54321/xYzAbC/'\n"
+            "XUI_API_TOKEN=tok-123\n"
+            "XUI_DB_TYPE=sqlite\n"
+        )
+        with patch.object(self.olcrtc, "PANEL_RESULT_ENV", env_file):
+            res = self.olcrtc._read_install_result_env()
+        self.assertEqual(res["XUI_USERNAME"], "admin")
+        self.assertEqual(res["XUI_PASSWORD"], "pass word!")
+        self.assertEqual(res["XUI_PANEL_PORT"], "54321")
+        self.assertEqual(res["XUI_WEB_BASE_PATH"], "xYzAbC/")
+        self.assertEqual(res["XUI_API_TOKEN"], "tok-123")
+
+    def test_missing_file_returns_empty(self):
+        with patch.object(self.olcrtc, "PANEL_RESULT_ENV",
+                          Path("/nonexistent/install-result.env")):
+            self.assertEqual(self.olcrtc._read_install_result_env(), {})
+
+
+class TestPanelApi(unittest.TestCase):
+    """_panel_api/_panel_base_url — Bearer через curl, URL-нормализация."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_api_")
+        self.state_file = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc.OLC_STATE_FILE = self.state_file
+        st = self.olcrtc._default_state()
+        st["panel"]["port"] = 54321
+        st["panel"]["base_path"] = "xYzAbC/"
+        st["panel"]["api_token"] = "TOKEN123"
+        self.olcrtc._save_state(st)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_base_url_normalization(self):
+        url = self.olcrtc._panel_base_url()
+        # base_path «xYzAbC/» → «/xYzAbC» (без хвостового слэша;
+        # _panel_api склеивает через rstrip('/') + '/' + path).
+        self.assertEqual(url, "http://127.0.0.1:54321/xYzAbC")
+
+    def test_base_url_no_basepath(self):
+        st = self.olcrtc._load_state()
+        st["panel"]["base_path"] = ""
+        self.olcrtc._save_state(st)
+        self.assertEqual(self.olcrtc._panel_base_url(), "http://127.0.0.1:54321/")
+
+    def test_api_adds_bearer_and_json_body(self):
+        calls = {}
+
+        def fake_run(cmd, **kw):
+            calls["cmd"] = cmd
+            resp = {"success": True, "msg": "", "obj": []}
+            return MagicMock(returncode=0, stdout=json.dumps(resp))
+
+        with patch.object(self.olcrtc, "_run", side_effect=fake_run):
+            res = self.olcrtc._panel_api("POST", "/panel/api/inbounds/list",
+                                         {"x": 1})
+        self.assertTrue(res["success"])
+        cmd = calls["cmd"]
+        self.assertIn("curl", cmd)
+        self.assertIn("Authorization: Bearer TOKEN123", cmd)
+        self.assertIn("-X", cmd)
+        self.assertIn("POST", cmd)
+        self.assertIn("Content-Type: application/json", cmd)
+        # URL — в команде (за заголовками).
+        self.assertIn("http://127.0.0.1:54321/xYzAbC/panel/api/inbounds/list", cmd)
+
+    def test_api_no_token_returns_none(self):
+        st = self.olcrtc._load_state()
+        st["panel"]["api_token"] = ""
+        self.olcrtc._save_state(st)
+        self.assertIsNone(self.olcrtc._panel_api("GET", "/panel/api/inbounds/list"))
+
+    def test_api_bad_json_returns_none(self):
+        with patch.object(self.olcrtc, "_run",
+                          return_value=MagicMock(returncode=0, stdout="not json")):
+            self.assertIsNone(self.olcrtc._panel_api("GET", "/x"))
+
+    def test_api_curl_failure_returns_none(self):
+        with patch.object(self.olcrtc, "_run",
+                          return_value=MagicMock(returncode=1, stdout="")):
+            self.assertIsNone(self.olcrtc._panel_api("GET", "/x"))
+
+
+class TestApiInboundClientFlows(unittest.TestCase):
+    """Обёртки CRUD инбаундов/клиентов поверх _panel_api (мокаем её)."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_crud_")
+        self.state_file = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc.OLC_STATE_FILE = self.state_file
+        self.olcrtc._save_state(self.olcrtc._default_state())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _patch_api(self, resp):
+        return patch.object(self.olcrtc, "_panel_api",
+                            return_value=resp)
+
+    def test_add_inbound_ok(self):
+        resp = {"success": True, "obj": {"id": 42}}
+        loc = {"name": "n", "carrier": "jitsi", "transport": "datachannel",
+               "room_id": "r", "key": "k", "payload": {}}
+        with self._patch_api(resp):
+            ib = self.olcrtc._api_add_inbound(loc)
+        self.assertEqual(ib, {"id": 42})
+
+    def test_add_inbound_rejected(self):
+        resp = {"success": False, "msg": "bad provider"}
+        loc = {"name": "n", "carrier": "max", "transport": "vp8channel",
+               "room_id": "r", "key": "k", "payload": {}}
+        with self._patch_api(resp), \
+             patch.object(self.olcrtc, "_error"):
+            ib = self.olcrtc._api_add_inbound(loc)
+        self.assertIsNone(ib)
+
+    def test_list_olcrtc_inbounds_filters_protocol(self):
+        resp = {"success": True, "obj": [
+            {"id": 1, "protocol": "olcrtc"},
+            {"id": 2, "protocol": "vless"},
+            {"id": 3, "protocol": "olcrtc"},
+        ]}
+        with self._patch_api(resp):
+            inbounds = self.olcrtc._api_olcrtc_inbounds()
+        self.assertEqual([ib["id"] for ib in inbounds], [1, 3])
+
+    def test_del_inbound_path(self):
+        with patch.object(self.olcrtc, "_panel_api",
+                          return_value={"success": True}) as api:
+            ok = self.olcrtc._api_del_inbound(5)
+        self.assertTrue(ok)
+        self.assertEqual(api.call_args[0][1], "/panel/api/inbounds/del/5")
+
+    def test_add_client_body(self):
+        captured = {}
+
+        def fake_api(method, path, body=None, timeout=60):
+            captured.update(method=method, path=path, body=body)
+            return {"success": True, "obj": {}}
+
+        with patch.object(self.olcrtc, "_panel_api", side_effect=fake_api):
+            ok = self.olcrtc._api_add_client("u@x", "subid1", [1, 2],
+                                             total_gb=10, expiry_days=30)
+        self.assertTrue(ok)
+        self.assertEqual(captured["path"], "/panel/api/clients/add")
+        body = captured["body"]
+        self.assertEqual(body["client"]["email"], "u@x")
+        self.assertEqual(body["client"]["subId"], "subid1")
+        self.assertEqual(body["client"]["totalGB"], 10)
+        self.assertEqual(body["inboundIds"], [1, 2])
+        self.assertGreater(body["client"]["expiryTime"], 0)
+
+
+class TestSubUrl(unittest.TestCase):
+    """_sub_url — http/https по tls-флагу, домен/IP, путь."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_sub_")
+        self.state_file = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc.OLC_STATE_FILE = self.state_file
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _save_panel(self, sub: dict):
+        st = self.olcrtc._default_state()
+        st["panel"]["sub"] = sub
+        self.olcrtc._save_state(st)
+
+    def test_http_no_tls(self):
+        self._save_panel({"enabled": True, "port": 8888, "path": "/sub/",
+                          "tls": False, "domain": ""})
+        with patch.object(self.olcrtc, "_get_public_ip", return_value="1.2.3.4"):
+            url = self.olcrtc._sub_url("wb")
+        self.assertEqual(url, "http://1.2.3.4:8888/sub/wb")
+
+    def test_https_with_tls_and_domain(self):
+        self._save_panel({"enabled": True, "port": 2096, "path": "/sub/",
+                          "tls": True, "domain": "sub.example.com"})
+        url = self.olcrtc._sub_url("abc")
+        self.assertEqual(url, "https://sub.example.com:2096/sub/abc")
+
+    def test_disabled_returns_empty(self):
+        self._save_panel({"enabled": False, "port": 8888, "path": "/sub/",
+                          "tls": False, "domain": ""})
+        with patch.object(self.olcrtc, "_sub_settings_from_panel",
+                          return_value={"enabled": False}):
+            self.assertEqual(self.olcrtc._sub_url("x"), "")
 
 
 class TestGoToolchain(unittest.TestCase):
-    """Go toolchain helpers."""
+    """Go-хелперы (GOTOOLCHAIN=auto — см. _go_mod_download/_go_build)."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
+        self.olcrtc = _import_olcrtc()
 
     def test_ver_tuple(self):
-        from chimera.modules.olcrtc import _ver_tuple
-        self.assertEqual(_ver_tuple("1.26.0"), (1, 26, 0))
-        self.assertEqual(_ver_tuple("1.26"), (1, 26, 0))
-        self.assertEqual(_ver_tuple("1.26.5"), (1, 26, 5))
+        v = self.olcrtc._ver_tuple
+        self.assertEqual(v("1.26.3"), (1, 26, 3))
+        self.assertEqual(v("1.26"), (1, 26, 0))
+        self.assertTrue(v("1.26.3") >= v("1.26.0"))
 
     def test_go_required_version(self):
-        """Требуется Go 1.26+ (из гайда)."""
-        from chimera.modules.olcrtc import _go_required_version
-        v = _go_required_version()
-        self.assertEqual(v, "1.26.0")
+        self.assertEqual(self.olcrtc._go_required_version(), "1.26.0")
 
-    def test_go_arch(self):
-        from chimera.modules.olcrtc import _go_arch
-        arch = _go_arch()
-        self.assertIn(arch, ("amd64", "arm64"))
+    def test_go_build_env_has_gotoolchain_auto(self):
+        # _go_build/_go_mod_download должны передавать GOTOOLCHAIN=auto:
+        # go.mod форка требует 1.26.3 — тулчейн дотянется сам.
+        src = (Path(self.olcrtc.__file__)).read_text()
+        self.assertIn('"GOTOOLCHAIN": "auto"', src)
+        pkgs = (_PROJECT_ROOT / "chimera" / "modules" / "olcrtc_packages.py").read_text()
+        self.assertIn('"GOTOOLCHAIN": "auto"', pkgs)
+
+
+class TestSaluteJazzGenRoom(unittest.TestCase):
+    """_salutejazz_gen_room — core mode: gen печатает <code>:<password>."""
+
+    def setUp(self):
+        self.olcrtc = _import_olcrtc()
+
+    def test_parses_code_password(self):
+        fake = MagicMock(returncode=0, stdout="room created\nab12cd34:Pass9word\n",
+                         stderr="")
+        with patch.object(self.olcrtc, "_olcrtc_installed", return_value=True), \
+             patch.object(self.olcrtc, "_run", return_value=fake):
+            room = self.olcrtc._salutejazz_gen_room()
+        self.assertEqual(room, "ab12cd34:Pass9word")
+
+    def test_no_core_returns_none(self):
+        with patch.object(self.olcrtc, "_olcrtc_installed", return_value=False):
+            self.assertIsNone(self.olcrtc._salutejazz_gen_room())
+
+    def test_unparseable_output_returns_none(self):
+        fake = MagicMock(returncode=0, stdout="nothing useful here", stderr="")
+        with patch.object(self.olcrtc, "_olcrtc_installed", return_value=True), \
+             patch.object(self.olcrtc, "_run", return_value=fake):
+            self.assertIsNone(self.olcrtc._salutejazz_gen_room())
 
 
 class TestPortRegistryIntegration(unittest.TestCase):
-    """Интеграция с port_registry."""
+    """Сервис-теги port_registry существуют и уникальны."""
 
     def setUp(self):
         _setup_core_in_sysmodules()
 
-    def test_service_tag_exists(self):
-        """SERVICE_OLCRTC_MANAGER определён в port_registry."""
-        from chimera.modules.port_registry import SERVICE_OLCRTC_MANAGER
-        self.assertEqual(SERVICE_OLCRTC_MANAGER, "olcrtc_manager")
-
-    def test_manager_port_constant(self):
-        """Порт manager панели — 8888 (из гайда)."""
-        from chimera.modules.olcrtc import MGR_PORT
-        self.assertEqual(MGR_PORT, 8888)
-
-
-class TestManagerInstalledCheck(unittest.TestCase):
-    """_manager_installed / _olcrtc_installed — проверки бинарников."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    def test_not_installed_when_binary_missing(self):
+    def test_service_tags_defined(self):
         from chimera.modules import olcrtc
-        with patch.object(olcrtc, "OLC_BIN", Path("/nonexistent/olcrtc")), \
-             patch.object(olcrtc, "OLC_MGR_BIN", Path("/nonexistent/olcrtc-manager")):
-            self.assertFalse(olcrtc._olcrtc_installed())
-            self.assertFalse(olcrtc._manager_installed())
+        self.assertEqual(olcrtc._OLCRTC_PANEL_SERVICE_TAG, "olcrtc_panel")
+        self.assertEqual(olcrtc._OLCRTC_MANAGER_SERVICE_TAG, "olcrtc_manager")
+        self.assertEqual(olcrtc.MGR_PORT, 8888)
 
 
-# ============================================================================
-# 5 точечных фиксов
-# ============================================================================
-
-class TestGoModDownloadFallback(unittest.TestCase):
-    """ПУНКТ 1: GOPROXY-фоллбэк при сборке."""
+class TestPanelInstalledCheck(unittest.TestCase):
+    """_panel_installed — по бинарнику панели."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
+        self.olcrtc = _import_olcrtc()
 
-    @patch("chimera.modules.olcrtc._find_go_binary", return_value="/usr/local/go/bin/go")
-    @patch("chimera.modules.olcrtc.subprocess.run")
-    def test_first_proxy_fails_second_succeeds(self, mock_run, mock_go):
-        """Тест 1: первый прокси падает, второй — успешен → True."""
-        from chimera.modules.olcrtc import _go_mod_download
+    def test_installed_false_when_bin_missing(self):
+        with patch.object(self.olcrtc, "PANEL_BIN", Path("/nonexistent/x-ui")):
+            self.assertFalse(self.olcrtc._panel_installed())
 
-        # Первый вызов (proxy.golang.org) — fail, второй (goproxy.io) — ok.
-        mock_run.side_effect = [
-            MagicMock(returncode=1, stdout="", stderr="timeout"),
-            MagicMock(returncode=0, stdout="", stderr=""),
-        ]
-        result = _go_mod_download(Path("/tmp/test-src"))
-        self.assertTrue(result)
-        # Проверяем что было 2 вызова.
-        self.assertEqual(mock_run.call_count, 2)
-        # Второй вызов должен использовать goproxy.io.
-        second_call_env = mock_run.call_args_list[1].kwargs.get("env", {})
-        self.assertIn("goproxy.io", second_call_env.get("GOPROXY", ""))
-
-    @patch("chimera.modules.olcrtc._find_go_binary", return_value="/usr/local/go/bin/go")
-    @patch("chimera.modules.olcrtc.subprocess.run")
-    def test_all_proxies_fail(self, mock_run, mock_go):
-        """Тест 2: все три прокси падают → False."""
-        from chimera.modules.olcrtc import _go_mod_download, _go_build
-
-        mock_run.side_effect = [
-            MagicMock(returncode=1, stdout="", stderr="fail1"),
-            MagicMock(returncode=1, stdout="", stderr="fail2"),
-            MagicMock(returncode=1, stdout="", stderr="fail3"),
-        ]
-        result = _go_mod_download(Path("/tmp/test-src"))
-        self.assertFalse(result)
-        self.assertEqual(mock_run.call_count, 3)
-
-        # _go_build не должен пытаться собирать дальше.
-        with patch("chimera.modules.olcrtc._go_mod_download", return_value=False):
-            build_result = _go_build(Path("/tmp/test-src"), Path("/tmp/test-output"))
-        self.assertFalse(build_result)
+    def test_installed_true_when_bin_exists(self):
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="olcrtc_bin_"))
+        binp = tmp / "x-ui"
+        binp.write_text("#!/bin/sh\n")
+        binp.chmod(0o755)
+        try:
+            with patch.object(self.olcrtc, "PANEL_BIN", binp):
+                self.assertTrue(self.olcrtc._panel_installed())
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestOldServiceCleanup(unittest.TestCase):
-    """ПУНКТ 3: очистка старого bare olcrtc.service."""
+    """_install_or_update сносит старые голые юниты olcrtc.service."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_clean_")
+        self.olcrtc.OLC_STATE_FILE = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc._save_state(self.olcrtc._default_state())
 
-    @patch("chimera.modules.olcrtc._go_ok", return_value=True)
-    @patch("chimera.modules.olcrtc._git_clone_or_pull", return_value=False)
-    @patch("chimera.modules.olcrtc._run")
-    @patch("chimera.modules.olcrtc.shutil.which", return_value="/usr/bin/curl")
-    @patch("chimera.modules.olcrtc.Path")
-    def test_old_olcrtc_service_removed(self, mock_path, mock_which,
-                                         mock_run, mock_clone, mock_go_ok):
-        """Тест 3: существующий olcrtc.service → disable + unlink + daemon-reload."""
-        from chimera.modules import olcrtc
-
-        # Мокаем Path для old_unit.exists()=True.
-        # Нужно чтобы /etc/systemd/system/olcrtc.service существовал.
-        call_count = {"daemon_reload": 0, "disable": 0}
-
-        def _mock_run_side_effect(cmd, **kwargs):
-            if "disable" in cmd and "olcrtc.service" in cmd:
-                call_count["disable"] += 1
-            if "daemon-reload" in cmd:
-                call_count["daemon_reload"] += 1
-            return MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = _mock_run_side_effect
-
-        # Мокаем Path.exists для old_unit.
-        old_unit_path = MagicMock()
-        old_unit_path.exists.return_value = True
-        old_unit_path.unlink = MagicMock()
-
-        old_template_path = MagicMock()
-        old_template_path.exists.return_value = False
-
-        # Path() должен возвращать разные моки в зависимости от аргумента.
-        def _path_constructor(arg):
-            if "olcrtc.service" in str(arg) and "@" not in str(arg):
-                return old_unit_path
-            if "olcrtc@" in str(arg):
-                return old_template_path
-            return MagicMock()
-
-        mock_path.side_effect = _path_constructor
-
-        # Вызываем _install_or_update — он упадёт на клонировании, но
-        # очистка старого сервиса должна была выполниться до этого.
-        olcrtc._install_or_update()
-
-        # Проверяем что disable --now olcrtc.service был вызван.
-        self.assertGreater(call_count["disable"], 0,
-                           "systemctl disable --now olcrtc.service должен быть вызван")
-        # Проверяем что unlink был вызван (файл удалён).
-        old_unit_path.unlink.assert_called()
-        # daemon-reload должен быть вызван.
-        self.assertGreater(call_count["daemon_reload"], 0,
-                           "systemctl daemon-reload должен быть вызван после удаления unit")
-
-    @patch("chimera.modules.olcrtc._go_ok", return_value=True)
-    @patch("chimera.modules.olcrtc._git_clone_or_pull", return_value=False)
-    @patch("chimera.modules.olcrtc._run")
-    @patch("chimera.modules.olcrtc.shutil.which", return_value="/usr/bin/curl")
-    @patch("chimera.modules.olcrtc.Path")
-    def test_no_old_service_no_crash(self, mock_path, mock_which,
-                                      mock_run, mock_clone, mock_go_ok):
-        """Тест 4: старого unit-файла нет → шаг очистки не падает."""
-        from chimera.modules import olcrtc
-
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        # Все Path.exists() возвращают False.
-        mock_path.return_value = MagicMock(exists=MagicMock(return_value=False))
-
-        # Не должно бросить исключение.
-        try:
-            olcrtc._install_or_update()
-        except Exception:
-            pass  # Упадёт на клонировании, но не на очистке.
-
-        # Если дошло сюда без исключения на очистке — тест пройден.
-        # (Упадёт на _git_clone_or_pull, но это ожидаемо.)
-
-
-class TestGetPublicIpViaMtproto(unittest.TestCase):
-    """ПУНКТ 4: _get_public_ip() переиспользует mtproto._get_public_ip."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    @patch("chimera.modules.mtproto._get_public_ip")
-    def test_uses_mtproto_implementation(self, mock_mtproto):
-        """Тест 5a: _get_public_ip вызывает mtproto._get_public_ip."""
-        mock_mtproto.return_value = ("1.2.3.4", "")
-        from chimera.modules.olcrtc import _get_public_ip
-        result = _get_public_ip()
-        self.assertEqual(result, "1.2.3.4")
-        mock_mtproto.assert_called_once()
-
-    @patch("chimera.modules.mtproto._get_public_ip")
-    def test_mtproto_returns_empty_falls_back_to_curl(self, mock_mtproto):
-        """Тест 5b: mtproto вернул пустой IP → fallback на curl."""
-        mock_mtproto.return_value = ("", "")
-        from chimera.modules import olcrtc
-        # mtproto импортируется внутри функции, нужен патч import.
-        # Патчим _run для curl fallback.
-        with patch.object(olcrtc, "_run",
-                          return_value=MagicMock(returncode=0, stdout="5.6.7.8\n", stderr="")):
-            result = olcrtc._get_public_ip()
-        # Если mtproto вернул "", функция должна использовать fallback.
-        # Но т.к. import mtproto внутри try/except может не сработать в тестах
-        # (mtproto._get_public_ip замокан, но import всё равно идёт через
-        # from chimera.modules.mtproto import...), результат может быть либо
-        # от mtproto (пустой), либо от curl fallback. Проверяем что не упало.
-        self.assertIsInstance(result, str)
-
-    @patch("chimera.modules.mtproto._get_public_ip")
-    def test_mtproto_nat_scenario(self, mock_mtproto):
-        """Тест 5c: NAT-сценарий — mtproto корректно определяет внешний IP."""
-        # В NAT-сценарии mtproto возвращает внешний IP (от echo-сервиса),
-        # а не локальный NAT-адрес.
-        mock_mtproto.return_value = ("203.0.113.5", "")
-        from chimera.modules.olcrtc import _get_public_ip
-        result = _get_public_ip()
-        self.assertEqual(result, "203.0.113.5")
-
-
-# ============================================================================
-# Multi-location support
-# ============================================================================
-
-class TestPanelEnvPreservation(unittest.TestCase):
-    """_ensure_panel_initialized — пароль НЕ меняется если panel.env уже есть."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-        self._tmpdir = Path(tempfile.mkdtemp())
+        # Легаси-юниты — реальные файлы в tmp, подменяем константы модуля.
+        self.old_unit = Path(self._tmp) / "olcrtc.service"
+        self.old_unit.write_text("[Unit]\n")
+        self.old_tmpl = Path(self._tmp) / "olcrtc@.service"
+        self.old_tmpl.write_text("[Unit]\n")
 
     def tearDown(self):
         import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
-    @patch("chimera.modules.olcrtc.MGR_ETC_DIR")
-    @patch("chimera.modules.olcrtc.MGR_DATA_DIR")
-    @patch("chimera.modules.olcrtc.MGR_PANEL_ENV")
-    def test_existing_panel_env_not_overwritten(self, mock_env_path, mock_data_dir, mock_etc_dir):
-        """Если panel.env существует — читаем креды, НЕ перегенерируем."""
-        from chimera.modules import olcrtc
+    def test_old_units_removed_on_install(self):
+        def fake_run(cmd, **kw):
+            return MagicMock(returncode=0, stdout="")
 
-        # Создаём временный panel.env с известными кредами.
-        env_file = self._tmpdir / "panel.env"
-        env_file.write_text(
-            "OLCRTC_MANAGER_USER='existing_admin'\n"
-            "OLCRTC_MANAGER_PASS='existing_pass_123'\n"
-        )
-        mock_env_path.exists.return_value = True
-        mock_env_path.read_text.return_value = env_file.read_text()
-        mock_env_path.write_text = MagicMock()
-        user, pw = olcrtc._ensure_panel_initialized("1.2.3.4")
-        self.assertEqual(user, "existing_admin")
-        self.assertEqual(pw, "existing_pass_123")
-        # write_text НЕ должен был вызываться — пароль не перегенерирован.
-        mock_env_path.write_text.assert_not_called()
+        with patch.object(self.olcrtc, "_run", side_effect=fake_run), \
+             patch.object(self.olcrtc, "_OLD_UNIT_FILE", self.old_unit), \
+             patch.object(self.olcrtc, "_OLD_TEMPLATE_FILE", self.old_tmpl), \
+             patch.object(self.olcrtc, "_go_ok", return_value=True), \
+             patch.object(self.olcrtc, "_go_installed_version", return_value=(1, 26, 3)), \
+             patch.object(self.olcrtc, "_git_clone_or_pull", return_value=False), \
+             patch.object(self.olcrtc, "_install_panel", return_value=False), \
+             patch.object(self.olcrtc, "_sync_state_from_panel",
+                          return_value=self.olcrtc._default_state()), \
+             patch("shutil.which", return_value=True):
+            ok = self.olcrtc._install_or_update()
 
-    @patch("chimera.modules.olcrtc.MGR_ETC_DIR")
-    @patch("chimera.modules.olcrtc.MGR_DATA_DIR")
-    @patch("chimera.modules.olcrtc.MGR_PANEL_ENV")
-    def test_missing_panel_env_creates_new(self, mock_env_path, mock_data_dir, mock_etc_dir):
-        """Если panel.env НЕ существует — создаём с новыми кредами."""
-        from chimera.modules import olcrtc
-
-        mock_env_path.exists.return_value = False
-        mock_env_path.write_text = MagicMock()
-        mock_env_path.chmod = MagicMock()
-
-        user, pw = olcrtc._ensure_panel_initialized("1.2.3.4")
-        self.assertEqual(user, "admin")
-        # Пароль — 32 hex символа (16 байт).
-        self.assertEqual(len(pw), 32)
-        self.assertTrue(all(c in "0123456789abcdef" for c in pw))
-        mock_env_path.write_text.assert_called_once()
+        # Старые юниты снесены установкой.
+        self.assertFalse(self.old_unit.exists())
+        self.assertFalse(self.old_tmpl.exists())
+        # Ни core, ни панели — честный False от флоу.
+        self.assertFalse(ok)
 
 
-class TestReadExistingQuota(unittest.TestCase):
-    """_read_existing_quota — сохранение счётчика трафика."""
+class TestSyncStateFromPanel(unittest.TestCase):
+    """_sync_state_from_panel — кэш локаций/клиентов из API панели."""
 
     def setUp(self):
-        _setup_core_in_sysmodules()
-        self._tmpdir = Path(tempfile.mkdtemp())
+        self.olcrtc = _import_olcrtc()
+        self._tmp = tempfile.mkdtemp(prefix="olcrtc_sync_")
+        self.state_file = Path(self._tmp) / "olcrtc.json"
+        self.olcrtc.OLC_STATE_FILE = self.state_file
 
     def tearDown(self):
         import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def test_no_config_returns_zero(self):
-        from chimera.modules.olcrtc import _read_existing_quota
-        with patch("chimera.modules.olcrtc.MGR_CONFIG") as mock_cfg:
-            mock_cfg.exists.return_value = False
-            self.assertEqual(_read_existing_quota(), 0)
-
-    def test_existing_quota_preserved(self):
-        from chimera.modules.olcrtc import _read_existing_quota
-        cfg_content = json.dumps({
-            "clients": [{"quota": {"used_bytes": 987654321}}]
-        })
-        with patch("chimera.modules.olcrtc.MGR_CONFIG") as mock_cfg:
-            mock_cfg.exists.return_value = True
-            mock_cfg.read_text.return_value = cfg_content
-            self.assertEqual(_read_existing_quota(), 987654321)
-
-    def test_malformed_config_returns_zero(self):
-        from chimera.modules.olcrtc import _read_existing_quota
-        with patch("chimera.modules.olcrtc.MGR_CONFIG") as mock_cfg:
-            mock_cfg.exists.return_value = True
-            mock_cfg.read_text.return_value = "not json"
-            self.assertEqual(_read_existing_quota(), 0)
-
-
-class TestAskLocationName(unittest.TestCase):
-    """_ask_location_name — валидация имени location."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    def test_valid_name_accepted(self):
-        from chimera.modules.olcrtc import _ask_location_name
-        with patch("builtins.input", return_value="wb-stream"):
-            name = _ask_location_name([])
-        self.assertEqual(name, "wb-stream")
-
-    def test_duplicate_name_rejected(self):
-        from chimera.modules.olcrtc import _ask_location_name
-        with patch("builtins.input", return_value="existing-name"):
-            name = _ask_location_name(["existing-name", "other"])
-        self.assertIsNone(name)
-
-    def test_empty_name_rejected(self):
-        from chimera.modules.olcrtc import _ask_location_name
-        with patch("builtins.input", return_value=""):
-            name = _ask_location_name([])
-        self.assertIsNone(name)
-
-    def test_invalid_chars_rejected(self):
-        from chimera.modules.olcrtc import _ask_location_name
-        # Пробелы, кириллица, спецсимволы — недопустимы.
-        with patch("builtins.input", return_value="имя с пробелом"):
-            name = _ask_location_name([])
-        self.assertIsNone(name)
-
-    def test_underscore_and_dash_allowed(self):
-        from chimera.modules.olcrtc import _ask_location_name
-        with patch("builtins.input", return_value="my_loc-1"):
-            name = _ask_location_name([])
-        self.assertEqual(name, "my_loc-1")
-
-
-class TestSyncStateFromConfig(unittest.TestCase):
-    """_sync_state_from_config — авто-синхронизация state с config.json manager'а."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-        self._tmpdir = Path(tempfile.mkdtemp())
-
-    def tearDown(self):
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-
-    def test_no_config_json_returns_state_unchanged(self):
-        """Если config.json не существует — state не трогается."""
-        from chimera.modules import olcrtc
-        with patch.object(olcrtc, "MGR_CONFIG") as mock_cfg:
-            mock_cfg.exists.return_value = False
-            st = {"config": {"locations": [{"name": "old"}]}}
-            result = olcrtc._sync_state_from_config(st)
-        self.assertEqual(result["config"]["locations"], [{"name": "old"}])
-
-    def test_imports_locations_from_config(self):
-        """Locations из config.json импортируются в state."""
-        from chimera.modules import olcrtc
-        cfg_json = json.dumps({
-            "clients": [{
-                "client-id": "wb",
-                "locations": [
-                    {
-                        "name": "wb-stream",
-                        "carrier": "wbstream",
-                        "endpoint": {"room_id": "ROOM1", "key": "KEY1"},
-                        "transport": {"type": "vp8channel", "payload": {"vp8-fps": "30"}},
-                    },
-                    {
-                        "name": "telemost",
-                        "carrier": "telemost",
-                        "endpoint": {"room_id": "ROOM2", "key": "KEY2"},
-                        "transport": {"type": "vp8channel", "payload": {"vp8-fps": "30"}},
-                    },
-                ]
-            }]
-        })
-        with patch.object(olcrtc, "MGR_CONFIG") as mock_cfg, \
-             patch.object(olcrtc, "MGR_PANEL_ENV") as mock_env, \
-             patch.object(olcrtc, "OLC_STATE_FILE") as mock_state, \
-             patch.object(olcrtc, "_get_public_ip", return_value="1.2.3.4"):
-            mock_cfg.exists.return_value = True
-            mock_cfg.read_text.return_value = cfg_json
-            mock_env.exists.return_value = False
-            mock_state.exists.return_value = False  # не пытаемся сохранить
-            st = {"config": {"locations": []}}
-            result = olcrtc._sync_state_from_config(st)
-        locs = result["config"]["locations"]
-        self.assertEqual(len(locs), 2)
-        self.assertEqual(locs[0]["name"], "wb-stream")
-        self.assertEqual(locs[0]["carrier"], "wbstream")
-        self.assertEqual(locs[0]["room_id"], "ROOM1")
-        self.assertEqual(locs[0]["key"], "KEY1")
-        self.assertEqual(locs[1]["name"], "telemost")
-        # olcbox_uri должен быть сгенерирован.
-        self.assertTrue(locs[0]["olcbox_uri"].startswith("olcrtc://wbstream?vp8channel"))
-        self.assertIn("$wb-stream", locs[0]["olcbox_uri"])
-
-    def test_no_sync_when_already_in_sync(self):
-        """Если state уже совпадает с config.json — не пересохраняет."""
-        from chimera.modules import olcrtc
-        cfg_json = json.dumps({
-            "clients": [{
-                "client-id": "wb",
-                "locations": [{
-                    "name": "wb-vps",
-                    "carrier": "telemost",
-                    "endpoint": {"room_id": "ROOM", "key": "KEY"},
-                    "transport": {"type": "vp8channel", "payload": {}},
-                }]
-            }]
-        })
-        with patch.object(olcrtc, "MGR_CONFIG") as mock_cfg:
-            mock_cfg.exists.return_value = True
-            mock_cfg.read_text.return_value = cfg_json
-            # State уже содержит ту же location.
-            st = {"config": {"locations": [{
-                "name": "wb-vps", "carrier": "telemost",
-                "room_id": "ROOM", "key": "KEY",
-                "transport": "vp8channel", "payload": {},
-                "olcbox_uri": "olcrtc://...",
-            }]}}
-            # _save_state НЕ должен вызываться.
-            with patch.object(olcrtc, "_save_state") as mock_save:
-                result = olcrtc._sync_state_from_config(st)
-                mock_save.assert_not_called()
-        # State не изменился.
-        self.assertEqual(len(result["config"]["locations"]), 1)
-
-    def test_imports_multiple_clients(self):
-        """Locations из нескольких clients[] импортируются в state.
-        
-        Сценарий: пользователь создал второй client через веб-панель.
-        TUI должен видеть его locations.
-        """
-        from chimera.modules import olcrtc
-        cfg_json = json.dumps({
-            "clients": [
-                {
-                    "client-id": "wb",
-                    "locations": [{
-                        "name": "loc-wb",
-                        "carrier": "wbstream",
-                        "endpoint": {"room_id": "R1", "key": "K1"},
-                        "transport": {"type": "vp8channel", "payload": {}},
-                    }]
-                },
-                {
-                    "client-id": "premium",
-                    "locations": [{
-                        "name": "loc-premium",
-                        "carrier": "telemost",
-                        "endpoint": {"room_id": "R2", "key": "K2"},
-                        "transport": {"type": "vp8channel", "payload": {}},
-                    }]
-                }
-            ]
-        })
-        with patch.object(olcrtc, "MGR_CONFIG") as mock_cfg, \
-             patch.object(olcrtc, "MGR_PANEL_ENV") as mock_env, \
-             patch.object(olcrtc, "OLC_STATE_FILE") as mock_state, \
-             patch.object(olcrtc, "_get_public_ip", return_value="1.2.3.4"):
-            mock_cfg.exists.return_value = True
-            mock_cfg.read_text.return_value = cfg_json
-            mock_env.exists.return_value = False
-            mock_state.exists.return_value = False
-            st = {"config": {"locations": []}}
-            result = olcrtc._sync_state_from_config(st)
-        locs = result["config"]["locations"]
-        self.assertEqual(len(locs), 2)
-        # Каждая location помечена своим client_id.
-        self.assertEqual(locs[0]["client_id"], "wb")
-        self.assertEqual(locs[0]["name"], "loc-wb")
-        self.assertEqual(locs[1]["client_id"], "premium")
-        self.assertEqual(locs[1]["name"], "loc-premium")
-        # mgr_clients_meta сохранён для _generate_config_json.
-        mgr_clients = result["config"]["mgr_clients"]
-        self.assertEqual(len(mgr_clients), 2)
-        self.assertEqual(mgr_clients[0]["client-id"], "wb")
-        self.assertEqual(mgr_clients[1]["client-id"], "premium")
-
-
-class TestGenerateConfigMultiClient(unittest.TestCase):
-    """_generate_config_json — сохранение нескольких clients."""
-
-    def setUp(self):
-        _setup_core_in_sysmodules()
-
-    def test_preserves_multiple_clients_via_meta(self):
-        """Если передать mgr_clients_meta — clients сохраняются."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [
-            {"name": "loc-wb", "client_id": "wb", "carrier": "wbstream",
-             "transport": "vp8channel", "room_id": "R1", "key": "K1", "payload": {}},
-            {"name": "loc-premium", "client_id": "premium", "carrier": "telemost",
-             "transport": "vp8channel", "room_id": "R2", "key": "K2", "payload": {}},
+    def test_sync_caches_locations_and_clients(self):
+        inbounds = [
+            {"id": 1, "protocol": "olcrtc", "enable": True, "remark": "loc-1",
+             "settings": json.dumps({"provider": "wbstream", "roomId": "r",
+                                     "cryptoKey": "k", "transport": "vp8channel",
+                                     "vp8Fps": 30, "vp8Batch": 64})},
         ]
-        mgr_clients_meta = [
-            {"client-id": "wb", "refresh": "5m", "quota_used_bytes": 100},
-            {"client-id": "premium", "refresh": "10m", "quota_used_bytes": 200},
-        ]
-        config = json.loads(_generate_config_json(
-            locations, quota_used_bytes=100, mgr_clients_meta=mgr_clients_meta
-        ))
-        clients = config["clients"]
-        self.assertEqual(len(clients), 2)
-        # Client "wb" с его location.
-        self.assertEqual(clients[0]["client-id"], "wb")
-        self.assertEqual(len(clients[0]["locations"]), 1)
-        self.assertEqual(clients[0]["locations"][0]["name"], "loc-wb")
-        # Client "premium" с его location.
-        self.assertEqual(clients[1]["client-id"], "premium")
-        self.assertEqual(len(clients[1]["locations"]), 1)
-        self.assertEqual(clients[1]["locations"][0]["name"], "loc-premium")
-        # Quota сохранена.
-        self.assertEqual(clients[0]["quota"]["used_bytes"], 100)
-        self.assertEqual(clients[1]["quota"]["used_bytes"], 200)
-
-    def test_preserves_client_without_locations(self):
-        """Client без locations (созданный в панели, но без loc) сохраняется."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [
-            {"name": "loc1", "client_id": "wb", "carrier": "wbstream",
-             "transport": "vp8channel", "room_id": "R1", "key": "K1", "payload": {}},
-        ]
-        mgr_clients_meta = [
-            {"client-id": "wb", "refresh": "5m", "quota_used_bytes": 0},
-            {"client-id": "empty-client", "refresh": "5m", "quota_used_bytes": 0},
-        ]
-        config = json.loads(_generate_config_json(
-            locations, mgr_clients_meta=mgr_clients_meta
-        ))
-        clients = config["clients"]
-        self.assertEqual(len(clients), 2)
-        # empty-client сохраняется с пустым locations.
-        self.assertEqual(clients[1]["client-id"], "empty-client")
-        self.assertEqual(clients[1]["locations"], [])
-
-    def test_default_single_client_when_no_meta(self):
-        """Без mgr_clients_meta — один client 'wb' (обратная совместимость)."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [
-            {"name": "loc1", "carrier": "wbstream",
-             "transport": "vp8channel", "room_id": "R1", "key": "K1", "payload": {}},
-        ]
-        config = json.loads(_generate_config_json(locations))
-        clients = config["clients"]
-        self.assertEqual(len(clients), 1)
-        self.assertEqual(clients[0]["client-id"], "wb")
-
-    def test_location_without_client_id_goes_to_wb(self):
-        """Location без client_id попадает в client 'wb'."""
-        from chimera.modules.olcrtc import _generate_config_json
-        locations = [
-            {"name": "loc1", "carrier": "wbstream",
-             "transport": "vp8channel", "room_id": "R1", "key": "K1", "payload": {}},
-        ]
-        config = json.loads(_generate_config_json(locations))
-        self.assertEqual(config["clients"][0]["client-id"], "wb")
-        self.assertEqual(config["clients"][0]["locations"][0]["name"], "loc1")
+        clients = [{"email": "wb@olcrtc.local", "subId": "wb", "enable": True,
+                    "totalGB": 0, "expiryTime": 0, "up": 100, "down": 200}]
+        with patch.object(self.olcrtc, "_api_olcrtc_inbounds", return_value=inbounds), \
+             patch.object(self.olcrtc, "_api_list_clients", return_value=clients):
+            st = self.olcrtc._sync_state_from_panel()
+        self.assertEqual(len(st["locations"]), 1)
+        self.assertEqual(st["locations"][0]["name"], "loc-1")
+        self.assertEqual(st["locations"][0]["payload"]["vp8-fps"], "30")
+        self.assertIn("$loc-1", st["locations"][0]["uri"])
+        self.assertEqual(st["clients"][0]["sub_id"], "wb")
+        self.assertEqual(st["clients"][0]["down"], 200)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)
