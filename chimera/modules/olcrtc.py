@@ -1594,7 +1594,10 @@ def _ask_room_id(carrier: str) -> str | None:
         _box_row(f"  {DIM}Для Jitsi комната генерируется автоматически.{NC}")
         _box_row(f"  {DIM}Просто нажмите Enter.{NC}")
         _box_bottom()
-        room_id = f"https://meet.jit.si/{secrets.token_hex(8)}"
+        # meet.jit.si с 2026 требует auth-токен («token required» на XMPP
+        # SASL) — держим meet.jitsi.ru, как в v1 (проверен в бою);
+        # self-hosted инстансы — docs/jitsi.instances.yaml форка.
+        room_id = f"https://meet.jitsi.ru/{secrets.token_hex(8)}"
         _info(f"Сгенерирована комната: {room_id}")
         return room_id
 
