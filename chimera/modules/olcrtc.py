@@ -44,7 +44,7 @@ v2.0 — слияние функций трёх репо (Wave 7):
   /etc/olcrtc-manager/                          — старый BigDaddy-manager
   /etc/systemd/system/olcrtc-manager.service
 
-Точка входа из _core.py:
+Точка входа из _core.py — публичный пункт главного меню (без пароля):
     from chimera.modules.olcrtc import do_olcrtc_menu
 ───────────────────────────────────────────────────────────────────────────────
 """
@@ -194,9 +194,6 @@ SUB_PATH_DEFAULT = "/sub/"
 _OLCRTC_MANAGER_SERVICE_TAG = "olcrtc_manager"   # sub-сервер (легаси-имя)
 _OLCRTC_PANEL_SERVICE_TAG   = "olcrtc_panel"    # веб-панель
 
-# ── Парольная защита скрытого меню (через access_control.py) ──────────────────
-OLCRTC_HASH_FILE = Path("/var/lib/xray-installer/olcrtc_access.hash")
-
 # Carriers — все, что принимает панель (OlcrtcConfig.Validate) и живой форк.
 # Матрица provider×transport — как в lucx-ui (olcrtcTransportOK), она же
 # согласована с docs/settings.ru.md форка.
@@ -343,31 +340,6 @@ def _save_state(st: dict) -> None:
 def _panel_cfg(st: dict | None = None) -> dict:
     st = st if st is not None else _load_state()
     return st.get("panel", _default_state()["panel"])
-
-
-# =============================================================================
-#  ПАРОЛЬНАЯ ЗАЩИТА СКРЫТОГО МЕНЮ (через access_control.py)
-# =============================================================================
-def unlock_and_open_menu() -> None:
-    """Точка входа в скрытое меню olcRTC.
-
-    Использует access_control.unlock_menu() с поддержкой:
-      - Master-пароля (админ, не протухает)
-      - OTP (одноразовый, протухает после использования, авто-ротация)
-    """
-    from chimera.modules.access_control import unlock_menu
-    if unlock_menu(
-        OLCRTC_HASH_FILE,
-        "🔒  РЕЗЕРВНЫЙ РАЗДЕЛ — АВТОРИЗАЦИЯ",
-        box_top_fn=_box_top,
-        box_row_fn=_box_row,
-        box_sep_fn=_box_sep,
-        box_bottom_fn=_box_bottom,
-        box_info_fn=lambda m: _box_row(f"  {DIM}{m}{NC}"),
-        box_warn_fn=lambda m: _box_row(f"  {YELLOW}{m}{NC}"),
-        cyan=CYAN, nc=NC, yellow=YELLOW, green=GREEN, dim=DIM,
-    ):
-        do_olcrtc_menu()
 
 
 # =============================================================================
