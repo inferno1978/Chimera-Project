@@ -497,6 +497,29 @@ def check_hop_tcp(hop: dict, timeout: int = 5) -> tuple[bool, float]:
         return False, 0.0
 
 
+def _pin_exit_v4(nd: dict, ob: dict) -> dict:
+    """Пин диала exit во ВРЕМЕННЫХ конфигах зондов на свежий v4-IP.
+
+    Живой кейс (30.11.2026, №10): домен в vnext → xray резолвит AAAA-first
+    (на ноде-мониторе есть глобальный v6-источник — WARP) → весь v6-егресс
+    едет через Cloudflare WARP → SHARED egress-адреса 2a09:bac* забанены на
+    выходах (fail2ban/DPI-detector банит сканеров, приходящих с тех же
+    WARP egress) → TCP-хендшейк проходит, data-фаза молча умирает →
+    HM-вердикт «нода не отвечает» при полностью живой ноде (туннель жив,
+    домены не ходят). Диалим свежий v4-IP (как _tcp_ping через
+    _resolve_host_fresh), SNI остаётся доменом — REALITY матчит
+    serverName, а не адрес диала.
+    """
+    try:
+        from chimera.modules.chain_nodes import _resolve_host_fresh
+        ip = _resolve_host_fresh(nd.get("host", ""))
+        if ip and ":" not in ip:
+            ob["settings"]["vnext"][0]["address"] = ip
+    except Exception:
+        pass
+    return ob
+
+
 def build_check_client_config(nd: dict, hops: list[dict],
                               socks_port: int) -> Optional[dict]:
     """Конфиг временного xray-клиента для full-path проверки цепочки.
@@ -518,6 +541,7 @@ def build_check_client_config(nd: dict, hops: list[dict],
     hop_outbounds = [build_hop_outbound(h) for h in chain]
     # exit-outbound строится тем же билдером (поля ноды совместимы)
     exit_ob = build_hop_outbound({**nd, "tag": "exit-check"})
+    exit_ob = _pin_exit_v4(nd, exit_ob)
     exit_ob["streamSettings"].setdefault("sockopt", {})["dialerProxy"] = via
 
     return {
@@ -1428,6 +1452,7 @@ def check_node_full_path(nd: dict,
     # via-нода с активным хопом → check_via_node_full_path (цепочка),
     # хоп выключен/удалён → сюда (генератор подключает ноду напрямую).
     exit_ob = build_hop_outbound({**nd, "via": "", "tag": "exit-check"})
+    exit_ob = _pin_exit_v4(nd, exit_ob)
     cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [{

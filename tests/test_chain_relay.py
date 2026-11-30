@@ -482,22 +482,31 @@ class TestHealthMonitorVia(unittest.TestCase):
                     "detail": "цепочка жива"}
 
         # патчим модуль chain_relay (ленивый import внутри nhm возьмёт патченный атрибут)
+        def fake_direct_fp(nd, **kw):
+            calls.append("direct:" + nd["host"])
+            return {"ok": True, "ms": 7.0, "detail": "нода жива"}
+
         orig = cr.check_via_node_full_path
+        orig_direct = cr.check_node_full_path
         cr.check_via_node_full_path = fake_full_path
+        cr.check_node_full_path = fake_direct_fp
         orig_tcp = nhm._tcp_ping
         nhm._tcp_ping = lambda h, p: (calls.append("tcp:" + h) or (True, 5.0))
         try:
             results = nhm.check_nodes_once()
         finally:
             cr.check_via_node_full_path = orig
+            cr.check_node_full_path = orig_direct
             nhm._tcp_ping = orig_tcp
 
         by_host = {r["host"]: r for r in results}
         self.assertTrue(by_host["ee.example.com"]["up"])
         self.assertEqual(by_host["ee.example.com"]["ms"], 421.0)
         self.assertTrue(by_host["de.example.com"]["up"])
-        # full-path вызван только для via-ноды, TCP — только для прямой
-        self.assertEqual(calls, ["ee.example.com", "tcp:de.example.com"])
+        # via-нода — check_via_node_full_path; прямая с REALITY-кредами
+        # (кейс №3) — check_node_full_path; TCP-fallback не участвует
+        self.assertEqual(calls,
+                         ["ee.example.com", "direct:de.example.com"])
 
     def test_disabled_hop_falls_back_direct_probe(self):
         """via указывает на ВЫКЛЮЧЕННЫЙ хоп: генератор прод-конфига в этом
@@ -1396,9 +1405,12 @@ class TestViaProbeInfraAndViaStrip(unittest.TestCase):
                 return ""
 
         nd = _mk_node(via="hop-a")
+        from chimera.modules import chain_nodes as _cn
         with patch.object(cr, "_find_xray_bin",
                           return_value="/usr/local/bin/xray"), \
-             patch.object(cr, "_TempXrayClient", _FakeClient):
+             patch.object(cr, "_TempXrayClient", _FakeClient), \
+             patch.object(_cn, "_resolve_host_fresh",
+                          return_value="192.0.2.10"):
             res = cr.check_node_full_path(nd)
         # start_error → infra=True (механизм), но конфиг уже построен —
         # проверяем форму outbound-а зонда
@@ -1406,8 +1418,14 @@ class TestViaProbeInfraAndViaStrip(unittest.TestCase):
         ob = captured["cfg"]["outbounds"][0]
         sockopt = ob.get("streamSettings", {}).get("sockopt", {})
         self.assertNotIn("dialerProxy", sockopt)     # ← ядро регрессии №4
+        # пин диала на свежий v4-IP (кейс №10: домен в vnext →
+        # AAAA-first → v6-WARP-егресс банится на выходах);
+        # SNI остаётся доменом — REALITY матчит serverName
         self.assertEqual(ob["settings"]["vnext"][0]["address"],
-                         "ee.example.com")
+                         "192.0.2.10")
+        self.assertEqual(
+            (ob.get("streamSettings", {}).get("realitySettings")
+             or {}).get("serverName"), "ee.example.com")
         self.assertEqual(ob["tag"], "exit-check")
         # исходный nd вызывающего кода не мутирован
         self.assertEqual(nd.get("via"), "hop-a")
