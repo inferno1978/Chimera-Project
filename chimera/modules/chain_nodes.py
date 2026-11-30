@@ -63,8 +63,8 @@ from chimera.modules.agh_probe import agh_dns_available
 # TFO (TCP Fast Open): централизованная настройка, дефолт ВЫКЛЮЧЕН
 # (инцидент 28.08.2026 — DPI резал data-in-SYN, см. tfo_settings.py)
 from chimera.modules.domain_strategy import (
-    apply_domain_strategy_to_config, make_freedom_outbound,
-    resolve_outbound_strategy, resolve_exit_node_strategy,
+    apply_domain_strategy_to_config, is_domain_address, make_freedom_outbound,
+    node_has_native_ipv6, resolve_outbound_strategy, resolve_exit_node_strategy,
 )
 from chimera.modules.tfo_settings import tfo_sockopt
 
@@ -2456,6 +2456,21 @@ def generate_xray_config_chain_entry_multi() -> None:
         PARAM_DOMAIN_STRATEGY, IS_IPV6_AVAILABLE)
     query_strategy = _direct_strategy
 
+    # ── v4-пин диалов exit/хоп-доменов (кейс №10, 30.11.2026) ────────────
+    # Без НАТИВНОГО v6 (туннельный не в счёт: wg-warp даёт рабочий v6,
+    # но его SHARED egress банится на выходах) домен в vnext резолвится
+    # AAAA-first и уводит диал в туннель → TCP-хендшейк проходит,
+    # data-фаза молча умирает. IS_IPV6_AVAILABLE/quick-verify тут НЕ
+    # годится — они честно говорят «v6 работает» (WARP и правда работает),
+    # нужен именно физический интерфейс: GUA на нём + default v6-маршрут
+    # через него. Нативный v6 → НЕ добавляем ничего: домены дальше
+    # резолвятся в обе семьи, живой 2a12↔2a12 между QWINS-нодами не
+    # трогаем (осознанное ограничение, репорт владельца 30.11).
+    _exit_dial_v4pin = not node_has_native_ipv6()
+    if _exit_dial_v4pin:
+        info("Нативный IPv6 не обнаружен (туннельный не в счёт, кейс №10): "
+             "диалы exit/хоп-доменов получают sockopt.domainStrategy=UseIPv4")
+
     # ── Chain Relay (релейные хопы): exit-нода с via = «chain_nodes[i].via»
     #    соединяется к хопу через другой outbound (sockopt.dialerProxy).
     #    Без хопов / без via — конфиг байт-в-байт как раньше (совместимость).
@@ -2590,6 +2605,14 @@ def generate_xray_config_chain_entry_multi() -> None:
                     },
                 },
             }
+        # v4-пин диала exit-домена (кейс №10, см. блок перед циклом):
+        # SNI/serverName остаются доменами — REALITY матчит serverName,
+        # а не адрес диала (TLS xhttp — аналогично); покрывает все три
+        # формы (reality/xhttp/xhttp_reality). IP-литерал в host — не
+        # трогаем (domainStrategy инертна на литерале).
+        if _exit_dial_v4pin and is_domain_address(nd["host"]):
+            out["streamSettings"].setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
+
         # Chain Relay: exit-нода с via ходит через хоп (sockopt.dialerProxy)
         _via_tag = None
         if relay_hops:

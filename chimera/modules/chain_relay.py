@@ -338,6 +338,8 @@ def build_hop_outbound(hop: dict) -> dict:
     чекером — конфиг проверки = конфиг прод-каскада.
 
     Хоп с собственным via получает sockopt.dialerProxy (N-hop рекурсия).
+    Без нативного v6 на ЭТОЙ ноде (кейс №10) домен хопа дополнительно
+    получает sockopt.domainStrategy=UseIPv4 — SNI остаётся доменом.
     """
     core = _core_module()
     _build_sockopt = core._build_sockopt
@@ -430,6 +432,19 @@ def build_hop_outbound(hop: dict) -> dict:
     via = hop.get("via", "") or ""
     if via:
         out["streamSettings"].setdefault("sockopt", {})["dialerProxy"] = via
+
+    # v4-пин диала хопа — зеркально chain-exit (кейс №10): без НАТИВНОГО
+    # v6 на этой ноде домен хопа резолвится AAAA-first и уводит диал в
+    # туннельный (WARP) egress, банящийся далее по цепочке. IP-литералы
+    # (пин зонда _pin_exit_v4) не трогаем — domainStrategy на литерале
+    # инертна; натив-v6 ноды не меняются вовсе (живой 2a12↔2a12).
+    try:
+        from chimera.modules.domain_strategy import (
+            is_domain_address, node_has_native_ipv6)
+        if not node_has_native_ipv6() and is_domain_address(hop.get("host", "")):
+            out["streamSettings"].setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
+    except Exception:
+        pass
     return out
 
 
