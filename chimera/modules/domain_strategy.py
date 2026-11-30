@@ -76,7 +76,7 @@ as_direct / dpi_bypass / youtube_route / youtube_warp_route):
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
 
 # Служебный outbound статистики — стратегию не трогаем (как и прежний код меню).
 NON_STRATEGY_FREEDOM_TAGS = ("xray-stats-api",)
@@ -100,6 +100,20 @@ def _is_v6_address(addr: Any) -> bool:
     if not isinstance(addr, str) or ":" not in addr:
         return False
     return bool(_V6_LITERAL_RE.match(addr))
+
+
+def is_domain_address(addr: Any) -> bool:
+    """True, если адрес — домен (буквы/точки), а не IP-литерал v4/v6.
+
+    Дуальный классификатор к _is_v6_address(): v4-литерал — только
+    цифры и точки; всё остальное без двоеточий (есть буквы) — домен.
+    Используется пин-логикой диалов: domainStrategy имеет смысл ТОЛЬКО
+    на доменных адресах (на IP-литерале резолвить нечего — поле инертно).
+    """
+    a = (addr or "").strip() if isinstance(addr, str) else ""
+    if not a or ":" in a:                       # v6-литерал / пусто
+        return False
+    return not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", a)
 
 
 # Стратегии, бесполезные/вредные без живого IPv6 (мёртвый v6 → таймауты/EOF
@@ -152,6 +166,99 @@ def resolve_exit_node_strategy(preferred: str = "") -> str:
     if pref in ("", "UseIPv6v4", "UseIPv4v6"):
         return "UseIPv6v4"
     return pref
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# НАТИВНЫЙ IPv6: детект для диалов chain-exit/хоп-доменов (кейс №10, 30.11.2026)
+# ────────────────────────────────────────────────────────────────────────────
+
+# Туннельные/виртуальные интерфейсы: v6-путь через них — НЕ «нативный»
+# (wg-warp = Cloudflare WARP; awg* = AmneziaWG-каскад; tun/tap — VPN;
+# veth/br- — docker-мосты). Физика флота (eth*/ens*/enp*/eno*/venet*/bond*)
+# не матчится ни одним префиксом.
+_TUNNEL_IFACE_RE = re.compile(
+    r"^(?:wg|awg|tun|tap|ppp|pppoe|ovpn|openvpn|gretap|gre|ip6tnl|sit|"
+    r"vti6?|erspan|tailscale|zerotier|zero|l2tp|ifb|metals|docker|veth|br-)",
+    re.IGNORECASE,
+)
+
+
+def _gua_hextet(addr_v6: str) -> bool:
+    """GUA (2000::/3)? Первый hextet >> 13 == 1 (2606✓; fd66/fe80 ✗)."""
+    try:
+        return (int(addr_v6.split(":", 1)[0], 16) >> 13) == 1
+    except ValueError:
+        return False
+
+
+def has_native_ipv6() -> bool:
+    """Нативный (физический интерфейс) IPv6 на ЭТОЙ ноде — не туннельный.
+
+    Отличен от IS_IPV6_AVAILABLE / _verify_ipv6_connectivity_quick()
+    из _core: те честно отвечают «есть ли работающий v6-путь ВООБЩЕ» —
+    wg-warp (GUA 2606:…/128 + default-маршрут) даёт «да». Для прямых
+    соединений это правда; для диалов chain-exit/хоп-доменов — яд
+    (кейс №10, 30.11.2026): WARP-егресс 2a09:bac* SHARED и забанен на
+    выходах (fail2ban банит сканеров с тех же адресов) → TCP-хендшейк
+    проходит, data-фаза молча умирает при полностью живых нодах.
+
+    Критерий нативности — ОБА условия:
+      1. глобальный v6-адрес (GUA 2000::/3; ULA fd*/fe80 не в счёт) на
+         НЕ-туннельном интерфейсе;
+      2. default v6-маршрут через НЕ-туннельный интерфейс.
+
+    Отказ (нет ip / таймаут / битый вывод) → False: безопасное
+    направление — генератор пинует диал на v4 (A-записи живых exit'ов
+    работают всегда; деградация — потеря v6-преференса, НЕ
+    коннективность). Натив-v6 нода от ложного False не страдает
+    катастрофически: v4-диалы exit'ов остаются полностью рабочими.
+
+    NB: не кеширует — для частых вызовов см. node_has_native_ipv6().
+    """
+    import subprocess
+    try:
+        r = subprocess.run(["ip", "-6", "addr", "show", "scope", "global"],
+                           capture_output=True, text=True, timeout=5)
+        gua_on_native = False
+        iface = ""
+        for ln in (r.stdout or "").splitlines():
+            m = re.match(r"^\d+:\s+([^:@\s]+)[@:]", ln)
+            if m:
+                iface = m.group(1)
+                continue
+            m = re.match(r"\s*inet6\s+([0-9a-fA-F:]+)/", ln)
+            if m and iface and _gua_hextet(m.group(1)) \
+                    and not _TUNNEL_IFACE_RE.match(iface):
+                gua_on_native = True
+        if not gua_on_native:
+            return False
+        r2 = subprocess.run(["ip", "-6", "route", "show", "default"],
+                            capture_output=True, text=True, timeout=5)
+        for ln in (r2.stdout or "").splitlines():
+            m = re.search(r"\bdev\s+(\S+)", ln)
+            if m and not _TUNNEL_IFACE_RE.match(m.group(1)):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+_NATIVE_V6_CACHE: Optional[bool] = None
+
+
+def node_has_native_ipv6() -> bool:
+    """has_native_ipv6() с кешем на процесс (генераторы/зонды зовут часто).
+
+    Свежесть вердикта = время жизни процесса (TUI-сессия, cron-прогон
+    health-monitor): топология меняется ребутом/перенастройкой туннелей —
+    процесс перезапускается, вердикт пересчитывается. Тесты могут
+    сбрасывать кеш напрямую (_NATIVE_V6_CACHE = None) либо патчить
+    has_native_ipv6.
+    """
+    global _NATIVE_V6_CACHE
+    if _NATIVE_V6_CACHE is None:
+        _NATIVE_V6_CACHE = has_native_ipv6()
+    return _NATIVE_V6_CACHE
 
 
 def set_freedom_domain_strategy(ob: dict[str, Any],
