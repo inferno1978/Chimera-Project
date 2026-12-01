@@ -221,11 +221,22 @@ def _get_current_mss() -> str:
         return ""
 
 def _strip_client_mss() -> bool:
-    """Убирает client_mss из telemt.toml. Возвращает True, если строка была удалена."""
+    """Убирает client_mss (+ client_mss_bulk/client_mss_prefix) из telemt.toml.
+
+    Возвращает True, если хотя бы одна строка была удалена.
+
+    Почему ТРИ ключа, а не один: iOS Fix и MSS-shaping конфликтуют целиком.
+    Удалить только client_mss недостаточно — Telemt-спецификация объявляет
+    непустой client_mss_bulk без client_mss невалидным конфигом (а
+    client_mss_prefix валиден только вместе с bulk). Оставшийся после
+    одинарного стрипа bulk роняет валидацию Telemt — сервис уходит в
+    restart-loop. Поэтому стрипаем всю тройку одним regex-ом атомарно.
+    """
     if not _CONFIG_FILE.exists():
         return False
     content = _CONFIG_FILE.read_text()
-    new_content = re.sub(r'^client_mss\s*=\s*"[^"]*"\n?', '', content, flags=re.MULTILINE)
+    new_content = re.sub(
+        r'^client_mss(_bulk|_prefix)?\s*=\s*"[^"]*"\n?', '', content, flags=re.MULTILINE)
     if new_content == content:
         return False
     _CONFIG_FILE.write_text(new_content)
@@ -646,7 +657,7 @@ def ios_fix_menu() -> None:
                 if confirm not in ("y", ""):
                     _box_info("Отменено."); _pause(); continue
                 if _strip_client_mss():
-                    _box_ok("client_mss удалён из конфига.")
+                    _box_ok("client_mss/bulk/prefix удалены из конфига.")
 
             # смена порта — старый UFW/реестр закрываем до нового
             if cfg.enabled and cfg.ext_port and cfg.ext_port != ext_port:
