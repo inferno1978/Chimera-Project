@@ -14,6 +14,10 @@ signature_algorithms (ключевые поля для JA4) попадают в�
 
 Параметр `client_mss` появился в telemt ≥ 3.4.15.
 Параметр `client_mss_bulk` появился позже (по состоянию на Telemt 3.5.x).
+Параметр `client_mss_prefix` — в git Telemt с 09.11.2026 (коммит 7e6fc15, после
+тега 3.5.17); в бинарниках — с релиза 3.5.18. ВАЖНО: на бинарнике 3.5.17 поле
+в telemt.toml безопасно игнорируется (у ServerConfig нет deny_unknown_fields,
+config_strict мы не пишем) — параметр «оживает» сам после обновления бинарника.
 При установке на более ранней версии поля будут проигнорированы telemt'ом
 без ошибки, поэтому добавление в конфиг безопасно при любой версии.
 
@@ -45,12 +49,14 @@ signature_algorithms (ключевые поля для JA4) попадают в�
       from chimera.modules.telemt_mss_selector import (
           mss_select_interactive,
           mss_bulk_select_interactive,
+          mss_prefix_select_interactive,
           mss_status_line,
           mss_bulk_status_line,
+          mss_prefix_status_line,
           MSS_PRESET_NONE,
       )
   Возвращаемые значения передаются в _write_config(client_mss=...,
-  client_mss_bulk=...).
+  client_mss_bulk=..., client_mss_prefix=...).
 ───────────────────────────────────────────────────────────────────────────────
 """
 
@@ -475,6 +481,162 @@ def mss_bulk_status_line(client_mss_bulk: str, client_mss: str = "") -> str:
 
     # Числовое кастомное значение
     return f"{BOLD}{client_mss_bulk}{NC} (MSS {client_mss_bulk}, custom)"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PREFIX MSS — граница мелких чанков первого ответа (двухуровневый режим)
+# ══════════════════════════════════════════════════════════════════════════════
+# client_mss_prefix (Telemt ≥ 3.5.18, ТОЛЬКО вместе с client_mss_bulk —
+# непустое значение без bulk Telemt отклоняет):
+#   "server-hello" — только первая TLS-запись (ServerHello, ≤2048 байт)
+#   "full"         — весь начальный ответ (ServerHello + CCS + сертификат)
+#   N               — первые N байт (1..=65535)
+# Пустое/отсутствующее значение = "full" (дефолт Telemt).
+
+# Структура prefix-пресета: (key, value, label, detail, recommended)
+_PREFIX_PRESETS: list[tuple] = [
+    # key   value           label                detail                                                     recommended
+    ("1",  "server-hello",  "ServerHello Only",
+     "Режется только первая TLS-запись (ServerHello, ~1217 б ≈ 16 чанков по 80 б). Остаток (CCS + сертификат) — на bulk MSS. Меньше сегментов → ниже вероятность потери одного из них, быстрее выход из slow start.",
+     True),
+
+    ("2",  "full",          "Full Response",
+     "Режется весь начальный ответ (ServerHello + ChangeCipherSpec + сертификат, ≈ 29 чанков). Максимум мелких сегментов — надёжнее против реассемблирующего DPI, дороже на потерях.",
+     False),
+
+    ("0",  MSS_PRESET_NONE,  "Не писать параметр",
+     "Эквивалент full — значение по умолчанию Telemt. Параметр не добавляется в конфиг.",
+     False),
+]
+
+
+def mss_prefix_select_interactive(client_mss: str, client_mss_bulk: str) -> str:
+    """
+    Интерактивный экран выбора client_mss_prefix (границы мелких чанков).
+
+    Показывается ТОЛЬКО в двухуровневом режиме (заданы и client_mss, и
+    client_mss_bulk) — Telemt-спецификация отклоняет непустой prefix без
+    bulk. На бинарниках < 3.5.18 поле безопасно игнорируется (задел).
+
+    Возвращает строку-значение для client_mss_prefix в telemt.toml:
+      "server-hello", "full", число байт строкой,
+    или пустую строку MSS_PRESET_NONE — параметр не добавляется в конфиг.
+
+    Бросает _Cancelled при Ctrl+C — вызывающий код должен перехватить.
+    """
+    # Prefix без bulk невалиден (Telemt-спецификация) — не спрашиваем.
+    if not (client_mss and client_mss_bulk):
+        return MSS_PRESET_NONE
+
+    import os
+    os.system("clear")
+
+    _box_top("PREFIX MSS  •  ГРАНИЦА МЕЛКИХ ЧАНКОВ ПЕРВОГО ОТВЕТА")
+    _box_row()
+    _box_info("Двухуровневый режим активен: handshake = " + client_mss
+              + ", bulk = " + client_mss_bulk + ".")
+    _box_row()
+    _box_info("client_mss_prefix выбирает, какая часть начального FakeTLS-ответа")
+    _box_info("режется мелкими чанками client_mss (MSG_EOR, по одному сегменту);")
+    _box_info("остаток пишется одним куском на bulk MSS.")
+    _box_row()
+    _box_warn("Требует telemt ≥ 3.5.18. На 3.5.17 параметр безопасно игнорируется")
+    _box_warn("(бинарник не знает поля) — включится после обновления бинарника.")
+    _box_row()
+    _box_sep()
+
+    # ── Таблица prefix-пресетов ────────────────────────────────────────────
+    for (key, value, label, detail, recommended) in _PREFIX_PRESETS:
+        star = f" {GREEN}★ рекомендуется{NC}" if recommended else ""
+        key_col = RED + BOLD if key == "0" else WHITE + BOLD
+        header = (
+            f"  {DIM}[{NC}{key_col}{key}{NC}{DIM}]{NC}  "
+            f"{BOLD}{label}{NC}{star}"
+        )
+        _box_row(header)
+        _box_wrap(detail, indent="       ")
+        _box_row()
+
+    _box_sep()
+    _box_row(f"  {DIM}[{NC}{WHITE}{BOLD}C{NC}{DIM}]{NC}  ✏️   Ввести своё число байт (1–65535)")
+    _box_bot()
+    print()
+
+    while True:
+        raw = _ask(
+            f"{CYAN}Выбор prefix-пресета [1/2/0/C] (Enter=1): {NC}",
+            default="1",
+            c=True,
+        ).strip()
+
+        if raw == "":
+            raw = "1"
+
+        if raw.lower() == "c":
+            # ── Ручной ввод ───────────────────────────────────────────────
+            try:
+                print(f"  {CYAN}Число байт prefix (1–65535): {NC}", end="", flush=True)
+                custom = input().strip()
+            except KeyboardInterrupt:
+                print(); continue
+            try:
+                v = int(custom)
+                if 1 <= v <= 65535:
+                    return str(v)
+                _box_warn("Значение вне диапазона 1–65535. Попробуйте ещё раз.")
+            except ValueError:
+                _box_warn("Нужно целое число. Попробуйте ещё раз.")
+            continue
+
+        for (key, value, label, detail, recommended) in _PREFIX_PRESETS:
+            if raw == key:
+                return value
+
+        _box_warn(f"Неверный выбор: '{raw}'. Введите 1, 2, 0 или C.")
+
+
+def mss_prefix_status_line(client_mss_prefix: str,
+                           client_mss_bulk: str = "") -> str:
+    """
+    Возвращает читаемую строку client_mss_prefix для итогового бокса.
+
+    Например: "server-hello  ServerHello Only ★"
+    Или:      "не задан (= full, весь начальный ответ)"
+    """
+    if not client_mss_prefix:
+        if client_mss_bulk:
+            return f"{DIM}не задан (= full, весь начальный ответ){NC}"
+        return f"{DIM}не задан{NC}"
+
+    for (key, value, label, detail, recommended) in _PREFIX_PRESETS:
+        if value == client_mss_prefix:
+            star = f"  {GREEN}★{NC}" if recommended else ""
+            return f"{BOLD}{client_mss_prefix}{NC}  {DIM}{label}{NC}{star}"
+
+    # Числовое кастомное значение (байты)
+    return f"{BOLD}{client_mss_prefix}{NC} (байт, custom)"
+
+
+def get_current_mss_prefix(config_file: Optional[Path] = None) -> str:
+    """
+    Читает текущее значение client_mss_prefix из telemt.toml.
+    Возвращает строку или MSS_PRESET_NONE если параметр отсутствует.
+
+    Regex префикс-специфичен: `^client_mss_prefix` не пересекается с
+    `client_mss` / `client_mss_bulk` (там после client_mss идёт не '=').
+    """
+    path = config_file or _CONFIG_FILE
+    if not path.exists():
+        return MSS_PRESET_NONE
+    try:
+        m = re.search(
+            r'^client_mss_prefix\s*=\s*"?([^"\s]+)"?',
+            path.read_text(),
+            re.MULTILINE,
+        )
+        return m.group(1) if m else MSS_PRESET_NONE
+    except Exception:
+        return MSS_PRESET_NONE
 
 
 def get_current_mss(config_file: Optional[Path] = None) -> str:
