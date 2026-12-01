@@ -1098,6 +1098,7 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
                   socks5_port: int = 0, fallback_cfg=None,
                   client_mss: str = "",
                   client_mss_bulk: str = "",
+                  client_mss_prefix: str = "",
                   mask_host: str = "",
                   mask_port: int = 0,
                   tls_emulation: bool = False) -> None:
@@ -1112,6 +1113,15 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
                         handshake-MSS). Полезно на хостингах с PPS-based abuse.
                         Если пусто — прежнее поведение (handshake-MSS на всё
                         соединение). Требует telemt ≥ 3.5.x (на старых игнорируется).
+    client_mss_prefix →  граница мелких чанков начального FakeTLS-ответа
+                        (client_mss_prefix в [server]): "server-hello" (только
+                        первая TLS-запись, ≤2048 байт) | "full" (весь начальный
+                        ответ) | N байт. Пишется ТОЛЬКО при заданных client_mss
+                        и client_mss_bulk (Telemt-спецификация: непустое значение
+                        без bulk отклоняется). Требует telemt ≥ 3.5.18; на 3.5.17
+                        бинарник поля не знает и молча игнорирует
+                        (deny_unknown_fields у ServerConfig нет, config_strict не
+                        пишем) — параметр «оживёт» после обновления бинарника.
     mask_host        →  censorship.mask_host: Telemt сплайсит failed handshakes на
                         локальный nginx с реальным Let's Encrypt сертификатом
                         (свой домен + свой сайт). Пустая строка = donor-режим
@@ -1211,7 +1221,7 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
     if client_mss:
         # client_mss и client_mss_bulk принадлежат секции [server] (ServerConfig struct).
         # Тип всегда String — числа тоже в кавычках ("256", "tspu", "2in8" и т.д.)
-        # Вставляем сразу после `port = N` — оба параметра рядом, для читаемости.
+        # Вставляем сразу после `port = N` — все параметры рядом, для читаемости.
         _port_idx = lines.index(f'port = {port}')
         lines.insert(_port_idx + 1, f'client_mss = "{client_mss}"')
         if client_mss_bulk:
@@ -1219,6 +1229,12 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
             # mtproto.py это не валидирует — телемт сам проигнорирует bulk без handshake.
             # Но мы пишем его только если оба заданы, чтобы не плодить мусор в конфиге.
             lines.insert(_port_idx + 2, f'client_mss_bulk = "{client_mss_bulk}"')
+            # client_mss_prefix валиден ТОЛЬКО вместе с client_mss_bulk (Telemt-
+            # спецификация: непустое значение без bulk отклоняется). На telemt
+            # 3.5.17 поле безопасно игнорируется (бинарник его не знает) — задел
+            # на 3.5.18+, обновление бинарника через меню Telemt → «Обновить».
+            if client_mss_prefix:
+                lines.insert(_port_idx + 3, f'client_mss_prefix = "{client_mss_prefix}"')
     lines += censorship_lines
     lines += [
         "", "[access]", "replay_check_len = 65536", "ignore_time_skew = false",
@@ -3627,6 +3643,7 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
     # Модуль telemt_mss_selector изолирован — ошибка импорта не ломает установку.
     _client_mss = ""
     _client_mss_bulk = ""
+    _client_mss_prefix = ""
     _mss_mod = _get_mss_module()
     if _mss_mod is not None:
         try:
@@ -3643,6 +3660,19 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
             except Exception as _me:
                 _warn(f"Шаг bulk-MSS пропущен: {_me}")
                 _client_mss_bulk = ""
+            # ── Prefix-MSS: граница мелких чанков первого ответа ──────────
+            # Показываем только в двухуровневом режиме — client_mss_prefix
+            # валиден только вместе с client_mss_bulk (Telemt-спецификация:
+            # непустое значение без bulk отклоняется). Требует telemt ≥ 3.5.18;
+            # на 3.5.17 бинарник поля не знает и молча игнорирует — задел
+            # на обновление (deny_unknown_fields нет, config_strict не пишем).
+            if _client_mss_bulk:
+                try:
+                    _client_mss_prefix = _mss_mod.mss_prefix_select_interactive(
+                        _client_mss, _client_mss_bulk)
+                except Exception as _me:
+                    _warn(f"Шаг prefix-MSS пропущен: {_me}")
+                    _client_mss_prefix = ""
     # ── Регион сервера: РФ / страна с блокировкой Telegram ─────────────────
     # _is_direct_ip() возвращает True если IP напрямую на интерфейсе (не NAT).
     # Это не означает доступность ME-серверов: в РФ они заблокированы.
@@ -3803,6 +3833,7 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
     _write_config(port, ipv4, ipv6, tls_domain, users, False, socks5_port=0,
                   fallback_cfg=_fb_cfg, client_mss=_client_mss,
                   client_mss_bulk=_client_mss_bulk,
+                  client_mss_prefix=_client_mss_prefix,
                   mask_host=_mask_host, mask_port=_mask_port,
                   tls_emulation=_tls_emulation)
     _ok(f"Конфиг: {CONFIG_FILE}")
@@ -3907,6 +3938,7 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
             _write_config(port, ipv4, ipv6, tls_domain, users, False, socks5_port=0,
                           fallback_cfg=_fb_cfg, client_mss=_client_mss,
                           client_mss_bulk=_client_mss_bulk,
+                          client_mss_prefix=_client_mss_prefix,
                           mask_host="", mask_port=0, tls_emulation=False)
             _warn(f"Конфиг переписан в donor-режим: {CONFIG_FILE}")
         else:
@@ -3995,10 +4027,14 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
         _box_ok(f"MSS:     {_mss_mod_summary.mss_status_line(_client_mss)}")
         if _client_mss_bulk:
             _box_ok(f"Bulk:    {_mss_mod_summary.mss_bulk_status_line(_client_mss_bulk, _client_mss)}")
+            if _client_mss_prefix:
+                _box_ok(f"Prefix:  {_mss_mod_summary.mss_prefix_status_line(_client_mss_prefix, _client_mss_bulk)}")
     elif _client_mss:
         _box_ok(f"MSS:     {_client_mss}")
         if _client_mss_bulk:
             _box_ok(f"Bulk:    {_client_mss_bulk}")
+            if _client_mss_prefix:
+                _box_ok(f"Prefix:  {_client_mss_prefix}")
     _box_row(); _box_sep()
     _box_row(f"  {DIM}journalctl -u telemt -f   # логи{NC}")
     _box_bot()
