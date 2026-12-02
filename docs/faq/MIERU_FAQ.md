@@ -1324,12 +1324,93 @@ fallback-группа переезжает на живые ноды, интер�
 
 ---
 
+## 13. Каскад Mieru: три режима (hop / realm / egress) — выбор под уровень блокировок
+
+**Q: Что делать, если зарубежная Mieru-нода недоступна из РФ?**
+
+**A:** Меню Mieru → [C] Каскад → [M] Режим каскада. Три схемы, выбор
+зависит от того, **что именно режут** на трансграничном стыке:
+
+| Режим | Схема | Для чего |
+|---|---|---|
+| **БАЗОВЫЙ L4 — realm** | Клиент ─mTLS─► realm (RU) ─zero-copy TCP/UDP─► mita Exit (EU) | режут **IP/подсеть** зарубежного хостера. Самый быстрый: один статический бинарь [zhboner/realm](https://github.com/zhboner/realm), zero-copy splice, минимальная нагрузка. **mita на Entry не нужен вообще** — mTLS терминируется на зарубежной ноде, relay не расшифровывает |
+| **УСИЛЕННЫЙ L7 — egress** | Клиент ─mTLS─► mita (RU, server.json+egress) ─► SOCKS5 127.0.0.1 ─► Xray (VLESS Reality или AWG awg1) ─► нода Exit (EU) | режут **сам протокол Mieru**. Через границу едет VLESS Reality (маскировка под TLS к легитимному сайту) или существующий AWG-туннель awg-каскада. Новое ядро не тянется — отдельный инстанс штатного Xray (`mieru-cascade-xray.service`) со своим конфигом |
+| **hop (исходный)** | Клиент ─mTLS─► mita (RU) ─redsocks─► mieru-hop ─mTLS─► mita Exit (EU) | существующая multi-exit схема с LB (iptables statistic, 6 стратегий). Транспорт RU→EU — сам Mieru: при резке протокола **не работает** |
+
+Переключение транзакционно: сервисы прежнего режима гасятся
+(`systemctl disable --now`) **до** старта нового — конфликт listen-портов
+(realm слушает `0.0.0.0:2012`, mita Entry — те же 2012) исключён; при
+конфликте port_registry честно откажет и предложит остановить mita.
+
+**Q: Обязательно ли синхронизировать время (NTP)?**
+
+**A:** Да, mieru критичен к расхождению часов — допуск ±30 сек
+(документирован в проекте), жёсткий предел — 2 минуты. Где именно
+критичны часы, зависит от режима:
+- **realm**: часы **Entry не важны** (realm не терминирует mTLS) — критичны
+  часы **зарубежной mita-ноды и клиента**. В меню Entry — индикатор
+  локального NTP + напоминание в Exit-рамке и клиентской выдаче;
+- **egress**: mita Entry терминирует mTLS клиентов → перед apply стоит
+  **жёсткий гейт**: offset > 2 минут — блок применения (mita будет
+  отбрасывать клиентов), 30 сек–2 мин — предупреждение. Chrony
+  ставится автоматически при отсутствии NTP;
+- часы чинятся так: `apt-get install -y chrony && systemctl enable --now
+  chrony`, проверить: `chronyc tracking` (строка `System time`).
+
+**Q: Пробрасывается ли UDP?**
+
+**A:**
+- **realm**: да, честно — `network.use_udp` пробрасывает UDP-сокеты
+  (BOTH = TCP+UDP), клиенты с UDP-транспортом работают;
+- **egress**: socks-инбаунд Xray поднят с `udp: true` (UDP-ассоциации
+  SOCKS5 разрешены), но фактический UDP-проброс через egress зависит от
+  поддержки SOCKS5-UDP в upstream mita — TCP-цели идут стабильно. Для
+  UDP-тяжёлых сценариев (например, QUIC) выбирайте realm;
+- **hop**: UDP-нагрузка mita идёт напрямую с Entry (RU-IP); strict-режим
+  может её блокировать — как и раньше.
+
+**Q: Как настроен AWG-транспорт в egress-режиме?**
+
+**A:** Никаких хардкодов метки: fwmark читается из **живых** `ip rule`
+(правило `fwmark 0xXXXX lookup N`, в таблице N — `default via … dev
+awg1`), сверяется с константой awg-каскада. Отсутствие интерфейса
+awg1, fwmark-правил или маршрута в таблице — блокирующая ошибка ДО
+применения: иначе трафик ушёл бы мимо туннеля напрямую с основного
+интерфейса RU-сервера. В Xray это `freedom`-outbound с
+`streamSettings.sockopt.mark` — помеченные пакеты уходят в таблицу
+awg-каскада (`ip rule fwmark → lookup`).
+
+**Q: Что с обфускацией (traffic pattern) в новых режимах?**
+
+**A:** Тот же набор пресетов, что в standalone-Mieru (меню Mieru → [6]):
+- **realm**: пресет выбирается для **mita на Exit** (параметры релея →
+  обфускация) и кодируется blob'ом в mierus://-ссылках — клиент
+  синхронизируется автоматически. Порты mita на Exit обязаны совпадать
+  с listen-диапазоном Entry;
+- **egress**: клиентская обфускация — пресеты standalone-Mieru Entry
+  как обычно; транспортная нога через границу маскируется самим Xray
+  (Reality), trafficPattern на неё не влияет.
+
+**Q: Юзеры для ссылок в realm-режиме — где живут?**
+
+**A:** В mita на **зарубежной** ноде (меню Mieru → [2] там же). На Entry
+они вводятся только для генерации ссылок (подменяется адрес: IP/домен
+Entry + listen-порты realm). Клиент думает, что говорит с mita Entry —
+на деле mTLS терминируется на Exit.
+
+---
+
 ## Ссылки
 
 - Upstream: https://github.com/enfein/mieru — протокол, binary-релизы
   mita/mieru, `docs/traffic-pattern.md` (формат trafficPattern).
+- Upstream realm: https://github.com/zhboner/realm — L4 TCP/UDP relay
+  (БАЗОВЫЙ режим каскада).
 - Код Chimera: `chimera/modules/mieru.py` (standalone),
   `chimera/modules/hybrid_addon.py` (гибрид),
+  `chimera/modules/mieru_cascade.py` (каскад — диспетчер режимов),
+  `chimera/modules/mieru_cascade_realm.py` (БАЗОВЫЙ L4 — realm),
+  `chimera/modules/mieru_cascade_egress.py` (УСИЛЕННЫЙ L7 — egress),
   `chimera/modules/mieru_traffic_presets.py` (пресеты, protobuf),
   `chimera/modules/mieru_stats.py` (статистика),
   `chimera/modules/mieru_mirrors.py` (зеркала скачивания).

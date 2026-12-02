@@ -495,9 +495,11 @@ tests.test_logrotate
 tests.test_mask_gate
 tests.test_mieru
 tests.test_mieru_cascade_b4qlog
+tests.test_mieru_cascade_egress
 tests.test_mieru_cascade_health_timer
 tests.test_mieru_cascade_lb_exits
 tests.test_mieru_cascade_monitor
+tests.test_mieru_cascade_realm
 tests.test_mieru_cascade_redsocks_guard
 tests.test_mieru_cascade_weights_hysteresis
 tests.test_mieru_download

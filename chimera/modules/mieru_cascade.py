@@ -80,6 +80,27 @@ DOWNLOAD MANAGER (требование владельца):
     QR. UDP для Karing — с IP (баг ядра Karing). Повторно — меню [L]
     с выбором пользователя; hop-юзер в прямую выдачу не попадает.
 
+РЕЖИМЫ КАСКАДА (меню [M], st['mode']; выбор под уровень блокировок):
+  • "" | "hop"  — Mieru-over-Mieru (redsocks + mieru-hop) — исходная
+                  схема выше; лёгкая нагрузка, но транспорт RU→EU — сам
+                  Mieru (при резке ПРОТОКОЛА не работает);
+  • "realm"     — БАЗОВЫЙ L4 (mieru_cascade_realm.py): zhboner/realm
+                  пробрасывает listen-порты TCP/UDP zero-copy на mita
+                  Exit; mita на Entry НЕ нужен; для блокировки IP/подсети
+                  зарубежного хостера; штатный LB realm (extra_remotes +
+                  roundrobin) + health-регенерация TOML;
+  • "egress"    — УСИЛЕННЫЙ L7 (mieru_cascade_egress.py): штатный egress
+                  mita (server.json) → SOCKS5 127.0.0.1 → отдельный
+                  Xray-инстанс (VLESS Reality по vless://-ссылке или
+                  freedom+fwmark в awg1 AWG-каскада) → зарубежная нода;
+                  для резки протокола Mieru на трансграничном стыке;
+                  NTP-гейт перед apply (>2 мин — блок).
+  Переключение транзакционно: сервисы прежнего режима гасятся ДО
+  старта нового (systemctl disable --now, _teardown_other_modes) —
+  конфликт listen-портов (realm 0.0.0.0:2012 ↔ mita 2012) исключён.
+  health_tick / deactivate / _full_uninstall / get_backup_paths —
+  mode-aware (делегируют в модули режимов ленивыми импортами).
+
 Точка входа: из mieru.py (меню standalone-Mieru, пункт [C]) —
     from chimera.modules.mieru_cascade import do_mieru_cascade_menu
     do_mieru_cascade_menu()
@@ -274,6 +295,7 @@ def _run(cmd: list, capture: bool = False, check: bool = False,
 
 def state_load() -> dict:
     return proto_load_state(_MODULE_STATE, defaults={
+        "mode": "",                # "" | hop | realm | egress (legacy-проды → hop)
         "role": "",                # "" | entry | exit
         "matcher": None,           # None | "cgroup" | "owner"  (entry)
         "strategy": "rr",          # rr | random | prio | leastping | leastload | smart   (entry)
@@ -2761,6 +2783,15 @@ def health_tick(verbose: bool = False) -> dict:
 def _health_tick_locked(verbose: bool = False) -> dict:
     m = _mieru()
     st = state_load()
+    # mode-aware: realm/egress имеют собственные пробы (под этим же
+    # локом health_tick — сериализация с TUI-хендлерами сохраняется)
+    mode = st.get("mode") or ""
+    if mode == "realm":
+        from chimera.modules import mieru_cascade_realm as _mr
+        return _mr.realm_health(st, verbose=verbose)
+    if mode == "egress":
+        from chimera.modules import mieru_cascade_egress as _me
+        return _me.egress_health(st, verbose=verbose)
     result = {"checked": 0, "changed": [], "rebalanced": False}
     if st.get("role") != "entry":
         return result
@@ -2957,8 +2988,19 @@ def _strip_rules(st: dict) -> None:
 
 
 def deactivate(st: dict, keep_state: bool = True) -> None:
-    """Снять правила, остановить сервисы. Exit-сторона: удалить hop-пользователя."""
+    """Снять правила, остановить сервисы (mode-aware). Exit-сторона hop:
+    удалить hop-пользователя. realm/egress: стоп релея/xray+откат egress."""
     m = _mieru()
+    mode = st.get("mode") or ""
+    if mode in ("realm", "egress"):
+        _teardown_other_modes(st, keep="")
+        if mode == "egress":
+            st["role"] = ""
+        if keep_state:
+            state_save(st)
+        else:
+            _MODULE_STATE.unlink(missing_ok=True)
+        return
     role = st.get("role")
     if role == "entry":
         _stop_units(st)
@@ -3003,6 +3045,20 @@ def deactivate(st: dict, keep_state: bool = True) -> None:
 def _full_uninstall(st: dict) -> None:
     m = _mieru()
     deactivate(st, keep_state=False)
+    # артефакты режимов realm/egress (сервисы уже остановлены deactivate)
+    for _mod, _files in (
+        ("chimera.modules.mieru_cascade_realm",
+         ("_REALM_UNIT", "_REALM_CONF")),
+        ("chimera.modules.mieru_cascade_egress",
+         ("_EGRESS_UNIT", "_EGRESS_CONF", "_MITA_CFG_BAK")),
+    ):
+        try:
+            import importlib
+            _m = importlib.import_module(_mod)
+            for _attr in _files:
+                getattr(_m, _attr).unlink(missing_ok=True)
+        except (ImportError, AttributeError):
+            pass
     # порты: реестр + ufw (чужие правила не трогаем)
     for entry in port_list_for_service(SERVICE_MIERU_CASCADE):
         ufw_close_port(int(entry.get("port", 0)), "tcp", SERVICE_MIERU_CASCADE)
@@ -3123,7 +3179,8 @@ def _show_status(st: dict) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def get_backup_paths() -> list:
-    """Состояние каскада + redsocks-конфиги (юниты регенерируются)."""
+    """Состояние каскада + redsocks-конфиги + конфиги режимов
+    (realm.toml, xray-egress.json; юниты регенерируются)."""
     out = []
     try:
         if _MODULE_STATE.exists():
@@ -3131,6 +3188,10 @@ def get_backup_paths() -> list:
         if _ETC_DIR.is_dir():
             for f in sorted(_ETC_DIR.glob("redsocks-*.conf")):
                 out.append((f, f"mieru_cascade/{f.name}"))
+            for name in ("realm.toml", "xray-egress.json"):
+                f = _ETC_DIR / name
+                if f.exists():
+                    out.append((f, f"mieru_cascade/{name}"))
     except Exception:
         return []
     return out
@@ -3427,8 +3488,152 @@ def _change_pin(st: dict) -> None:
     m._pause()
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  РЕЖИМЫ КАСКАДА: селектор + транзакционное переключение
+# ══════════════════════════════════════════════════════════════════════════════
+
+_MODE_LABELS = {
+    "": "hop — redsocks + mieru-hop (Mieru-over-Mieru)",
+    "hop": "hop — redsocks + mieru-hop (Mieru-over-Mieru)",
+    "realm": "realm — L4 zero-copy (TCP/UDP проброс)",
+    "egress": "egress — mita → SOCKS5 → Xray (VLESS/AWG)",
+}
+
+
+def _mode_label(mode: str) -> str:
+    return _MODE_LABELS.get(mode) or mode
+
+
+def _teardown_other_modes(st: dict, keep: str = "") -> None:
+    """Погасить сервисы/артефакты всех режимов, КРОМЕ keep.
+
+    Транзакционность переключения (нюанс-3): realm слушает 0.0.0.0:2012,
+    mita Entry — те же 2012 — прежний режим обязан быть остановлен
+    (systemctl disable --now) ДО старта нового, иначе bind-конфликт.
+
+    hop: стоп юнитов + правила (под локом); роль entry сбрасывается,
+    данные Exit-ов сохраняются в state. realm/egress: делегирование
+    в stop_realm/stop_egress (они же освобождают порты/откатывают
+    egress mita). ЛОК НЕ вкладывается: hop-ветка берёт _cascade_lock
+    сама — зовущие из-под лока хендлеры сюда не попадают."""
+    mode = st.get("mode") or ""
+    if mode == keep:
+        return
+    if mode == "realm":
+        try:
+            from chimera.modules import mieru_cascade_realm
+            mieru_cascade_realm.stop_realm(st)
+        except ImportError:
+            pass
+        return
+    if mode == "egress":
+        try:
+            from chimera.modules import mieru_cascade_egress
+            mieru_cascade_egress.stop_egress(st)
+        except ImportError:
+            pass
+        return
+    # hop (mode "" — легаси-стейты прода): entry-артефакты
+    if st.get("role") == "entry" and st.get("exits"):
+        _stop_units(st)
+        with _cascade_lock(wait_hint=True):
+            _strip_rules(st)
+            _b4set_destroy()
+            _ROUTING_SH.unlink(missing_ok=True)
+            st["role"] = ""
+            state_save(st)
+
+
+def _select_mode(st: dict) -> bool:
+    """Выбор/смена режима каскада ([M]). True — режим сменился: вызывающее
+    меню вернёт True вверх, диспетчер откроет меню нового режима.
+    Смена транзакционна: сервисы прежнего режима гасятся ДО записи
+    нового (см. _teardown_other_modes)."""
+    m = _mieru()
+    current = st.get("mode") or "hop"
+    os.system("clear")
+    m._box_top("🔧  РЕЖИМ КАСКАДА MIERU")
+    m._box_row()
+    m._box_info("Куда уходить — зависит от того, ЧТО режут на границе:")
+    m._box_row()
+    m._box_item("1", "БАЗОВЫЙ L4 — realm: zero-copy TCP/UDP проброс")
+    m._box_row(f"     {m.DIM}режут IP/подсеть хостера; mita на Entry не нужен;{m.NC}")
+    m._box_row(f"     {m.DIM}самый быстрый и лёгкий вариант (один бинарь){m.NC}")
+    m._box_item("2", "УСИЛЕННЫЙ L7 — mita egress → SOCKS5 → Xray")
+    m._box_row(f"     {m.DIM}режут сам протокол Mieru; через границу —{m.NC}")
+    m._box_row(f"     {m.DIM}VLESS Reality (по ссылке) или AWG awg1 (fwmark){m.NC}")
+    m._box_item("3", "Mieru-over-Mieru — redsocks + mieru-hop")
+    m._box_row(f"     {m.DIM}существующая схема каскада (multi-exit LB){m.NC}")
+    m._box_row()
+    m._box_kv("Текущий:", f"{m.CYAN}{_mode_label(current)}{m.NC}")
+    m._box_row()
+    m._box_bot(); print()
+    try:
+        raw = proto_ask(f"{m.CYAN}Выбор [Enter=текущий]: {m.NC}",
+                        default="", c=True).strip()
+    except ProtoCancelled:
+        return False
+    by_num = {"1": "realm", "2": "egress", "3": "hop"}
+    pick = by_num.get(raw, raw.lower())
+    if pick not in ("realm", "egress", "hop") or pick == current:
+        return False
+    old_live = (st.get("role") == "entry"
+                or (isinstance(st.get("realm"), dict)
+                    and st["realm"].get("applied"))
+                or (isinstance(st.get("egress"), dict)
+                    and st["egress"].get("applied")))
+    if old_live:
+        try:
+            raw = proto_ask(
+                f"  {m.YELLOW}Сервисы режима «{_mode_label(current)}» будут "
+                f"остановлены (systemctl disable --now). Продолжить? [Y/n]: {m.NC}",
+                default="Y", c=True).strip().lower()
+        except ProtoCancelled:
+            return False
+        if raw in ("n", "no", "н", "нет"):
+            return False
+    _teardown_other_modes(st, keep=pick)
+    st["mode"] = pick
+    state_save(st)
+    print(f"  {m.GREEN}✓{m.NC} режим каскада: {_mode_label(pick)}")
+    m._pause()
+    return True
+
+
 def do_mieru_cascade_menu() -> None:
-    """Точка входа из mieru.py (меню standalone-Mieru → [C])."""
+    """Точка входа из mieru.py (меню standalone-Mieru → [C]).
+
+    Диспетчер режимов: hop (легаси "" и "hop") — исходное меню ниже;
+    realm/egress — подменю модулей режимов. Подменю возвращают True,
+    если юзер сменил режим ([M]) — цикл открывает меню нового режима."""
+    while True:
+        st = state_load()
+        mode = st.get("mode") or "hop"
+        if mode == "realm":
+            try:
+                from chimera.modules.mieru_cascade_realm import do_realm_menu
+                if not do_realm_menu():
+                    return
+            except ImportError as _e:
+                print(f"\n  [!] модуль realm не найден: {_e}")
+                _mieru()._pause()
+                return
+        elif mode == "egress":
+            try:
+                from chimera.modules.mieru_cascade_egress import do_egress_menu
+                if not do_egress_menu():
+                    return
+            except ImportError as _e:
+                print(f"\n  [!] модуль egress не найден: {_e}")
+                _mieru()._pause()
+                return
+        else:
+            if not _menu_hop():
+                return
+
+
+def _menu_hop() -> bool:
+    """Меню hop-режима (Mieru-over-Mieru). True — режим сменён ([M])."""
     m = _mieru()
     while True:
         os.system("clear")
@@ -3445,6 +3650,7 @@ def do_mieru_cascade_menu() -> None:
                      else f"{m.GREEN}exit{m.NC}" if role == "exit"
                      else f"{m.DIM}не настроен{m.NC}")
         m._box_kv("Роль:", role_str)
+        m._box_kv("Режим:", f"{m.CYAN}{_mode_label(st.get('mode') or 'hop')}{m.NC}")
         m._box_row()
         m._box_item("1", "⬇  Настроить этот сервер как ENTRY (вход)")
         m._box_item("2", "⬆  Настроить этот сервер как EXIT (выход)")
@@ -3464,6 +3670,7 @@ def do_mieru_cascade_menu() -> None:
         m._box_item("6", "📊  Статус")
         m._box_item("L", "🔗  Ссылки для клиентов (Karing/Nekobox/JSON/QR)")
         m._box_item("T", "🔔  TG-монитор каскада (алерты mita/Exit-ов/health-тика)")
+        m._box_item("M", "🔧  Режим каскада (realm / egress / hop)")
         m._box_sep()
         m._box_item("7", "⏸  Деактивировать (правила+сервисы; данные сохранить)")
         m._box_item("8", f"{m.RED}🗑   Полное удаление{m.NC}")
@@ -3474,7 +3681,7 @@ def do_mieru_cascade_menu() -> None:
         try:
             ch = proto_ask(f"{m.CYAN}Выбор: {m.NC}", c=True).strip().lower()
         except ProtoCancelled:
-            return
+            return False
 
         if ch == "1":
             _setup_entry(st)
@@ -3513,6 +3720,9 @@ def do_mieru_cascade_menu() -> None:
         elif ch == "t":
             from chimera.modules.mieru_cascade_monitor import do_cascade_monitor_menu
             do_cascade_monitor_menu()
+        elif ch == "m":
+            if _select_mode(st):
+                return True
         elif ch == "7":
             deactivate(st, keep_state=True)
             print("  Деактивировано (данные сохранены)."); m._pause()
@@ -3522,6 +3732,6 @@ def do_mieru_cascade_menu() -> None:
             if raw in ("y", "yes", "д", "да"):
                 _full_uninstall(st)
                 m._pause()
-                return
+                return False
         elif ch in ("q", ""):
-            return
+            return False
