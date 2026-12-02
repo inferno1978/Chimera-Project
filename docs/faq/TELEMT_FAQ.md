@@ -29,6 +29,7 @@
 15. [iOS Fix — точечная фрагментация для iOS-клиентов](#15-ios-fix--точечная-фрагментация-для-ios-клиентов)
 16. [SYN Limiter — защита от SYN-флуда и зависаний "Подключение..."](#16-syn-limiter--защита-от-syn-флуда-и-зависаний-подключение)
 17. [Сводная таблица: что когда использовать](#17-сводная-таблица-что-когда-использовать)
+18. [Порт MTProxyL: эксперт-каталог, DC-watchdog, движок, шейпинг, блок-лист](#18-порт-mtproxyl-эксперт-каталог-dc-watchdog-движок-шейпинг-блок-лист)
 
 ---
 
@@ -965,6 +966,68 @@ iptables -L INPUT -n -v | grep telemt-syn-limit
 > iOS Fix `client_mss` удаляется из конфига. Фрагментация продолжается через
 > iptables TCPMSS, но только для iOS-клиентов на внешнем порту.
 
+## 18. Порт MTProxyL: эксперт-каталог, DC-watchdog, движок, шейпинг, блок-лист
+
+Меню Telemt — семь новых пунктов [E/R/D/A/B/C/V], все в рамочных боксах.
+
+### [E] Эксперт-каталог движка
+
+~190 параметров telemt.toml в 21 секции (порт каталога MTProxyL): тип,
+дефолт, hot-reload-маркер (✔ — движок подхватывает SIGHUP-ом, ✘ — нужен
+рестарт), валидатор (диапазоны/enum/CIDR/домены/…). Оверрайды хранятся
+отдельно — `/etc/telemt/expert.conf`, формат `секция|ключ|значение`;
+«Применить» делает секционный merge: ключ заменяется/вставляется строго
+внутри своей секции, юзеры и dc_overrides не трогаются, перед записью —
+бэкап, после — touch mtime (хотрелоад движка смотрит mtime). Параметр вне
+каталога тоже можно — с проверкой формы, на свой страх.
+
+### [R] Runtime-обзор
+
+Живые ответы REST API движка (порт 9091): DC-таблица (писатели к каждому
+DC, RTT, покрытие), гейты, соединения, сводки. Вердикт по DC: ok /
+degraded / down / warmup / off. API выключен — смотрите раздел 9.
+
+### [D] DC-watchdog
+
+Меряет общее покрытие писателей (раз в минуту, systemd-таймер). TG-уведы
+— только при ИЗМЕНЕНИИ вердикта, без дублей. Авторестарт (выкл по
+умолчанию): N замеров подряд ниже порога → `systemctl restart telemt`,
+охлаждение 5 мин; если DC не поднялись — пауза удваивается до часа.
+Настройки: порог 0–100 (0 = выкл предупреждения), порог рестарта,
+подтверждение, охлаждение, уведы.
+
+### [A] Движок: своя сборка и ресурсы
+
+Свой бинарник по https-ссылке (файл или tar.gz) + необязательный sha256:
+перед установкой бинарник ОБЯЗАН запуститься и ответить `telemt X.Y.Z`
+(ловит чужую arch/libc). Прежний сохраняется в `telemt.prev` — откат без
+сети. CPU/RAM-лимиты — systemd drop-in `CPUQuota`/`MemoryMax`
+(1 ядро = 100%).
+
+### [B] Шейпинг отдачи per-IPv4
+
+Ограничение отдачи клиентам по IP (tc htb): manual (общий потолок + лимит
+IP), fixed (канал минус резерв, делённый на ожидаемое число IP), dynamic
+(знаменатель = max(expected, active)). Active-IP берёт у движка
+(/v1/stats/users/active-ips). Exempt'ы: CIDR-список и имена пользователей.
+Новым IP до тика достаётся catch-all класс с лимитом на IP.
+
+### [C] Блок-лист IP
+
+nft-таблица `telemt_block`: set'ы v4/v6 (interval + auto-merge + counter),
+chain prerouting, действие drop (молча) или reject (отказом).
+Переприменение — одной транзакцией: правила не «мигают», при ошибке
+старые остаются. Импорт/экспорт, счётчики отбитых пакетов.
+
+### [V] Цензура и метрики
+
+`censorship.unknown_sni_action` — что делает движок с ЧУЖИМ SNI
+(reject_handshake / mask / drop / accept); `tls_domains` — дополнительные
+FakeTLS-домены (старые ee-ссылки живут после смены основного);
+`ad_tag` — рекламная метка @MTProxyBot (hot-reload); `metrics_port` +
+whitelist — Prometheus-endpoint движка. Значения переживают переустановку
+(`telemt-extras.json`) — регенеративный источник `_write_config`.
+
 ---
 
 *Документ создан после продолжительной диагностической сессии с
@@ -979,5 +1042,7 @@ iptables -L INPUT -n -v | grep telemt-syn-limit
   iptables-учёта, ME-исключений, идемпотентности правил.
 - [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md) — общая диагностика Chimera.
 - [PROJECT_MAP.md](../../PROJECT_MAP.md) — карта проекта, модули Telemt:
-  `mtproto.py`, `mtproto_stats.py`, `telemt_fallback.py`,
-  `telemt_ios_fix.py`, `telemt_panel.py`, `telemt_self_route.py`.
+  `mtproto.py`, `mtproto_stats.py`, `telemt_expert.py`, `telemt_runtime.py`,
+  `telemt_dc_watch.py`, `telemt_engine.py`, `telemt_shaping.py`,
+  `telemt_ipblock.py`, `telemt_fallback.py`, `telemt_ios_fix.py`,
+  `telemt_panel.py`, `telemt_self_route.py`.

@@ -2122,5 +2122,123 @@ class TestEnsureIptRestoreService(unittest.TestCase):
         self.assertNotIn("iptables-restore", text)
 
 
+#  _write_config — порт MTProxyL: SNI-политика / tls_domains / ad_tag / metrics
+# ══════════════════════════════════════════════════════════════════════════════
+class TestWriteConfigMtplPort(unittest.TestCase):
+    """_write_config: экстра-ключи цензуры/метрик (порт MTProxyL) + extras."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = tempfile.mkdtemp()
+        self._cfg = Path(self._tmpdir) / "telemt.toml"
+        self._extras = Path(self._tmpdir) / "telemt-extras.json"
+        self._cfg_dir = Path(self._tmpdir) / "etc"
+        self._work_dir = Path(self._tmpdir) / "var"
+        self._patches = [
+            patch("chimera.modules.mtproto.CONFIG_FILE", self._cfg),
+            patch("chimera.modules.mtproto.CONFIG_DIR", self._cfg_dir),
+            patch("chimera.modules.mtproto.WORK_DIR", self._work_dir),
+            patch("chimera.modules.mtproto.TELEMT_EXTRAS_FILE", self._extras),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _write(self, **kw):
+        from chimera.modules import mtproto
+        base = dict(port=8443, ipv4="1.2.3.4", ipv6="", tls_domain="x.ru",
+                    users={"alice": "a" * 32}, use_middle_proxy=False)
+        base.update(kw)
+        mtproto._write_config(**base)
+        return self._cfg.read_text()
+
+    def test_default_output_unchanged_no_new_keys(self):
+        """Без extras и явных параметров вывод byte-совместим прежнему
+        (новые ключи НЕ пишутся) — обратная совместимость конфига."""
+        content = self._write()
+        self.assertNotIn("unknown_sni_action", content)
+        self.assertNotIn("tls_domains", content)
+        self.assertNotIn("ad_tag", content)
+        self.assertNotIn("metrics_port", content)
+
+    def test_sni_action_written(self):
+        content = self._write(sni_action="reject_handshake")
+        self.assertIn('unknown_sni_action = "reject_handshake"', content)
+
+    def test_tls_domains_array(self):
+        content = self._write(tls_domains=["old.ru", "new.ru"])
+        self.assertIn('tls_domains = ["old.ru", "new.ru"]', content)
+
+    def test_ad_tag_written_in_general(self):
+        content = self._write(ad_tag="89abcdef0123456789abcdef01234567")
+        self.assertIn('ad_tag = "89abcdef0123456789abcdef01234567"', content)
+        # в секции [general] — до [network]
+        self.assertLess(content.index('ad_tag ='), content.index("[network]"))
+
+    def test_metrics_port_and_whitelist(self):
+        content = self._write(metrics_port=9100,
+                              metrics_whitelist="127.0.0.1/32, 10.0.0.1/32")
+        self.assertIn("metrics_port = 9100", content)
+        self.assertIn('metrics_whitelist = ["127.0.0.1/32", "10.0.0.1/32"]',
+                      content)
+
+    def test_metrics_whitelist_skipped_without_port(self):
+        content = self._write(metrics_port=0, metrics_whitelist="127.0.0.1/32")
+        self.assertNotIn("metrics_whitelist", content)
+
+    def test_extras_source_used_when_param_none(self):
+        """Не передано явно → _write_config берёт из telemt-extras.json."""
+        self._extras.write_text(json.dumps(
+            {"sni_action": "mask", "tls_domains": ["d.ru"],
+             "ad_tag": "89abcdef0123456789abcdef01234567",
+             "metrics_port": 9200, "metrics_whitelist": ""}))
+        content = self._write()
+        self.assertIn('unknown_sni_action = "mask"', content)
+        self.assertIn('tls_domains = ["d.ru"]', content)
+        self.assertIn('ad_tag = "89abcdef0123456789abcdef01234567"', content)
+        self.assertIn("metrics_port = 9200", content)
+
+    def test_explicit_param_overrides_extras(self):
+        self._extras.write_text(json.dumps({"sni_action": "mask"}))
+        content = self._write(sni_action="drop")
+        self.assertIn('unknown_sni_action = "drop"', content)
+        self.assertNotIn('"mask"', content)
+
+    def test_extras_hygiene_drops_garbage(self):
+        self._extras.write_text(json.dumps(
+            {"sni_action": "teardown", "ad_tag": "nothex",
+             "tls_domains": ["ok.ru", "with space", 42],
+             "metrics_port": 99999}))
+        content = self._write()
+        self.assertNotIn("unknown_sni_action", content)
+        self.assertNotIn("ad_tag", content)
+        self.assertIn('tls_domains = ["ok.ru"]', content)
+        self.assertNotIn("metrics_port", content)
+
+    def test_load_save_extras_roundtrip(self):
+        from chimera.modules import mtproto
+        mtproto._save_telemt_extras({"sni_action": "drop",
+                                     "tls_domains": ["a.ru"],
+                                     "ad_tag": "89abcdef0123456789abcdef01234567",
+                                     "metrics_port": 9100,
+                                     "metrics_whitelist": "127.0.0.1/32"})
+        ex = mtproto._load_telemt_extras()
+        self.assertEqual(ex["sni_action"], "drop")
+        self.assertEqual(ex["tls_domains"], ["a.ru"])
+        self.assertEqual(ex["metrics_port"], 9100)
+
+    def test_load_extras_empty_when_no_file(self):
+        from chimera.modules import mtproto
+        ex = mtproto._load_telemt_extras()
+        self.assertEqual(ex["sni_action"], "")
+        self.assertEqual(ex["tls_domains"], [])
+        self.assertEqual(ex["metrics_port"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
