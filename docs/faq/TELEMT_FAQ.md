@@ -1212,7 +1212,7 @@ Telemt-модули — **переписанные порты** (bash/python →
 python3 chimera/scripts/upstream_telemt_sync.py [--report PATH]
 ```
 
-- Маркеры (точка правды): `TELEMT_MTPROXYL_SYNCED_TAG` = `v1.8.9` и
+- Маркеры (точка правды): `TELEMT_MTPROXYL_SYNCED_TAG` = `v1.8.12` и
   `TELEMT_MEKO_SYNCED_TAG` = `v2.2` в `chimera/modules/telemt_constants.py`.
 - Скрипт сравнивает маркеры с тегами апстримов (`git ls-remote`, без
   GitHub API), вытаскивает описания новых версий (CHANGELOG MTProxyL /
@@ -1223,10 +1223,13 @@ python3 chimera/scripts/upstream_telemt_sync.py [--report PATH]
 - Перенос изменений и бамп маркера — за человеком/агентом, по отчёту
   (доктрина `upstream_awg_sync.py`).
 
-Первый прогон (03.12.2026): MTProxyL уже впереди порта — v1.8.10/v1.8.11/
-v1.8.12 (фиксы Zapret2 v3: Docker bridge, полный пропуск iOS, запуск после
-перезагрузки с modprobe'd `nf_conntrack`) → порт-анализ в
-`telemt_zapret2.py`; MEKO — на маркере v2.2, синкается.
+Первый прогон (03.12.2026) нашёл волну v1.8.10–v1.8.12 — перенесена в тот
+же день в `telemt_zapret2.py` (Zapret2 v3: conntrack-модprobe при старте
+после ребута, iOS-режим bypass, отключение фрагментации ответа для
+остальных устройств, port-specific invalid-drop, Lua-транзакционность
+отправки, ревизия правил V3_RULES_REV=4 со штампом в старт-скрипт);
+Docker-bridge-механика апстрима в хост-режиме Химеры неприменима — не
+переносилась. MEKO — на маркере v2.2, синкается.
 
 ## Ссылки
 
