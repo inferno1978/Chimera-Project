@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **346** (гейт-манифест: **346**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **352** (гейт-манифест: **352**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (35)
@@ -82,7 +82,7 @@
 | [`test_naiveproxy.py`](../tests/test_naiveproxy.py) | Unit-тесты для chimera/modules/naiveproxy.py. | ✓ |
 | [`test_naiveproxy_fptn_mirrors.py`](../tests/test_naiveproxy_fptn_mirrors.py) | Unit-тесты для mirror-реестров и specs Волны 4 (naiveproxy + fptn): | ✓ |
 | [`test_naiveproxy_stats.py`](../tests/test_naiveproxy_stats.py) | Unit-тесты для chimera/modules/naiveproxy_stats.py. | ✓ |
-| [`test_olcrtc.py`](../tests/test_olcrtc.py) | Unit-тесты для chimera/modules/olcrtc.py — переработанная версия с manager panel. | ✓ |
+| [`test_olcrtc.py`](../tests/test_olcrtc.py) | Unit-тесты для chimera/modules/olcrtc.py v2.0 — слияние | ✓ |
 | [`test_proto_common.py`](../tests/test_proto_common.py) | Unit-тесты для chimera/modules/proto_common.py — общие хелперы | ✓ |
 | [`test_proto_port_username_v424.py`](../tests/test_proto_port_username_v424.py) | Тесты для v4.24 — выбор порта + имя первого пользователя в протоколах: | ✓ |
 | [`test_slipgate.py`](../tests/test_slipgate.py) | Unit-тесты для chimera/modules/slipgate.py. | ✓ |
@@ -116,6 +116,28 @@
 | [`test_ssl_certbot.py`](../tests/test_ssl_certbot.py) | Unit-тесты для chimera/modules/ssl_certbot.py. | ✓ |
 | [`test_uninstall_dns_alive.py`](../tests/test_uninstall_dns_alive.py) | Regression-тесты инцидента (server-ru): ПОЛНОЕ удаление Chimera | ✓ |
 | [`test_uninstall_nginx_safety.py`](../tests/test_uninstall_nginx_safety.py) | Regression-тесты для критического бага в uninstall.py. | ✓ |
+
+## Telemt (телеметрия) (17)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_mtproto.py`](../tests/test_mtproto.py) | Unit-тесты для chimera/modules/mtproto.py — Telemt MTProto Proxy. | ✓ |
+| [`test_mtproto_limits.py`](../tests/test_mtproto_limits.py) | Тесты для per-user лимитов Telemt (квота трафика + срок действия). | ✓ |
+| [`test_mtproto_stats.py`](../tests/test_mtproto_stats.py) | Unit-тесты для chimera/modules/mtproto_stats.py. | ✓ |
+| [`test_telemt_dc_watch.py`](../tests/test_telemt_dc_watch.py) | Unit-тесты для chimera/modules/telemt_dc_watch.py — DC-watchdog Telemt | ✓ |
+| [`test_telemt_download.py`](../tests/test_telemt_download.py) | Тесты для multi-mirror логики скачивания telemt/telemt-panel. | ✓ |
+| [`test_telemt_engine.py`](../tests/test_telemt_engine.py) | Unit-тесты для chimera/modules/telemt_engine.py — управление движком Telemt | ✓ |
+| [`test_telemt_expert.py`](../tests/test_telemt_expert.py) | Unit-тесты для chimera/modules/telemt_expert.py — эксперт-каталог Telemt | ✓ |
+| [`test_telemt_fallback.py`](../tests/test_telemt_fallback.py) | Unit-тесты для chimera/modules/telemt_fallback.py. | ✓ |
+| [`test_telemt_ios_fix.py`](../tests/test_telemt_ios_fix.py) | Unit-тесты для chimera/modules/telemt_ios_fix.py. | ✓ |
+| [`test_telemt_ipblock.py`](../tests/test_telemt_ipblock.py) | Unit-тесты для chimera/modules/telemt_ipblock.py — блок-лист IP через nftables | ✓ |
+| [`test_telemt_mirrors.py`](../tests/test_telemt_mirrors.py) | Unit-тесты для chimera/modules/telemt_mirrors.py. | ✓ |
+| [`test_telemt_mss_selector.py`](../tests/test_telemt_mss_selector.py) | Unit-тесты для chimera/modules/telemt_mss_selector.py. | ✓ |
+| [`test_telemt_nginx_fallback.py`](../tests/test_telemt_nginx_fallback.py) | Регресс-тесты для Telemt nginx-fallback (свой домен + свой сайт вместо | ✓ |
+| [`test_telemt_panel.py`](../tests/test_telemt_panel.py) | Unit-тесты для chimera/modules/telemt_panel.py. | ✓ |
+| [`test_telemt_runtime.py`](../tests/test_telemt_runtime.py) | Unit-тесты для chimera/modules/telemt_runtime.py — REST API-клиент движка | ✓ |
+| [`test_telemt_shaping.py`](../tests/test_telemt_shaping.py) | Unit-тесты для chimera/modules/telemt_shaping.py — шейпинг отдачи per-IPv4 | ✓ |
+| [`test_telemt_syn_limiter.py`](../tests/test_telemt_syn_limiter.py) | Unit-тесты для chimera/modules/telemt_syn_limiter.py. | ✓ |
 
 ## Ядро и TUI (16)
 
@@ -299,22 +321,6 @@
 | [`test_wave5_mirrors.py`](../tests/test_wave5_mirrors.py) | Unit-тесты для mirror-реестров и specs Волны 5: | ✓ |
 | [`test_wave6_mirrors.py`](../tests/test_wave6_mirrors.py) | Unit-тесты для mirror-реестров и specs Волны 6 (awg_transport + olcrtc): | ✓ |
 | [`test_wave6_smoke.py`](../tests/test_wave6_smoke.py) | Smoke-тесты для оставшихся модулей Волны 6: | ✓ |
-
-## Telemt (телеметрия) (11)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_mtproto.py`](../tests/test_mtproto.py) | Unit-тесты для chimera/modules/mtproto.py — Telemt MTProto Proxy. | ✓ |
-| [`test_mtproto_limits.py`](../tests/test_mtproto_limits.py) | Тесты для per-user лимитов Telemt (квота трафика + срок действия). | ✓ |
-| [`test_mtproto_stats.py`](../tests/test_mtproto_stats.py) | Unit-тесты для chimera/modules/mtproto_stats.py. | ✓ |
-| [`test_telemt_download.py`](../tests/test_telemt_download.py) | Тесты для multi-mirror логики скачивания telemt/telemt-panel. | ✓ |
-| [`test_telemt_fallback.py`](../tests/test_telemt_fallback.py) | Unit-тесты для chimera/modules/telemt_fallback.py. | ✓ |
-| [`test_telemt_ios_fix.py`](../tests/test_telemt_ios_fix.py) | Unit-тесты для chimera/modules/telemt_ios_fix.py. | ✓ |
-| [`test_telemt_mirrors.py`](../tests/test_telemt_mirrors.py) | Unit-тесты для chimera/modules/telemt_mirrors.py. | ✓ |
-| [`test_telemt_mss_selector.py`](../tests/test_telemt_mss_selector.py) | Unit-тесты для chimera/modules/telemt_mss_selector.py. | ✓ |
-| [`test_telemt_nginx_fallback.py`](../tests/test_telemt_nginx_fallback.py) | Регресс-тесты для Telemt nginx-fallback (свой домен + свой сайт вместо | ✓ |
-| [`test_telemt_panel.py`](../tests/test_telemt_panel.py) | Unit-тесты для chimera/modules/telemt_panel.py. | ✓ |
-| [`test_telemt_syn_limiter.py`](../tests/test_telemt_syn_limiter.py) | Unit-тесты для chimera/modules/telemt_syn_limiter.py. | ✓ |
 
 ## Сеть и системный слой (10)
 

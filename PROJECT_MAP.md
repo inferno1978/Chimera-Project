@@ -254,6 +254,12 @@
 | Файл | За что отвечает |
 |---|---|
 | `telemt_panel.py` | Веб-панель телеметрии (real-time статистика) |
+| `telemt_expert.py` | Эксперт-каталог движка (порт MTProxyL): ~190 параметров telemt.toml в 21 секции — валидация по типам, hot-reload-маркеры, оверрайды /etc/telemt/expert.conf, секционный TOML-merge с бэкапом (юзеры не трогаются) |
+| `telemt_runtime.py` | REST-API-клиент движка (порт обзора MTProxyL): DC-таблица /v1/stats/dcs, гейты, соединения, сводки — в рамочных боксах; вердикты ok/degraded/down/warmup/off |
+| `telemt_dc_watch.py` | DC-watchdog (порт lib/dc.sh): покрытие писателей по DC, TG-уведы об изменении вердикта, авторестарт-лестница (подтверждение замерами + охлаждение с удвоением), systemd-таймер |
+| `telemt_engine.py` | Движок: свой бинарник по url+sha256 (smoke-тест --version, откат через .prev, rebuild) + CPU/RAM-лимиты systemd drop-in (CPUQuota/MemoryMax) |
+| `telemt_shaping.py` | Шейпинг отдачи per-IPv4 (порт lib/shaping.sh): дерево tc htb a11:, режимы manual/fixed/dynamic, exempt'ы (IP + профили), tick-таймер, boot-restore |
+| `telemt_ipblock.py` | Блок-лист IP/подсетей (порт lib/ipblock.sh): nft-таблица inet, set'ы v4/v6 interval/auto-merge/counter, drop/reject, одна транзакция nft -f - |
 | `telemt_fallback.py` | Fallback телеметрии (Middle Proxy → Direct Mode, гибрид ME) — **НЕ путать** с nginx-fallback для маскировки (тот в `mtproto.py:_setup_own_site`) |
 | `telemt_self_route.py` | Self-route телеметрии |
 | `telemt_warp_route.py` | WARP-route телеметрии + MTProto-проба в watchdog (раз в 10 мин, WARN при падении <5/5 ДЦ) |
