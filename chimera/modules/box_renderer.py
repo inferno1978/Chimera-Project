@@ -10,7 +10,8 @@ Box-рендеринг для интерактивных меню Chimera Projec
     from chimera.modules.box_renderer import (
         _get_box_width, _plain, _wcslen,
         _box_line_top, _box_line_sep, _box_line_bot,
-        _box_row, _box_row_auto, _box_link, _box_top, _box_sep, _box_bottom,
+        _box_row, _box_row_fit, _box_row_auto, _box_link,
+        _box_top, _box_sep, _box_bottom,
         _box_item, _box_item_exit, _box_back, _box_desc, _box_kv,
         _box_wrap_msg, _box_info, _box_warn, _box_ok, _box_dim, _box_input,
         _box_ask,
@@ -253,79 +254,64 @@ def _box_line_bot() -> None:
     print(f"{CYAN}╚{'═' * _BOX_W}╝{NC}")
 
 
-def _box_row(text: str = "") -> None:
-    """Одна строка внутри рамки: ║ text ... ║
+def _box_row_fit(text: str, box_w: int) -> list:
+    """ANSI-безопасный word-wrap строки под ширину рамки box_w.
 
-    Если видимая ширина текста превышает _BOX_W — автоматически переносит
-    по словам с сохранением ведущего отступа. Правая граница ║ всегда ровная.
-    Это единственное место где надо что-то поменять — все существующие и
-    будущие вызовы _box_row() получают перенос бесплатно.
+    Возвращает строки (возможно несколько) — вызывающий печатает их со своей
+    рамкой/шириной. Перенос по словам с сохранением ведущего отступа; ANSI
+    escape-последовательности НЕ режутся (наивный text[:cut] по plain-индексу
+    разрезает \033[...m посередине — инцидент 02.12.2026, шапка Telemt:
+    монохромные строки, съеденные символы и «⎤»-артефакты).
+
+    Общий перенос для _box_row() и локальных копий с фиксированной шириной
+    (mtproto.py, telemt_expert/runtime/engine — _BOX_W=66): одна корректная
+    реализация вместо четырёх расходившихся копипаст.
     """
     if not text:
-        print(f"{CYAN}║{NC}{' ' * _BOX_W}{CYAN}║{NC}")
-        return
+        return [""]
+    if _wcslen(text) <= box_w:
+        return [text]
 
-    vis_w = _wcslen(text)
-    if vis_w <= _BOX_W:
-        # Обычный случай — влезает, выводим как есть
-        pad = _BOX_W - vis_w
-        print(f"{CYAN}║{NC}{text}{' ' * pad}{CYAN}║{NC}")
-        return
-
-    # Текст длиннее рамки — переносим по словам.
-    #
-    # ВАЖНО: ведущий отступ ищем по _plain() (без ANSI), но отрезаем
-    # от оригинальной строки нельзя по числовому индексу — строка может
-    # начинаться с ANSI-кода (\033[1;37m...), и text[N:] разрежет его.
-    # Правильный способ: пропустить ANSI-последовательности в начале строки,
-    # затем отрезать ровно leading_spaces видимых пробелов.
-    #
     plain = _plain(text)
     leading_spaces = len(plain) - len(plain.lstrip(' '))
-    indent = ' ' * leading_spaces   # отступ для строк продолжения
+    indent = ' ' * leading_spaces
 
-    # Находим позицию в оригинальной строке, пропуская начальные ANSI-коды
-    # и ровно leading_spaces видимых пробелов
     _ansi_re_strip = _re.compile(r'\033\[[0-9;]*m')
     pos = 0
     skipped_vis = 0
     while pos < len(text) and skipped_vis < leading_spaces:
-        # Пропускаем ANSI-коды (нулевая видимая ширина)
         m = _ansi_re_strip.match(text, pos)
         if m:
             pos = m.end()
             continue
-        # Видимый символ — должен быть пробел
         if text[pos] == ' ':
             skipped_vis += 1
             pos += 1
         else:
-            break  # дошли до не-пробела раньше — не трогаем
-    text_stripped = text[pos:]   # текст после ведущих пробелов (ANSI целые)
-    prefix = ' ' * leading_spaces  # ведущий отступ первой строки (чистые пробелы)
+            break
+    text_stripped = text[pos:]
+    prefix = ' ' * leading_spaces
 
     words = text_stripped.split(' ')
-    lines_out: list[str] = []
+    lines_out = []
     current = prefix
     current_vis = leading_spaces
 
     for word in words:
         if not word:
-            # пустые токены от split — добавляем пробел если есть место
-            if current_vis + 1 <= _BOX_W:
-                current     += ' '
+            if current_vis + 1 <= box_w:
+                current += ' '
                 current_vis += 1
             continue
         word_vis = _wcslen(word)
-        sep_vis  = 1 if current.strip() else 0
-        if current_vis + sep_vis + word_vis <= _BOX_W:
-            current     = current + (' ' if current.strip() else '') + word
+        sep_vis = 1 if current.strip() else 0
+        if current_vis + sep_vis + word_vis <= box_w:
+            current = current + (' ' if current.strip() else '') + word
             current_vis = current_vis + sep_vis + word_vis
         else:
             if current.strip():
                 lines_out.append(current)
-            # Слово само по себе длиннее строки — режем жёстко по символам
-            avail = max(_BOX_W - leading_spaces, 8)
+            avail = max(box_w - leading_spaces, 8)
             while _wcslen(word) > avail:
                 piece = ''
                 pw = 0
@@ -334,21 +320,28 @@ def _box_row(text: str = "") -> None:
                     if pw + cw > avail:
                         break
                     piece += ch
-                    pw   += cw
+                    pw += cw
                 lines_out.append(indent + piece)
                 word = word[len(piece):]
-            current     = indent + word
+            current = indent + word
             current_vis = leading_spaces + _wcslen(word)
 
     if current.strip():
         lines_out.append(current)
     elif not lines_out:
         lines_out.append(current)
+    return lines_out
 
-    for line in lines_out:
-        pad = _BOX_W - _wcslen(line)
-        if pad < 0:
-            pad = 0
+
+def _box_row(text: str = "") -> None:
+    """Одна строка внутри рамки: ║ text ... ║
+
+    Если видимая ширина текста превышает _BOX_W — автоматически переносит
+    по словам с сохранением ведущего отступа (ядро — _box_row_fit).
+    Правая граница ║ всегда ровная. ANSI-коды не режутся.
+    """
+    for line in _box_row_fit(text, _BOX_W):
+        pad = max(0, _BOX_W - _wcslen(line))
         print(f"{CYAN}║{NC}{line}{' ' * pad}{CYAN}║{NC}")
 
 

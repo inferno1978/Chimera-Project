@@ -542,7 +542,7 @@ def caddy_pq_status() -> dict:
 def caddy_pq_menu() -> None:
     """[K] Caddy как PQ-заглушка (SelfSteal). Рамки — box_renderer."""
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_item_exit,
         _box_kv, _box_info, _box_warn,
         GREEN as _GREEN, YELLOW as _YELLOW, CYAN as _CYAN, DIM as _DIM,
         BOLD as _BOLD, RED as _RED, NC as _NC,
@@ -588,7 +588,7 @@ def caddy_pq_menu() -> None:
         _box_item("3", "📄  Показать Caddyfile")
         _box_item("4", "🔁  Обновить копию сертификата + хук продления")
         _box_item("8", f"{_RED}🗑️   Удалить Caddy PQ-заглушку{_NC}")
-        _box_back("0", "← Назад в меню Telemt")
+        _box_item_exit("0", "← Назад в меню Telemt")
         _box_bottom()
         print()
         try:

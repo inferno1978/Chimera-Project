@@ -41,8 +41,8 @@ from typing import Optional
 # ── Цвета ─────────────────────────────────────────────────────────────────────
 def _colors() -> dict:
     if sys.stdout.isatty():
-        return dict(RED='\033', GREEN='\033', YELLOW='\033',
-                    CYAN='\033', BOLD='\033', DIM='\033', NC='\033')
+        return dict(RED='\033[0;31m', GREEN='\033[0;32m', YELLOW='\033[0;33m',
+                    CYAN='\033[0;36m', BOLD='\033[1m', DIM='\033[2m', NC='\033[0m')
     return {k: '' for k in ('RED', 'GREEN', 'YELLOW', 'CYAN', 'BOLD', 'DIM', 'NC')}
 
 _C = _colors()
@@ -302,7 +302,7 @@ def ipblock_status_line() -> str:
 def ipblock_menu() -> None:
     """Точка входа [C] из mtproto_menu. Рамки — box_renderer."""
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_item_exit,
         GREEN as _GREEN, YELLOW as _YELLOW, CYAN as _CYAN, DIM as _DIM,
         BOLD as _BOLD, NC as _NC,
     )
@@ -352,7 +352,7 @@ def ipblock_menu() -> None:
         _box_item("6", "📥  Импорт списка (ввод строк)")
         _box_item("7", "📤  Экспорт списка (печать)")
         _box_item("8", "🚫  Выключить (снять таблицу)")
-        _box_back("Q", "← Назад в меню Telemt")
+        _box_item_exit("Q", "← Назад в меню Telemt")
         _box_bottom()
         print()
         try:

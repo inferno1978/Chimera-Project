@@ -221,21 +221,17 @@ def _box_bot() -> None:
     print(f"{CYAN}╚{'═' * _BOX_W}╝{NC}")
 
 def _box_row(text: str = "") -> None:
-    w = _wlen(text)
-    if w > _BOX_W:
-        # Обрезаем по визуальной ширине чтобы не сломать рамку
-        acc, plain = 0, _plain(text)
-        cut = 0
-        for i, ch in enumerate(plain):
-            import unicodedata as _ud
-            acc += 2 if _ud.east_asian_width(ch) in ('W', 'F') else 1
-            if acc > _BOX_W - 1:
-                cut = i
-                break
-        text = text[:cut] + "…"
-        w = _wlen(text)
-    pad = max(0, _BOX_W - w)
-    print(f"{CYAN}║{NC}{text}{' ' * pad}{CYAN}║{NC}")
+    """Строка в рамке (width 66). Длинные — ANSI-безопасный word-wrap.
+
+    Инцидент 02.12.2026 (шапка Telemt): прежняя срезка text[:cut] по
+    plain-индексу резала \033[...m-коды посередине — монохром, съеденные
+    символы, «⎤»-артефакты. Ядро переноса — box_renderer._box_row_fit.
+    """
+    from chimera.modules.box_renderer import _box_row_fit
+    for ln in _box_row_fit(text, _BOX_W):
+        pad = max(0, _BOX_W - _wlen(ln))
+        print(f"{CYAN}║{NC}{ln}{chr(32) * pad}{CYAN}║{NC}")
+
 
 def _box_item(key: str, label: str) -> None:
     col = RED + BOLD if key.strip().upper() in ("Q", "0") else WHITE + BOLD
