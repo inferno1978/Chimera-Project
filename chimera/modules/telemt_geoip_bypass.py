@@ -371,7 +371,7 @@ def geoip_status_line() -> str:
 def geoip_bypass_menu() -> None:
     """[O] GEOIP-обход SYN-лимита из mtproto_menu. Рамки — box_renderer."""
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_item_exit,
         _box_kv, _box_info, _box_warn,
         GREEN as _GREEN, YELLOW as _YELLOW, CYAN as _CYAN, DIM as _DIM,
         BOLD as _BOLD, NC as _NC,
@@ -419,7 +419,7 @@ def geoip_bypass_menu() -> None:
         _box_item("3", "🔧  Порт правила (сейчас из telemt.toml)")
         _box_item("4", "🔄  Обновить базу GeoIP сейчас (xt_geoip_dl + build)")
         _box_item("8", "🚫  Выключить (снять правило + cron)")
-        _box_back("0", "← Назад в меню Telemt")
+        _box_item_exit("0", "← Назад в меню Telemt")
         _box_bottom()
         print()
         try:

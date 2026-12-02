@@ -69,9 +69,9 @@ SERVICE_NAME  = "telemt"
 def _colors() -> dict:
     if sys.stdout.isatty():
         return dict(
-            RED='\033', GREEN='\033', YELLOW='\033',
-            CYAN='\033', BOLD='\033', DIM='\033',
-            WHITE='\033', NC='\033',
+            RED='\033[0;31m', GREEN='\033[0;32m', YELLOW='\033[0;33m',
+            CYAN='\033[0;36m', BOLD='\033[1m', DIM='\033[2m',
+            WHITE='\033[1;37m', NC='\033[0m',
         )
     return {k: '' for k in ('RED', 'GREEN', 'YELLOW', 'CYAN', 'BOLD', 'DIM', 'WHITE', 'NC')}
 
@@ -1219,20 +1219,14 @@ def _box_bot() -> None:
     print(f"{CYAN}╚{'═' * _BOX_W}╝{NC}")
 
 def _box_row(text: str = "") -> None:
-    w = _wlen(text)
-    if w > _BOX_W:
-        import unicodedata as _ud
-        acc, cut = 0, 0
-        plain = _plain(text)
-        for i, ch in enumerate(plain):
-            acc += 2 if _ud.east_asian_width(ch) in ("W", "F") else 1
-            if acc > _BOX_W - 1:
-                cut = i
-                break
-        text = text[:cut] + "…"
-        w = _wlen(text)
-    pad = max(0, _BOX_W - w)
-    print(f"{CYAN}║{NC}{text}{chr(32) * pad}{CYAN}║{NC}")
+    """Строка в рамке (width 66). Длинные — ANSI-безопасный word-wrap
+    (box_renderer._box_row_fit): срезка text[:cut] по plain-индексу резала
+    ANSI-коды — инцидент 02.12.2026."""
+    from chimera.modules.box_renderer import _box_row_fit
+    for ln in _box_row_fit(text, _BOX_W):
+        pad = max(0, _BOX_W - _wlen(ln))
+        print(f"{CYAN}║{NC}{ln}{chr(32) * pad}{CYAN}║{NC}")
+
 
 def _box_wrap(text: str, indent: str = "  ") -> None:
     max_w = _BOX_W
@@ -1427,12 +1421,25 @@ def expert_menu() -> None:
         if n_over:
             _box_warn("Оверрайды применяются к telemt.toml кнопкой [A] — не забудьте.")
             _box_row()
-        for i, sec in enumerate(EXPERT_SECTIONS, 1):
-            cnt = len(expert_keys_of_section(sec))
-            ovr = sum(1 for (s, _, _) in expert_overrides_load() if s == sec)
-            ovr_s = f"  {YELLOW}[{ovr}]{NC}" if ovr else ""
-            _box_row(f"  {DIM}[{NC}{WHITE}{BOLD}{i if i >= 10 else ' ' + str(i)}{NC}{DIM}]{NC}  "
-                     f"{sec:<28} {DIM}{cnt} пар.{NC}{ovr_s}")
+        # Две колонки (10 строк вместо 20): меню с закрывающей ╚══╝
+        # помещается в ~30-строчный терминал (инцидент 02.12.2026 — список
+        # в одну колонку выталкивал низ рамки за экран: «нет закрывающего
+        # бокса»). Длинные имена секций усекаются до 19 символов.
+        _secs = [(sec, len(expert_keys_of_section(sec)),
+                  sum(1 for (s, _, _) in expert_overrides_load() if s == sec))
+                 for sec in EXPERT_SECTIONS]
+        _half = (len(_secs) + 1) // 2
+        for r in range(_half):
+            cells = []
+            for idx in (r, r + _half):
+                if idx >= len(_secs):
+                    continue
+                sec, cnt, ovr = _secs[idx]
+                key = f"{idx + 1:>2}"
+                ov_s = f" {YELLOW}[{ovr}]{NC}" if ovr else ""
+                cells.append(f"  {DIM}[{NC}{WHITE}{BOLD}{key}{NC}{DIM}]{NC} "
+                             f"{sec[:19]:<19} {DIM}{cnt:>3}п{NC}{ov_s}")
+            _box_row("  ".join(cells))
         _box_row()
         _box_sep()
         _box_item("A", "⚡  Применить все оверрайды к telemt.toml")

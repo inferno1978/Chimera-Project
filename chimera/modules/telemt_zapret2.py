@@ -1448,7 +1448,7 @@ def zapret2_status_line() -> str:
 def zapret2_menu() -> None:
     """[Z] Zapret2 MTProto-fix. Рамки — box_renderer."""
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_item_exit,
         _box_kv, _box_info, _box_warn,
         GREEN as _GREEN, YELLOW as _YELLOW, CYAN as _CYAN, DIM as _DIM,
         BOLD as _BOLD, RED as _RED, NC as _NC,
@@ -1527,7 +1527,7 @@ def zapret2_menu() -> None:
         _box_item("9", "📏  Wscale-проверка + оптимизация win ACK (v1)")
         _box_item("D", "🐞  Debug: вкл/выкл (+ лог)")
         _box_item("X", f"{_RED}🗑️   Полное удаление zapret2{_NC}")
-        _box_back("0", "← Назад в меню Telemt")
+        _box_item_exit("0", "← Назад в меню Telemt")
         _box_bottom()
         print()
         try:
