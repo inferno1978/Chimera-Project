@@ -26,6 +26,12 @@ lib/expert_catalog.sh, серия 1.8.x) — это полная граммат�
   старое значение до перезапуска).
 • Редактор валидирует значение по типу из каталога (bool/range/enum/url/
   ipv4/ipport/cidr_list/domain_list/ad_tag/client_mss/…) ДО записи.
+• TUI (03.12.2026): секции длиннее 24 параметров листаются страницами
+  ([+] далее / [-] назад, счётчик «страница N/M» в шапке и подвале);
+  параметр выбирается НОМЕРОМ строки на странице (ввод ключа руками убран);
+  bool-параметры редактируются переключателями «Включить/Выключить»,
+  enum и syn_limit — нумерованным выбором; свободный ввод остался только
+  для путей/URL/чисел/списков, где множество значений открыто.
 • Сырой параметр вне каталога (--raw-эквивалент) разрешён, но с проверкой
   формы (секция/ключ/значение без '|' и кавычек) — на страх и риск оператора.
 
@@ -1305,42 +1311,97 @@ def _current_value_from_config(section: str, key: str) -> Optional[str]:
     return None
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  ПАГИНАЦИЯ + ПЕРЕКЛЮЧАТЕЛИ (инцидент 03.12.2026: «как перейти на следующую
+#  страницу?» / «не понятно, как задаются параметры»). Секции длиннее 24 строк
+#  листаются клавишами [+]/[-]; параметр выбирается НОМЕРОМ строки (ввод ключа
+#  с клавиатуры убран); bool/enum/synlimit редактируются переключателями
+#  «Включить/Выключить» и нумерованным выбором — без свободного ввода.
+# ══════════════════════════════════════════════════════════════════════════════
+_PAGE = 24  # параметров на странице (бокс ~30 строк с шапкой и меню)
+
+
+def _choice_options(entry: Optional[tuple]) -> Optional[list]:
+    """Закрытое множество значений параметра → [(value, label), …].
+
+    bool → переключатели Включить/Выключить; enum:* и custom:synlimit →
+    нумерованный выбор. None — свободный ввод (пути/URL/числа/списки).
+    """
+    if entry is None:
+        return None
+    typ, validator = entry[2], entry[5]
+    if typ == "bool" or validator == "bool":
+        return [("true", "Включить"), ("false", "Выключить")]
+    if validator.startswith("enum:"):
+        opts = validator[len("enum:"):].split(",")
+        return [(o, o) for o in opts]
+    if validator == "custom:synlimit":
+        return [("false", "Выключить"),
+                ("iptables", "iptables"), ("nftables", "nftables")]
+    return None
+
+
+def _bool_state(value: Optional[str]) -> str:
+    """"true"/"false" → «вкл»/«выкл»; иное — как есть (мусор из конфига виден)."""
+    v = str(value).strip().lower() if value is not None else ""
+    if v == "true":
+        return "вкл"
+    if v == "false":
+        return "выкл"
+    return str(value) if value is not None else ""
+
+
 def _menu_section(section: str) -> None:
-    """Браузер параметров одной секции каталога."""
+    """Браузер параметров одной секции каталога: страницы по _PAGE
+    ([+] / [-]), выбор параметра номером строки, bool/enum — переключатели."""
     import os as _os
+    from chimera.modules.box_renderer import paginate
+    page = 0
     while True:
         _os.system("clear")
         entries = expert_entries_of_section(section)
         over = {k: v for (s, k, v) in expert_overrides_load() if s == section}
         hot_cnt = sum(1 for e in entries if e[4])
+        start, end, total_pages = paginate(len(entries), page, _PAGE)
+        page_rows = entries[start:end]
+        page = start // _PAGE  # зажать после укоротившегося списка
 
         _box_top(f"ЭКСПЕРТ  •  [{section}]")
         _box_row()
+        pg_s = f",  страница {page + 1}/{total_pages}" if total_pages > 1 else ""
         _box_info(f"{len(entries)} параметров, hot-reload: {hot_cnt}, "
-                  f"оверрайдов секции: {len(over)}")
+                  f"оверрайдов секции: {len(over)}{pg_s}")
         _box_row()
-        _box_row(f"  {DIM}{'ключ':<38} значение (конфиг | оверрайд){NC}")
+        _box_row(f"  {DIM}{'№':<3}{'ключ':<34} значение (конфиг | оверрайд){NC}")
         _box_row(f"  {DIM}{'─' * 62}{NC}")
-        shown = 0
-        for e in entries:
+        for i, e in enumerate(page_rows, start=1):
             key, typ, dflt, hot = e[1], e[2], e[3], e[4]
             mark = f"{GREEN}✔{NC}" if hot else f"{RED}✘{NC}"
             cur = over.get(key)
             if cur is None:
                 cur = _current_value_from_config(section, key)
-            val = f"{BOLD}{cur}{NC}" if cur is not None else f"{DIM}{dflt}{NC}"
+            is_bool = typ == "bool" or e[5] == "bool"
+            if is_bool:
+                shown_val = _bool_state(cur if cur is not None else dflt)
+            else:
+                shown_val = cur if cur is not None else dflt
+            val = f"{BOLD}{shown_val}{NC}" if cur is not None else f"{DIM}{shown_val}{NC}"
             src = "ovr" if key in over else "cfg" if cur is not None else "def"
-            kshort = key if len(key) <= 36 else key[:33] + "…"
-            _box_row(f"  {kshort:<36} {val} {DIM}[{src}]{NC} {mark}")
-            shown += 1
-            if shown >= 24:
-                _box_row(f"  {DIM}… и ещё {len(entries) - shown} (страница 1){NC}")
-                break
+            kshort = key if len(key) <= 32 else key[:29] + "…"
+            _box_row(f"  {DIM}{i:>2}{NC}  {kshort:<32} {val} {DIM}[{src}]{NC} {mark}")
+        rest = len(entries) - end
+        if rest > 0:
+            _box_row(f"  {DIM}… и ещё {rest} (страница {page + 1}/{total_pages}){NC}")
         _box_row()
         _box_sep()
-        _box_item("N", "✏️   Изменить параметр (ввод ключа)")
+        n_rows = len(page_rows)
+        if total_pages > 1:
+            _box_item("+", "→   Следующая страница")
+            _box_item("-", "←   Предыдущая страница")
+        _box_row(f"  {DIM}[{NC}{WHITE}{BOLD}1-{n_rows}{NC}{DIM}]"
+                 f"{NC}  ✏️  Выбрать параметр (переключатели вкл/выкл)")
         _box_item("A", "⚡  Применить оверрайды к telemt.toml")
-        _box_item("D", "🗑️   Удалить оверрайд секции (ввод ключа)")
+        _box_item("D", "🗑️   Удалить оверрайд секции (номер параметра)")
         _box_item("0", "← Назад к списку секций")
         _box_bot(); print()
         try:
@@ -1349,19 +1410,38 @@ def _menu_section(section: str) -> None:
             return
         if ch == "0":
             return
-        if ch == "a":
+        if ch in ("+", "="):          # '=' — та же клавиша без Shift
+            if page + 1 < total_pages:
+                page += 1
+        elif ch in ("-", "_"):
+            if page > 0:
+                page -= 1
+        elif ch == "a":
             expert_apply_now()
             _pause()
-        elif ch == "n":
-            key = proto_ask(f"{CYAN}Ключ (например {entries[0][1]}): {NC}", c=True).strip()
-            if key:
-                _edit_param(section, key)
         elif ch == "d":
-            key = proto_ask(f"{CYAN}Ключ оверрайда для удаления: {NC}", c=True).strip()
-            if key:
-                expert_override_delete(section, key)
-                _box_row(); _box_ok(f"Оверрайд [{section}] {key} удалён (конфиг не тронут).")
-                _pause()
+            if not over:
+                _box_row(); _box_info("В секции нет оверрайдов."); _pause()
+            else:
+                n = proto_ask(f"{CYAN}Номер параметра (1-{n_rows}): {NC}",
+                              c=True).strip()
+                if n.isdigit() and 1 <= int(n) <= n_rows:
+                    key = page_rows[int(n) - 1][1]
+                    if key in over:
+                        expert_override_delete(section, key)
+                        _box_row()
+                        _box_ok(f"Оверрайд [{section}] {key} удалён "
+                                f"(конфиг не тронут).")
+                    else:
+                        _box_row()
+                        _box_warn(f"У параметра №{n} ({key}) нет оверрайда.")
+                    _pause()
+                elif n:
+                    _box_row()
+                    _box_warn(f"Нужно число 1-{n_rows} — номер строки на странице.")
+                    _pause()
+        elif ch.isdigit() and 1 <= int(ch) <= n_rows:
+            _edit_param(section, page_rows[int(ch) - 1][1])
 
 
 def _edit_param(section: str, key: str) -> None:
@@ -1373,6 +1453,7 @@ def _edit_param(section: str, key: str) -> None:
         if ans.strip().lower() not in ("y", "yes", "д", "да"):
             return
     _box_row()
+    cur_over = cur_cfg = None
     if entry is not None:
         cur_over = expert_override_value(section, key)
         cur_cfg = _current_value_from_config(section, key)
@@ -1388,6 +1469,58 @@ def _edit_param(section: str, key: str) -> None:
         if cur_over is not None:
             _box_kv_row("Оверрайд:", f"{BOLD}{cur_over}{NC}")
         _box_row()
+
+    opts = _choice_options(entry) if entry is not None else None
+    if opts:
+        # ── переключатели: закрытое множество — без ввода с клавиатуры ──────
+        eff = cur_over if cur_over is not None else (
+            cur_cfg if cur_cfg is not None else entry[3])
+        eff_norm = str(eff).strip().lower()
+        if entry[2] == "bool" or entry[5] == "bool":
+            state = _bool_state(eff)
+            state_col = GREEN if state == "вкл" else YELLOW
+            _box_row(f"  Текущее:  {BOLD}{state_col}"
+                     f"{'ВКЛЮЧЕН' if state == 'вкл' else 'ВЫКЛЮЧЕН'}{NC} "
+                     f"{DIM}({eff_norm}){NC}")
+        else:
+            _box_row(f"  Текущее:  {BOLD}{eff}{NC}")
+        _box_row()
+        for n, (val, label) in enumerate(opts, start=1):
+            active = "● " if val == eff_norm else "  "
+            _box_row(f"  {DIM}[{NC}{WHITE}{BOLD}{n}{NC}{DIM}]{NC} "
+                     f"{GREEN if val == eff_norm else ''}{active}{label}{NC}"
+                     f"  {DIM}({val}){NC}")
+        if cur_over is not None:
+            _box_item("X", "↩   Сбросить к дефолту (удалить оверрайд)")
+        _box_item("0", "← Отмена")
+        _box_bot(); print()
+        try:
+            ch = proto_ask(f"{CYAN}Выбор: {NC}", c=True).strip().lower()
+        except _Cancelled:
+            return
+        if not ch or ch == "0":
+            return
+        if ch == "x" and cur_over is not None:
+            expert_override_delete(section, key)
+            _box_row()
+            _box_ok(f"Оверрайд [{section}] {key} удалён — вернётся "
+                    f"значение из telemt.toml (или дефолт).")
+            _pause()
+            return
+        if ch.isdigit() and 1 <= int(ch) <= len(opts):
+            value = opts[int(ch) - 1][0]
+            expert_override_save(section, key, value)
+            _box_row()
+            _box_ok(f"Оверрайд сохранён: [{section}] {key} = {value}")
+            _box_info("В telemt.toml попадает при «Применить оверрайды».")
+            _pause()
+        elif ch.isdigit():
+            _box_row()
+            _box_warn(f"Нужно число 1-{len(opts)}.")
+            _pause()
+        return
+
+    # ── свободный ввод: пути/URL/числа/списки (валидатор каталога) ──────────
     value = proto_ask(f"{CYAN}Новое значение (пусто = отмена): {NC}", c=True).strip()
     if not value:
         return
@@ -1497,25 +1630,47 @@ def _raw_param() -> None:
 
 def _list_overrides() -> None:
     import os as _os
-    _os.system("clear")
+    from chimera.modules.box_renderer import paginate
     overrides = expert_overrides_load()
-    _box_top("АКТИВНЫЕ ОВЕРРАЙДЫ  •  expert.conf")
-    _box_row()
-    if not overrides:
-        _box_info("Оверрайдов нет — telemt.toml полностью под управлением Chimera.")
-        _box_row(); _box_bot(); _pause(); return
-    for s, k, v in overrides:
-        entry = expert_find(s, k)
-        mark = ""
-        if entry is None:
-            mark = f"  {YELLOW}(вне каталога){NC}"
-        elif not entry[4]:
-            mark = f"  {RED}(✘ рестарт){NC}"
+    page = 0
+    while True:
+        _os.system("clear")
+        _box_top("АКТИВНЫЕ ОВЕРРАЙДЫ  •  expert.conf")
+        _box_row()
+        if not overrides:
+            _box_info("Оверрайдов нет — telemt.toml полностью под управлением Chimera.")
+            _box_row(); _box_bot(); _pause(); return
+        start, end, total_pages = paginate(len(overrides), page, _PAGE)
+        page = start // _PAGE
+        if total_pages > 1:
+            _box_info(f"Всего: {len(overrides)}  •  страница {page + 1}/{total_pages}")
+        for s, k, v in overrides[start:end]:
+            entry = expert_find(s, k)
+            mark = ""
+            if entry is None:
+                mark = f"  {YELLOW}(вне каталога){NC}"
+            elif not entry[4]:
+                mark = f"  {RED}(✘ рестарт){NC}"
+            else:
+                mark = f"  {GREEN}(✔ hot){NC}"
+            vshort = v if len(v) <= 28 else v[:25] + "…"
+            _box_row(f"  {DIM}[{s}]{NC} {BOLD}{k}{NC} = {CYAN}{vshort}{NC}{mark}")
+        rest = len(overrides) - end
+        if rest > 0:
+            _box_row(f"  {DIM}… и ещё {rest} (страница {page + 1}/{total_pages}){NC}")
+        _box_row()
+        _box_sep()
+        if page + 1 < total_pages:
+            _box_info("Enter — следующая страница, Q — выход.")
         else:
-            mark = f"  {GREEN}(✔ hot){NC}"
-        vshort = v if len(v) <= 28 else v[:25] + "…"
-        _box_row(f"  {DIM}[{s}]{NC} {BOLD}{k}{NC} = {CYAN}{vshort}{NC}{mark}")
-    _box_row()
-    _box_sep()
-    _box_info(f"Всего: {len(overrides)}. Применение — кнопка [A] в меню каталога.")
-    _box_bot(); _pause()
+            _box_info(f"Всего: {len(overrides)}. Применение — кнопка [A] в меню каталога.")
+        _box_bot()
+        if page + 1 >= total_pages:
+            _pause(); return
+        try:
+            ans = input(f"{CYAN}Enter — далее / Q — выход: {NC}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans == "q":
+            return
+        page += 1

@@ -243,5 +243,74 @@ class TestStatusLine(unittest.TestCase):
             self.assertIn("5 пак", line)
 
 
+class TestMenuFlow(unittest.TestCase):
+    """Меню: пагинация [+] / [-] и удаление записи номером страницы
+    (инцидент 03.12.2026 — «как перейти на следующую страницу?»)."""
+
+    def _drive(self, entries, answers):
+        import io
+        import contextlib
+        import chimera.modules.telemt_ipblock as ib
+        cfg = ib._validate_cfg({"enabled": True, "action": "drop",
+                                "entries": entries})
+        it = iter(answers)
+        out = io.StringIO()
+        del_calls = []
+
+        def fake_del(entry, apply=True):
+            del_calls.append(entry)
+            return True, f"удалено {entry}"
+
+        with patch.object(ib, "_load_cfg", return_value=cfg), \
+             patch.object(ib, "nft_table_active", return_value=False), \
+             patch.object(ib, "ipblock_hits",
+                          return_value={"v4": (0, 0), "v6": (0, 0)}), \
+             patch("chimera.modules.proto_common.proto_ask",
+                   side_effect=lambda p, default="", c=False: next(it)), \
+             patch.object(ib, "ipblock_del", side_effect=fake_del), \
+             patch("os.system", lambda *a, **k: 0), \
+             patch("builtins.input", lambda *a, **k: ""), \
+             contextlib.redirect_stdout(out):
+            ib.ipblock_menu()
+        return out.getvalue(), del_calls
+
+    @staticmethod
+    def _entries(n):
+        return [{"value": f"10.0.{i // 256}.{i % 256}", "comment": f"c{i}"}
+                for i in range(1, n + 1)]
+
+    def test_delete_by_number_uses_page_entry(self):
+        out, calls = self._drive(self._entries(10), ["3", "5", "q"])
+        self.assertEqual(calls, ["10.0.0.5"])   # №5 → пятая запись
+        self.assertIn("удалено", out)
+
+    def test_delete_by_typed_address_still_works(self):
+        out, calls = self._drive(self._entries(3), ["3", "9.9.9.9", "q"])
+        self.assertEqual(calls, ["9.9.9.9"])
+
+    def test_delete_number_out_of_page_rejected(self):
+        # страница 1 вмещает 18 записей; №20 на ней нет — отказ без удаления
+        out, calls = self._drive(self._entries(25), ["3", "20", "q"])
+        self.assertEqual(calls, [])
+        self.assertIn("Нет номера 20", out)
+
+    def test_pagination_walks_pages(self):
+        # 40 записей → 3 страницы по 18; [+] листает, [-] возвращается
+        out, calls = self._drive(self._entries(40),
+                                 ["+", "+", "-", "q"])
+        self.assertEqual(calls, [])
+        self.assertIn("страница 1/3", out)
+        self.assertIn("страница 2/3", out)
+        self.assertIn("страница 3/3", out)
+        self.assertIn("… и ещё 22", out)   # 40 - 18 на первой странице
+
+    def test_single_page_no_pager_items(self):
+        # короткий список — пунктов [+]/[-] нет, «страница» не упоминается
+        out, calls = self._drive(self._entries(5), ["q"])
+        self.assertEqual(calls, [])
+        self.assertNotIn("Следующая страница", out)
+        self.assertNotIn("страница", out)
+
+
 if __name__ == "__main__":
     unittest.main()
