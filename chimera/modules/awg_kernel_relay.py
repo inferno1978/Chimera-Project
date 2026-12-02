@@ -414,6 +414,29 @@ def address(value):
 
 # ── state (бокс в awg_standalone_state.json — переживает ребут) ───────────
 
+def _unit_stop(unit: str) -> None:
+    """Best-effort остановка transient-юнита релея — освобождение портов.
+
+    Живой worker держит UDP-порты loop/kernel/tx/rx: пока он не остановлен,
+    каждый следующий systemd-run гибнет на bind (Errno 98, баг 01.12).
+    stop с таймаутом; зависший cgroup добивается SIGKILL. Ошибки не
+    поднимаются: юнита может уже не быть (transient-юнит выгружен
+    --collect'ом после смерти) — это штатный путь лестницы, а не авария.
+    """
+    if not unit:
+        return
+    try:
+        subprocess.run(["systemctl", "stop", unit],
+                       capture_output=True, text=True, timeout=15)
+    except subprocess.SubprocessError:
+        pass
+    try:
+        subprocess.run(["systemctl", "kill", "--signal=SIGKILL", unit],
+                       capture_output=True, text=True, timeout=10)
+    except subprocess.SubprocessError:
+        pass
+
+
 def relay_state_get(state: Optional[dict] = None) -> dict:
     """Бокс kernel_relay из state (пустой dict = не настроен)."""
     from .awg_constants import AWGS_RELAY_STATE_KEY
@@ -461,6 +484,27 @@ def _worker_cfg(cfg: dict) -> dict:
         "prelude": cfg.get("prelude") or "",
         "refresh": int(cfg.get("refresh") or 0),
     }
+
+
+def _record_unit_write(record: Path, rec: dict, unit: str) -> tuple:
+    """Атомарная запись /run-рекорда с новым unit (temp + fsync + replace).
+
+    Вынесена из relay_relaunch: тот же протокол нужен и возврату прежнего
+    worker'а при провале relaunch (канон исходного блока записи).
+    """
+    rec["unit"] = unit
+    temp = record.with_suffix("." + uuid.uuid4().hex)
+    try:
+        with temp.open("x") as f:
+            json.dump(rec, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, record)
+        return True, ""
+    except OSError as exc:
+        return False, f"обновление записи: {exc}"
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def relay_unit_launch(cfg: dict, unit: str) -> bool:
@@ -724,6 +768,20 @@ def relay_relaunch(box: dict) -> tuple:
 
     Новый transient-юнит (systemd-run --collect выгружает мёртвые), запись
     и state обновляются — флоу сеется заново (свежий DPI-бюджет флоу).
+
+    BUG 01.12 (bind-конфликт, prod-репорт с RU-входа): relaunch запускал
+    новый юнит, НЕ останавливая прежний. Живой старый worker держит
+    UDP-порты loop/kernel/tx/rx — новый гибнет на первом же bind
+    (OSError 98, Address already in use), systemd-run возвращает провал,
+    лестница долбит вхолостую каждую минуту (в проде: 377 мёртвых юнитов
+    за вечер, ноль успешных relaunch). Штатный триггер лестницы — «флоу
+    мёртв, юнит жив» (DPI-пин кортежа, смерть напарника) — ровно случай,
+    когда старый процесс жив и порты не отдаёт. Теперь relaunch ВЫТЕСНЯЕТ
+    прежний юнит: stop старого (таймаут, cgroup добивается SIGKILL) →
+    systemd-run нового; при провале нового — возврат прежнего worker'а
+    (fresh-юнит на прежнем cfg: transient-юнит после stop уже выгружен
+    --collect'ом, буквальный systemctl start <старый> невозможен) и
+    честный False с причиной.
     """
     from .awg_constants import AWGS_RELAY_ROOT
     iface = box.get("iface", "")
@@ -741,21 +799,28 @@ def relay_relaunch(box: dict) -> tuple:
         refresh=box.get("refresh", 0),
         preset=box.get("preset", "dns-fixed"),
     )
+    # 1) Вытеснение: прежний worker держит loop/kernel/tx/rx — без его
+    #    остановки bind нового обречён (Errno 98).
+    _unit_stop(rec.get("unit") or "")
+    # 2) systemd-run нового transient-юнита (порты свободны).
     unit = "chimera-awg-relay-" + uuid.uuid4().hex + ".service"
     if not relay_unit_launch(cfg, unit):
-        return False, "systemd-run не удался"
-    rec["unit"] = unit
-    temp = record.with_suffix("." + uuid.uuid4().hex)
-    try:
-        with temp.open("x") as f:
-            json.dump(rec, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp, record)
-    except OSError as exc:
-        return False, f"обновление записи: {exc}"
-    finally:
-        temp.unlink(missing_ok=True)
+        # 3) Провал: не оставить узел без релея — прежний worker заново
+        #    (свежий юнит на прежнем cfg; имя старого transient-юнита после
+        #    stop не стартуемо — выгружен --collect'ом). Не вышло — честный
+        #    провал: watchdog продолжит попытки на следующем тике.
+        back = "chimera-awg-relay-" + uuid.uuid4().hex + ".service"
+        if relay_unit_launch(cfg, back):
+            ok, why = _record_unit_write(record, rec, back)
+            if ok:
+                _relay_state_update(lambda b: b.update({"unit": back}))
+                return False, (f"systemd-run не удался; прежний worker "
+                               f"восстановлен ({back})")
+            return False, why
+        return False, "systemd-run не удался (возврат прежнего тоже провалился)"
+    ok, why = _record_unit_write(record, rec, unit)
+    if not ok:
+        return False, why
     _relay_state_update(lambda b: b.update({"unit": unit}))
     return True, ""
 
