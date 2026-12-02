@@ -404,7 +404,8 @@ def _install_mita_package(version: str) -> bool:
 # ══════════════════════════════════════════════════════════════════════════════
 def _build_server_config(users: list, port_start: int, port_end: int,
                           protocol: str,
-                          traffic_pattern: dict = None) -> dict:
+                          traffic_pattern: dict = None,
+                          egress: dict = None) -> dict:
     """
     Генерирует server config для mita apply config.
     Формат: https://github.com/enfein/mieru/blob/main/docs/server-config.md
@@ -413,6 +414,15 @@ def _build_server_config(users: list, port_start: int, port_end: int,
     Формат: {"tcpFragment": {...}, "nonce": {...}, "padding": {...}, "unlockAll": bool}
     ВАЖНО: mita не поддерживает hot-reload trafficPattern — после изменения
     конфига нужен systemctl restart mita (см. _apply_server_config_with_restart).
+
+    egress — опциональный dict для поля egress (L7-выход всего трафика mita
+    через SOCKS5; формат сверен с hybrid_addon.build_mita_config и
+    docs/server-config.md: {"proxies": [{"name", "protocol":
+    "SOCKS5_PROXY_PROTOCOL", "host", "port"}], "rules": [{"ipRanges": ["*"],
+    "domainNames": ["*"], "action": "PROXY", "proxyNames": [...]}]}).
+    None (по умолчанию) — поле НЕ пишется: все существующие вызовы
+    (установка, юзеры, пресеты, каскадные Exit-ы) работают как раньше.
+    Используется режимом «egress» каскада (mieru_cascade_egress.py).
     """
     # protocol='BOTH' — ОДИН диапазон портов слушается и по TCP, и
     # по UDP (это разные сокеты, конфликта нет); клиенты получают ссылки
@@ -445,6 +455,8 @@ def _build_server_config(users: list, port_start: int, port_end: int,
     }
     if traffic_pattern:
         cfg["trafficPattern"] = traffic_pattern
+    if egress:
+        cfg["egress"] = egress
     return cfg
 
 def _apply_server_config(cfg: dict) -> Optional[str]:
