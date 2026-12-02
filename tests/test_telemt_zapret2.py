@@ -56,6 +56,7 @@ class TestValidators(unittest.TestCase):
         self.assertTrue(z2.validate_ios("exclude", 92))
         self.assertTrue(z2.validate_ios("split", 1460))
         self.assertTrue(z2.validate_ios("normal", 64))
+        self.assertTrue(z2.validate_ios("bypass", 92))
         self.assertFalse(z2.validate_ios("teardown", 92))
         self.assertFalse(z2.validate_ios("split", 63))
         self.assertFalse(z2.validate_ios("split", 1461))
@@ -416,6 +417,180 @@ class TestApplyNft(unittest.TestCase):
              patch.object(z2, "CONFIG_FILE", Path("/nonexistent/t")), \
              patch.object(z2, "nft_port_spec", return_value=""):
             self.assertFalse(z2.apply_nft(z2._validate_st({})))
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  ВОЛНА MTProxyL v1.8.10–v1.8.12 (Zapret2 v3-фиксы)
+# ════════════════════════════════════════════════════════════════════════
+class TestV3Wave(unittest.TestCase):
+    """v3_other_fragment, iOS bypass, conntrack-модprobe ДО sysctl (v3 —
+    фатально), port-specific invalid-drop, штамп V3_RULES_REV,
+    Lua-транзакционность stash/hold — порт волны фиксов апстрима."""
+
+    def test_state_other_fragment(self):
+        self.assertTrue(z2.DEFAULTS["v3_other_fragment"])
+        self.assertTrue(z2._validate_st({})["v3_other_fragment"])
+        self.assertFalse(z2._validate_st(
+            {"v3_other_fragment": False})["v3_other_fragment"])
+        self.assertFalse(z2._validate_st(
+            {"v3_other_fragment": "off"})["v3_other_fragment"])
+
+    def test_validate_ios_bypass(self):
+        self.assertTrue(z2.validate_ios("bypass", 92))
+        self.assertFalse(z2.validate_ios("bypassed", 92))
+
+    def test_conf_v3_ios_bypass_and_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "mtproto.conf"
+            with patch.object(z2, "ZAPRET2_CONF", conf), \
+                 patch.object(z2, "ZAPRET2_ETC_DIR", Path(tmp)), \
+                 patch.object(z2, "CONFIG_FILE", Path("/nonexistent/t")), \
+                 patch.object(z2, "EXCLUDE_FILE", Path(tmp) / "no.list"):
+                self.assertTrue(z2.write_conf(z2._validate_st(
+                    {"profile": "v3", "ios": "bypass",
+                     "v3_other_fragment": False})))
+                text = conf.read_text()
+                self.assertIn(":ios=bypass:other_fragment=off", text)
+                self.assertTrue(z2.write_conf(z2._validate_st(
+                    {"profile": "v3", "ios": "normal"})))
+                text = conf.read_text()
+                self.assertIn(":ios=all", text)
+                self.assertNotIn("other_fragment", text)
+
+    def test_lua_v3_wave_markers(self):
+        lua = z2.LUA_V3
+        self.assertIn("local function bridge_state(dis, state, outgoing, flags)", lua)
+        self.assertIn('local fragment_others = desync.arg.other_fragment ~= "off"', lua)
+        self.assertIn('if state.paws_ios and ios_mode == "bypass" then return VERDICT_PASS end', lua)
+        # send_fakes: отказ сдвига (ts/badseq) → 0 фейков, а не полфайка
+        self.assertIn("if not ok then return 0 end", lua)
+        self.assertIn("if used + #payload > TAIL_CAP then return false end", lua)
+        # гейт шрейдера: фрагментация остальных ИЛИ клиент iOS
+        self.assertIn("(fragment_others or state.paws_ios)", lua)
+        # обёртка seq по модулю SEQ_SPACE (переполнение 2^32)
+        self.assertIn("d.tcp.th_seq = (d.tcp.th_seq + seq_off) % SEQ_SPACE", lua)
+        # сброс хвоста при переполнении stash вместо молчаливого DROP
+        self.assertIn("if stash(state, dis, payload, 0) then return VERDICT_DROP end", lua)
+
+    def test_lua_v3_hold_transactional(self):
+        # paws_hold ставится ТОЛЬКО после успешной отправки head и stash хвоста
+        lua = z2.LUA_V3
+        i_head = lua.index("if not rawsend_payload_segmented(desync, head) then")
+        i_stash = lua.index("if not stash(state, dis, payload:sub(hold + 1), hold)")
+        i_hold = lua.index("state.paws_hold = true")
+        self.assertLess(i_head, i_stash)
+        self.assertLess(i_stash, i_hold)
+
+    def test_service_v3_stamp_conntrack_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "start.sh"
+            with patch.object(z2, "START_SCRIPT", script), \
+                 patch.object(z2, "UNIT_PATH", Path(tmp) / "u.service"), \
+                 patch.object(z2, "SYSCTL_FILE", Path(tmp) / "sysctl"), \
+                 patch.object(z2, "_sh", return_value=_ok_sh()):
+                self.assertTrue(z2.write_service(
+                    z2._validate_st({"profile": "v3"})))
+            body = script.read_text()
+            self.assertIn(f"V3_RULES_REV={z2.V3_RULES_REV}", body)
+            self.assertIn("modprobe nf_conntrack", body)
+            self.assertIn("modprobe nfnetlink_queue", body)
+            self.assertIn("net.netfilter.nf_conntrack_acct=1", body)
+            # v3: invalid-drop только по портам прокси (не blanket)
+            self.assertIn("tcp dport $PORT ct state invalid counter drop", body)
+            self.assertIn('if [ "$PROFILE" = "v3" ]; then', body)
+
+    def test_service_v1_blanket_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "start.sh"
+            with patch.object(z2, "START_SCRIPT", script), \
+                 patch.object(z2, "UNIT_PATH", Path(tmp) / "u.service"), \
+                 patch.object(z2, "SYSCTL_FILE", Path(tmp) / "sysctl"), \
+                 patch.object(z2, "_sh", return_value=_ok_sh()):
+                self.assertTrue(z2.write_service(
+                    z2._validate_st({"profile": "v1"})))
+            body = script.read_text()
+            # blanket-правило сохранено в else-ветке (runtime-if по PROFILE)
+            self.assertIn(
+                'else\n    nft "add rule ip $TABLE prerouting ct state invalid counter drop"',
+                body)
+
+    def test_apply_nft_v3_conntrack_first(self):
+        log = []
+
+        def fake_sh(cmd, **kw):
+            log.append(" ".join(cmd))
+            return _ok_sh()
+
+        with patch.object(z2, "_sh", side_effect=fake_sh), \
+             patch.object(z2, "CONFIG_FILE", Path("/nonexistent/t")), \
+             patch.object(z2, "ZAPRET2_BIN", Path("/bin/true")):
+            self.assertTrue(z2.apply_nft(z2._validate_st({"profile": "v3"})))
+        joined = "\n".join(log)
+        self.assertIn("modprobe nf_conntrack", joined)
+        self.assertIn("modprobe nfnetlink_queue", joined)
+        self.assertIn("sysctl -w net.netfilter.nf_conntrack_acct=1", joined)
+        self.assertIn("tcp dport 443 ct state invalid counter drop", joined)
+        # учёт conntrack включается ДО создания таблицы (v1.8.12)
+        self.assertLess(joined.index("sysctl -w net.netfilter.nf_conntrack_acct=1"),
+                        joined.index(f"add table ip {z2.NFT_TABLE}"))
+
+    def test_apply_nft_v3_conntrack_fail(self):
+        log = []
+
+        def fake_sh(cmd, **kw):
+            name = " ".join(cmd)
+            log.append(name)
+            if "nf_conntrack_acct" in name:
+                return _rc_sh(1)
+            return _ok_sh()
+
+        with patch.object(z2, "_sh", side_effect=fake_sh), \
+             patch.object(z2, "CONFIG_FILE", Path("/nonexistent/t")), \
+             patch.object(z2, "ZAPRET2_BIN", Path("/bin/true")):
+            self.assertFalse(z2.apply_nft(z2._validate_st({"profile": "v3"})))
+        joined = "\n".join(log)
+        self.assertNotIn(f"add table ip {z2.NFT_TABLE}", joined)   # fail-fast
+
+    def test_apply_nft_v1_conntrack_best_effort(self):
+        def fake_sh(cmd, **kw):
+            if "nf_conntrack_acct" in " ".join(cmd):
+                return _rc_sh(1)
+            return _ok_sh()
+
+        with patch.object(z2, "_sh", side_effect=fake_sh), \
+             patch.object(z2, "CONFIG_FILE", Path("/nonexistent/t")), \
+             patch.object(z2, "ZAPRET2_BIN", Path("/bin/true")):
+            self.assertTrue(z2.apply_nft(z2._validate_st(
+                {"profile": "v1", "queue_limit": 64})))
+
+    def test_rules_stale(self):
+        st = z2._validate_st({"profile": "v3", "applied": True})
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "start.sh"
+            with patch.object(z2, "START_SCRIPT", script):
+                # легаси-скрипт без штампа (эпоха v1.8.9)
+                script.write_text('#!/bin/bash\nPROFILE="v3"\n')
+                self.assertTrue(z2.rules_stale(st))
+                script.write_text(
+                    f'#!/bin/bash\nPROFILE="v3"\nV3_RULES_REV={z2.V3_RULES_REV}\n')
+                self.assertFalse(z2.rules_stale(st))
+                self.assertFalse(z2.rules_stale(
+                    z2._validate_st({"profile": "v1", "applied": True})))
+                self.assertFalse(z2.rules_stale(
+                    z2._validate_st({"profile": "v3", "applied": False})))
+                script.unlink()
+                self.assertFalse(z2.rules_stale(st))
+
+    def test_status_line_v3_fragment_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(z2, "STATE_FILE", Path(tmp) / "st.json"), \
+                 patch.object(z2, "ZAPRET2_BIN", Path("/bin/true")), \
+                 patch.object(z2, "service_active", return_value=True):
+                z2._save_st({"applied": True, "profile": "v3",
+                             "v3_other_fragment": False})
+                self.assertIn("фрагм-ост=выкл", z2.zapret2_status_line())
+                z2._save_st({"applied": True, "profile": "v3"})
+                self.assertNotIn("фрагм-ост=выкл", z2.zapret2_status_line())
 
 
 # ══════════════════════════════════════════════════════════════════════════════

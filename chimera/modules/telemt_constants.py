@@ -9,7 +9,11 @@ chimera/scripts/upstream_telemt_sync.py и его тестов/крона):
   TELEMT_MTPROXYL_SYNCED_TAG — последний перенесённый тег
       github.com/Liafanx/MTProxyL. Порты: эксперт-каталог, DC-watchdog,
       шейпинг, блок-лист, движок, Zapret2-механика (lib/nft.sh, zapret2.md).
-      Порт «одним заходом» 02.12.2026 — с тега v1.8.9.
+      Порт «одним заходом» 02.12.2026 — с тега v1.8.9. Волна v1.8.10–v1.8.12
+      (Zapret2 v3-фиксы: conntrack-modprobe при старте, iOS bypass,
+      other_fragment, port-specific invalid-drop, Lua-транзакционность,
+      V3_RULES_REV) перенесена 03.12.2026 в telemt_zapret2.py; Docker-bridge
+      апстрима в хост-режиме Химеры неприменим.
 
   TELEMT_MEKO_SYNCED_TAG — последний перенесённый тег
       github.com/Mekotofeuka/MTPROTO_FIX_By_MEKO. Порты: PQ/SNI-чекер
@@ -23,5 +27,5 @@ chimera/modules/telemt_*.py (порты НЕ-нативные: git-merge апс�
 ───────────────────────────────────────────────────────────────────────────────
 """
 
-TELEMT_MTPROXYL_SYNCED_TAG = "v1.8.9"
+TELEMT_MTPROXYL_SYNCED_TAG = "v1.8.12"
 TELEMT_MEKO_SYNCED_TAG = "v2.2"

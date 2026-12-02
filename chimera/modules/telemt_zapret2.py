@@ -27,6 +27,19 @@ Zapret2 MTProto-fix Telemt — серверный обход блокировк�
   Профиль v3 (paws, «ios+all»): всех клиентов: SYN+ACK с окном hold (500),
   после подтверждения — служебный поток total (55296) из фейков, хвост
   придерживается (stash до 8 КБ), ответ (ServerHello) режется по sh (92) байта.
+  Волна MTProxyL v1.8.10–v1.8.12 (03.12.2026): iOS-режим bypass (полный
+  пропуск без фрагментации ответа); v3_other_fragment (отдельное отключение
+  фрагментации ответа для не-iOS клиентов — iOS сохраняет свой путь);
+  conntrack-учёт при старте v3: modprobe nf_conntrack/nfnetlink_queue ДО
+  sysctl acct, отказ фатален (на модульных ядрах после ребута правила с ct
+  молча не работали); invalid-drop в v3 только по портам прокси (blanket
+  задевал посторонний трафик хоста); Lua: транзакционность stash/hold,
+  обработка ошибок отправки (фейки/шрейдер/хвост), обёртка seq по модулю
+  SEQ_SPACE, bridge_state для DNAT-режимов (в хост-режиме Химеры инертен);
+  ревизия v3-правил V3_RULES_REV — штамп в старт-скрипт + авто-перегенерация
+  при открытии меню. Docker-bridge-механика апстрима (forward-цепочка,
+  bridge=1 в конфиге, порты контейнера) в хост-режиме Химеры неприменима —
+  не переносилась.
 
   Выход из очереди: пакеты с fwmark (инъекции nfqws2) не возвращаются в
   очередь; после queue-limit пакетов данные соединения отпускаются
@@ -40,9 +53,9 @@ Zapret2 MTProto-fix Telemt — серверный обход блокировк�
 
 Кастомизация (/var/lib/xray-installer/telemt-zapret2.json): profile v1|v2|v3,
 параметры профилей (split_len/win_synack/win_ack, v2_win/v2_len/v2_release,
-v3_hold/v3_total/v3_chop), ios exclude|split|normal + ios_mss, порты
-(главный из telemt.toml + extra), qnum + queue_limit, fwmark, debug + лог,
-exclude-лист IPv4 (/etc/telemt-zapret2/zapret2-exclude.list).
+v3_hold/v3_total/v3_chop/v3_other_fragment), ios bypass|exclude|split|normal
++ ios_mss, порты (главный из telemt.toml + extra), qnum + queue_limit, fwmark,
+debug + лог, exclude-лист IPv4 (/etc/telemt-zapret2/zapret2-exclude.list).
 
 Точки входа:
     from chimera.modules.telemt_zapret2 import (
@@ -102,6 +115,9 @@ _CT_MARK = "0x00040000"
 _FWMARK_DEFAULT = "0x40000000"
 _LUA_NAMES = ("zapret-lib", "zapret-antidpi", "zapret-auto")
 _QUEUE_PROC = Path("/proc/net/netfilter/nfnetlink_queue")   # патчится в тестах
+V3_RULES_REV = 4     # ревизия v3-правил старт-скрипта (MTProxyL
+                     # ZAPRET2_V3_RULES_REV): бамп при изменении v3-механики
+                     # → старые скрипты перегенерируются (rules_stale)
 
 
 # ── Хелперы ───────────────────────────────────────────────────────────────────
@@ -138,11 +154,12 @@ DEFAULTS: dict = {
     "v2_win": 768,
     "v2_len": 256,
     "v2_release": 1400,
-    "ios": "exclude",             # exclude | split | normal
+    "ios": "exclude",             # bypass | exclude | split | normal
     "ios_mss": 92,
     "v3_hold": 500,
     "v3_total": 55296,
     "v3_chop": 92,
+    "v3_other_fragment": True,   # v3: фрагментация ответа для не-iOS клиентов
     "fwmark": _FWMARK_DEFAULT,
     "debug": False,
     "debug_log": "/var/log/nfqws2-mtproto.log",
@@ -169,8 +186,8 @@ def validate_v3(hold: int, total: int, chop: int) -> bool:
 
 
 def validate_ios(mode: str, mss: int) -> bool:
-    """exclude|split|normal; MSS 64..1460."""
-    return mode in ("exclude", "split", "normal") and 64 <= mss <= 1460
+    """bypass|exclude|split|normal; MSS 64..1460 (MSS актуален для v1/v2)."""
+    return mode in ("bypass", "exclude", "split", "normal") and 64 <= mss <= 1460
 
 
 def validate_v2_extra(release: int, mode: str, mss: int) -> bool:
@@ -278,6 +295,7 @@ def _validate_st(st: dict) -> dict:
         c["v2_release"] = 1400
     if not validate_v3(c["v3_hold"], c["v3_total"], c["v3_chop"]):
         c["v3_hold"], c["v3_total"], c["v3_chop"] = 500, 55296, 92
+    c["v3_other_fragment"] = c["v3_other_fragment"] not in (False, "off", 0, None)
     if not (1 <= c["split_len"] < c["win_synack"] <= 1400):
         c["split_len"], c["win_synack"] = 400, 1400
     if not (1 <= c["win_ack"] <= 65535):
@@ -455,7 +473,8 @@ def write_conf(st: dict) -> bool:
                     if EXCLUDE_FILE.is_file() else "")
 
     if st["profile"] == "v3":
-        ios = "all" if st["ios"] == "normal" else "split"
+        ios = {"normal": "all", "bypass": "bypass"}.get(st["ios"], "split")
+        frag = "" if st["v3_other_fragment"] else ":other_fragment=off"
         body = (
             f"--qnum {st['qnum']}\n"
             f"--fwmark={st['fwmark']}\n"
@@ -471,7 +490,7 @@ def write_conf(st: dict) -> bool:
             "--payload-disable=all\n"
             f"--lua-desync=paws:mode=ts:hold={st['v3_hold']}:total={st['v3_total']}"
             f":seg=1300:tsback=120000:seqoff=1073741824:sh={st['v3_chop']}"
-            f":shlimit=8192:ios={ios}\n"
+            f":shlimit=8192:ios={ios}{frag}\n"
             "--new\n")
     else:
         body = (
@@ -749,7 +768,7 @@ function lets_resend(ctx, desync)
     return VERDICT_DROP
 end"""
 
-LUA_V3 = r"""-- Zapret2 MTProto fix v3 — MTProxyL
+LUA_V3 = r"""-- Zapret2 MTProto fix v3 — MTProxyL (волна v1.8.10–v1.8.12)
 -- Профиль ios+all: обработка всех клиентов на этапе рукопожатия.
 -- https://github.com/Liafanx/MTProxyL
 
@@ -764,6 +783,8 @@ local DEF_SH = @V3_CHOP@
 local DEF_SHLIMIT = 8192
 local DEF_BANNER = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n"
 local TAIL_CAP = 8192
+local bridge_pending = {}
+local bridge_count, bridge_sweep_at = 0, 0
 
 -- string.unpack в песочнице nfqws2 недоступен — считаем байты вручную.
 local function u32be(d, pos)
@@ -782,6 +803,51 @@ local function is_ios_syn(tcp)
         if n == 8 and o[8].kind == 0 then n = 7 end
         return n == 7 and o[1].kind == 2 and o[2].kind == 1 and o[3].kind == 3 and
                 o[4].kind == 1 and o[5].kind == 1 and o[6].kind == 8 and o[7].kind == 4
+end
+
+-- Bridge (Docker DNAT): связывает состояние потока между хуками, где
+-- DNAT уже сменил адрес/порт (forward↔postrouting). Хост-режим Химеры
+-- не задаёт bridge=1 — код инертен. Порт MTProxyL v1.8.10 дословно.
+local function bridge_state(dis, state, outgoing, flags)
+        local tcp = dis.tcp
+        local syn = bitand(flags, TH_SYN + TH_ACK)
+        if syn ~= TH_SYN and syn ~= TH_SYN + TH_ACK then return state.bridge_flow end
+        local now = os.time()
+        if now >= bridge_sweep_at then
+                for key, entry in pairs(bridge_pending) do
+                        if entry.expires <= now then
+                                bridge_pending[key], bridge_count = nil, bridge_count - 1
+                        end
+                end
+                bridge_sweep_at = now + 5
+        end
+        if not outgoing and syn == TH_SYN then
+                if state.bridge_flow then return state.bridge_flow end
+                local key = dis.ip.ip_src .. ":" .. tcp.th_sport .. ":" .. ((tcp.th_seq + 1) % SEQ_SPACE)
+                local entry = bridge_pending[key]
+                if entry then
+                        entry.flow = nil
+                        return nil
+                end
+                if bridge_count < 4096 then
+                        local flow = {}
+                        bridge_pending[key] = { flow = flow, expires = now + 30 }
+                        bridge_count = bridge_count + 1
+                        state.bridge_flow = flow
+                        return flow
+                end
+                return nil
+        end
+        if outgoing and syn == TH_SYN + TH_ACK then
+                local key = dis.ip.ip_dst .. ":" .. tcp.th_dport .. ":" .. tcp.th_ack
+                local entry = bridge_pending[key]
+                local flow = entry and entry.expires > now and entry.flow
+                if flow and (not state.bridge_flow or state.bridge_flow == flow) then
+                        bridge_pending[key], bridge_count = nil, bridge_count - 1
+                        state.bridge_flow = flow
+                end
+                return state.bridge_flow
+        end
 end
 
 local function ts_shift(dis, delta)
@@ -818,7 +884,7 @@ local function fake_desync(desync, dis)
         }
 end
 
-local function send_fakes(desync, state, opt)
+local function send_fakes(desync, opt)
         local dis = deepcopy(desync.dis)
         local ok
         if opt.mode == "badseq" then
@@ -827,6 +893,7 @@ local function send_fakes(desync, state, opt)
         else
                 ok = ts_shift(dis, opt.tsback)
         end
+        if not ok then return 0 end
         dis.payload = ""
         local fake = {
                 dis = dis,
@@ -864,12 +931,13 @@ end
 local function stash(state, dis, payload, seq_off)
         if not state.paws_pending then state.paws_pending = {} end
         local used = state.paws_bytes or 0
-        if used + #payload > TAIL_CAP then return end
+        if used + #payload > TAIL_CAP then return false end
         local d = deepcopy(dis)
         d.payload = payload
-        if seq_off and seq_off ~= 0 then d.tcp.th_seq = d.tcp.th_seq + seq_off end
+        d.tcp.th_seq = (d.tcp.th_seq + seq_off) % SEQ_SPACE
         table.insert(state.paws_pending, { dis = d })
         state.paws_bytes = used + #payload
+        return true
 end
 
 function paws(ctx, desync)
@@ -879,14 +947,21 @@ function paws(ctx, desync)
         if not tcp or not state then return VERDICT_PASS end
         local flags = tcp.th_flags
         if bitand(flags, TH_FIN + TH_RST) ~= 0 then return VERDICT_PASS end
+        -- DNAT меняет адрес/порт между forward и postrouting.
+        if desync.arg.bridge and dis.ip then
+                state = bridge_state(dis, state, desync.outgoing, flags)
+                if not state then return VERDICT_PASS end
+        end
         local payload = dis.payload or ""
         local hold = tonumber(desync.arg.hold) or DEF_HOLD
         local mode = desync.arg.mode or "ts"
         local ios_mode = desync.arg.ios or "all"
+        local fragment_others = desync.arg.other_fragment ~= "off"
+        if state.paws_ios and ios_mode == "bypass" then return VERDICT_PASS end
 
         if desync.outgoing then
                 if bitand(flags, TH_SYN + TH_ACK) == TH_SYN + TH_ACK then
-                        if state.paws_ios then
+                        if state.paws_ios and ios_mode ~= "all" then
                                 state.paws_sisn = tcp.th_seq
                                 state.paws_ok = true
                                 state.paws_ready = true
@@ -916,7 +991,7 @@ function paws(ctx, desync)
                                 and bitand(flags, TH_ACK) ~= 0 then
                         local acked = (tcp.th_ack - (state.paws_client0 or 0)) % SEQ_SPACE
                         if state.paws_client0 and acked >= hold then
-                                send_fakes(desync, state, {
+                                send_fakes(desync, {
                                         mode = state.paws_effmode or mode,
                                         total = tonumber(desync.arg.total) or DEF_TOTAL,
                                         seg = tonumber(desync.arg.seg) or DEF_SEG,
@@ -934,9 +1009,11 @@ function paws(ctx, desync)
                         local sh = tonumber(desync.arg.sh) or DEF_SH
                         local lim = tonumber(desync.arg.shlimit) or DEF_SHLIMIT
                         local offset = (tcp.th_seq - (state.paws_sisn + 1)) % SEQ_SPACE
-                        if sh > 0 and offset < lim then
+                        if sh > 0 and offset < lim and (fragment_others or state.paws_ios) then
                                 for off = 0, #payload - 1, sh do
-                                        rawsend_payload_segmented(desync, payload:sub(off + 1, off + sh), off)
+                                        if not rawsend_payload_segmented(desync, payload:sub(off + 1, off + sh), off) then
+                                                return VERDICT_PASS
+                                        end
                                 end
                                 DLOG("paws: sh chopped "..#payload.." by "..sh.." at "..offset)
                                 return VERDICT_DROP
@@ -945,8 +1022,8 @@ function paws(ctx, desync)
                 return VERDICT_PASS
         end
 
-        -- iOS в профиле v3: только фрагментация ответа, без придержания и служебного потока.
-        if ios_mode ~= "all" and #payload == 0 and bitand(flags, TH_SYN + TH_ACK) == TH_SYN and is_ios_syn(tcp) then
+        -- Отмечаем iOS для независимой настройки ответа.
+        if (ios_mode ~= "all" or not fragment_others) and #payload == 0 and bitand(flags, TH_SYN + TH_ACK) == TH_SYN and is_ios_syn(tcp) then
                 state.paws_ios = true
                 DLOG("paws: ios client")
                 return VERDICT_PASS
@@ -958,15 +1035,17 @@ function paws(ctx, desync)
         local offset = (tcp.th_seq - state.paws_client0) % SEQ_SPACE
         if not state.paws_hold then
                 if offset ~= 0 or #payload <= hold then return VERDICT_PASS end
-                state.paws_hold = true
                 local head = payload:sub(1, hold)
                 if not rawsend_payload_segmented(desync, head) then return VERDICT_PASS end
-                if #payload > hold then stash(state, dis, payload:sub(hold + 1), hold) end
+                if not stash(state, dis, payload:sub(hold + 1), hold) then return VERDICT_PASS end
+                state.paws_hold = true
                 DLOG("paws: hold "..hold.." of "..#payload)
                 return VERDICT_DROP
         end
-        stash(state, dis, payload, 0)
-        return VERDICT_DROP
+        if stash(state, dis, payload, 0) then return VERDICT_DROP end
+        state.paws_ready = true
+        flush_tail(desync, state)
+        return VERDICT_PASS
 end"""
 
 
@@ -1024,7 +1103,9 @@ def write_lua(st: dict) -> bool:
 def write_service(st: dict) -> bool:
     """/usr/local/sbin/telemt-zapret2-start.sh (nft-таблица + exec nfqws2) и
     systemd-юнит с ExecStop=удаление таблицы. tcp_tw_reuse=1 — TIME_WAIT-сокеты
-    ядра не должны рвать повторные подключения за NAT (порт MTProxyL)."""
+    ядра не должны рвать повторные подключения за NAT (порт MTProxyL).
+    v3 (волна v1.8.10–v1.8.12): modprobe conntrack до sysctl acct (отказ
+    фатален), invalid-drop только по портам прокси, штамп V3_RULES_REV."""
     port = nft_port_spec(st)
     fwmark = st["fwmark"]
     combined = f"0x{_combined_mark(st):08x}"
@@ -1038,11 +1119,23 @@ FWMARK="{fwmark}"
 PORT="{port}"
 QNUM="{st['qnum']}"
 PROFILE="{st['profile']}"
+V3_RULES_REV={V3_RULES_REV}
 CT_MARK="{_CT_MARK}"
 COMBINED_MARK="{combined}"
 LIMIT_MATCH="{limit}"
 # TIME_WAIT-сокеты не должны рвать повторные подключения за NAT/CGNAT
 sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
+# Учёт conntrack: v3-правила используют ct state, потолок — ct packets. На
+# модульных ядрах после ребута ключа sysctl ещё нет — modprobe ДО sysctl
+# (MTProxyL v1.8.12); для v3 отказ фатален: правила молча не работали бы.
+if [ "$PROFILE" = "v3" ]; then
+    modprobe nf_conntrack 2>/dev/null || true
+    modprobe nfnetlink_queue 2>/dev/null || true
+    sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null || {{
+        echo "telemt zapret2: не удалось включить учёт пакетов conntrack" >&2
+        exit 1
+    }}
+fi
 nft delete table ip "$TABLE" 2>/dev/null || true
 nft add table ip "$TABLE"
 nft "add chain ip $TABLE predefrag {{ type filter hook output priority -401; policy accept; }}"
@@ -1061,7 +1154,13 @@ fi
 [ -z "$LIMIT_MATCH" ] || nft "add rule ip $TABLE postrouting $LIMIT_MATCH counter accept"
 nft "add rule ip $TABLE postrouting meta mark and $FWMARK == 0x00000000 tcp sport $PORT counter queue num $QNUM bypass"
 nft "add chain ip $TABLE prerouting {{ type filter hook prerouting priority mangle; policy accept; }}"
-nft "add rule ip $TABLE prerouting ct state invalid counter drop"
+if [ "$PROFILE" = "v3" ]; then
+    # v3: invalid-drop только по портам прокси — blanket-правило задевало
+    # посторонний трафик хоста (MTProxyL v1.8.10)
+    nft "add rule ip $TABLE prerouting tcp dport $PORT ct state invalid counter drop"
+else
+    nft "add rule ip $TABLE prerouting ct state invalid counter drop"
+fi
 if [ "$PROFILE" = "v1" ]; then
     nft "add rule ip $TABLE prerouting ct mark $CT_MARK counter accept"
 fi
@@ -1109,18 +1208,55 @@ def write_all(st: dict) -> bool:
     return write_conf(st) and write_lua(st) and write_service(st)
 
 
+def rules_stale(st: dict) -> bool:
+    """Старт-скрипт v3 старой ревизии правил? (штамп V3_RULES_REV; после
+    апгрейда Химеры v3-механика должна быть перегенерирована — порт
+    MTProxyL zapret2_nft_profile_current)."""
+    if st.get("profile") != "v3" or not st.get("applied"):
+        return False
+    try:
+        return f"V3_RULES_REV={V3_RULES_REV}" not in START_SCRIPT.read_text()
+    except Exception:
+        return False
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  NFT-ПРАВИЛА (переприменение при работающей службе — порт zapret2_apply_nft)
 # ══════════════════════════════════════════════════════════════════════════════
+def _conntrack_acct(st: dict) -> bool:
+    """Учёт conntrack (порт MTProxyL v1.8.12
+    _zapret2_enable_conntrack_accounting): на ядрах, где nf_conntrack —
+    модуль, после перезагрузки ключ net.netfilter.nf_conntrack_acct ещё не
+    существует — правила с ct молча не работают. modprobe ДО sysctl; для
+    v3 отказ фатален, для остальных профилей — только при потолке очереди
+    (ct packets) и не строго."""
+    if st["profile"] == "v3":
+        _sh(["modprobe", "nf_conntrack"])
+        _sh(["modprobe", "nfnetlink_queue"])
+        r = _sh(["sysctl", "-w", "net.netfilter.nf_conntrack_acct=1"])
+        if r.returncode != 0:
+            _err("Zapret2 v3: не удалось включить учёт пакетов conntrack "
+                 "(nf_conntrack как модуль? modprobe nf_conntrack)")
+            return False
+        return True
+    if not limit_match(st["queue_limit"]):
+        return True
+    _sh(["sysctl", "-w", "net.netfilter.nf_conntrack_acct=1"])
+    return True
+
+
 def apply_nft(st: dict) -> bool:
     """Таблица ip telemt_zapret2 (режим хоста): predefrag/output(v1)/
-    postrouting/prerouting + queue."""
+    postrouting/prerouting + queue. v3: invalid-drop только по портам
+    прокси + обязательный conntrack-учёт (волна MTProxyL v1.8.10–v1.8.12)."""
     port = nft_port_spec(st)
     fwmark = st["fwmark"]
     combined = f"0x{_combined_mark(st):08x}"
     limit = limit_match(st["queue_limit"])
     if not port:
         _err("Порт не задан — невозможно применить NFT правила")
+        return False
+    if not _conntrack_acct(st):
         return False
     _sh(["nft", "delete", "table", "ip", NFT_TABLE])
     if _sh(["nft", "add", "table", "ip", NFT_TABLE]).returncode != 0:
@@ -1140,10 +1276,14 @@ def apply_nft(st: dict) -> bool:
         cmds.append(f"add rule ip {NFT_TABLE} postrouting ct mark {_CT_MARK} counter accept")
     if limit:
         cmds.append(f"add rule ip {NFT_TABLE} postrouting {limit} counter accept")
-        _sh(["sysctl", "-w", "net.netfilter.nf_conntrack_acct=1"])
     cmds.append(f"add rule ip {NFT_TABLE} postrouting meta mark and {fwmark} == 0x00000000 tcp sport {port} counter queue num {st['qnum']} bypass")
     cmds.append(f"add chain ip {NFT_TABLE} prerouting {{ type filter hook prerouting priority mangle; policy accept; }}")
-    cmds.append(f"add rule ip {NFT_TABLE} prerouting ct state invalid counter drop")
+    if st["profile"] == "v3":
+        # v3: invalid-drop только по портам прокси — blanket задевал
+        # посторонний трафик хоста (MTProxyL v1.8.10)
+        cmds.append(f"add rule ip {NFT_TABLE} prerouting tcp dport {port} ct state invalid counter drop")
+    else:
+        cmds.append(f"add rule ip {NFT_TABLE} prerouting ct state invalid counter drop")
     if st["profile"] == "v1":
         cmds.append(f"add rule ip {NFT_TABLE} prerouting ct mark {_CT_MARK} counter accept")
     if limit:
@@ -1210,13 +1350,18 @@ def zapret2_start(st: dict) -> bool:
 
 
 def zapret2_start_existing(st: dict) -> bool:
-    """Запуск уже установленного (refresh lua → start → apply_nft)."""
+    """Запуск уже установленного (refresh lua → start → apply_nft; при
+    устаревшей ревизии v3-правил — полная перегенерация)."""
     if not st["applied"] or not (ZAPRET2_BIN.is_file() and os_exec(ZAPRET2_BIN)):
         _err("Zapret2 не установлен — используйте установку")
         return False
     _sh(["systemctl", "daemon-reload"])
     _sh(["systemctl", "enable", SERVICE])
-    write_lua(st)
+    if not START_SCRIPT.is_file() or rules_stale(st):
+        _info("Старт-скрипт устарел (V3_RULES_REV) или отсутствует — перегенерация")
+        write_all(st)
+    else:
+        write_lua(st)
     _sh(["systemctl", "start", SERVICE])
     import time as _t
     _t.sleep(1)
@@ -1430,9 +1575,10 @@ def zapret2_status_line() -> str:
     dbg = f" {YELLOW}debug{NC}" if st["debug"] else ""
     if service_active():
         if st["profile"] == "v3":
+            frag = "" if st["v3_other_fragment"] else f" {YELLOW}фрагм-ост=выкл{NC}"
             return (f"{GREEN}активен{NC} (v3 hold={st['v3_hold']} "
                     f"total={st['v3_total']} sh={st['v3_chop']} "
-                    f"iOS={st['ios']}/{st['ios_mss']}){dbg}")
+                    f"iOS={st['ios']}/{st['ios_mss']}){dbg}{frag}")
         if st["profile"] == "v2":
             return (f"{GREEN}активен{NC} (v2 win={st['v2_win']} len={st['v2_len']} "
                     f"release={st['v2_release']} iOS={st['ios']}/{st['ios_mss']}){dbg}")
@@ -1476,6 +1622,9 @@ def zapret2_menu() -> None:
         import os as _os
         _os.system("clear")
         st = _load_st()
+        if st["applied"] and rules_stale(st):
+            _info("v3-правила старой ревизии (V3_RULES_REV) — перегенерация…")
+            zapret2_update_config(st)
         active = service_active() if st["applied"] else False
         fresh = bundle_fresh()
 
@@ -1494,8 +1643,14 @@ def zapret2_menu() -> None:
                  + (f"({_DIM}занята!{_NC})" if queue_in_use(st["qnum"]) and not active else ""))
         _box_kv("Потолок очереди:", str(st["queue_limit"]) + " пак. "
                  + (f"{_DIM}(0 = выкл){_NC}" if st["queue_limit"] else ""))
+        ios_note = {"bypass": "мимо всего", "exclude": "искл.",
+                    "split": "MSS-резка", "normal": "не трогать"}.get(st["ios"], "—")
         _box_kv("iOS:", f"{st['ios']}/{st['ios_mss']} "
-                 + f"{_DIM}({'искл.' if st['ios'] == 'exclude' else 'MSS-резка' if st['ios'] == 'split' else 'не трогать'}){_NC}")
+                 + f"{_DIM}({ios_note}){_NC}")
+        if st["profile"] == "v3":
+            frag = (f"{_GREEN}вкл{_NC}" if st["v3_other_fragment"]
+                    else f"{_YELLOW}выкл{_NC}")
+            _box_kv("v3 фрагм. ост.:", frag + f" {_DIM}(ServerHello не-iOS клиентов){_NC}")
         _box_kv("fwmark:", st["fwmark"] + f" {_DIM}(ct {_CT_MARK}){_NC}")
         ex = exclude_list()
         _box_kv("Exclude IPv4:", ", ".join(ex[:5]) + (f" +{len(ex) - 5}" if len(ex) > 5 else "")
@@ -1607,23 +1762,42 @@ def zapret2_menu() -> None:
                 if not validate_v3(st["v3_hold"], st["v3_total"], st["v3_chop"]):
                     _warn("hold 100..4000; total 0/4096..200000; sh 0/32..1460 — откат")
                     st["v3_hold"], st["v3_total"], st["v3_chop"] = 500, 55296, 92
+                cur = "вкл" if st["v3_other_fragment"] else "выкл"
+                ans = proto_ask(f"{_CYAN}Фрагментация ответа для остальных "
+                                f"устройств ({cur}). Переключить? [y/N]: {_NC}",
+                                default="N", c=True)
+                if ans.strip().lower() in ("y", "yes", "д", "да"):
+                    st["v3_other_fragment"] = not st["v3_other_fragment"]
+                    _ok(f"фрагментация ответа остальных: "
+                        f"{'вкл' if st['v3_other_fragment'] else 'выкл'}")
             _save_st(st)
             if st["applied"]:
                 zapret2_update_config(st)
             _pause()
         elif ch == "5":
-            for k, v, d in (("1", "exclude", "iOS не трогаем (искл. из схемы)"),
-                            ("2", "split", "ServerHello дробится по MSS"),
-                            ("3", "normal", "iOS обрабатывается общей схемой")):
+            if st["profile"] == "v3":
+                print(f"  {_DIM}bypass — полный пропуск iOS (без фрагментации "
+                      f"ответа); exclude/split — только фрагментация ответа; "
+                      f"normal — обычная обработка.{_NC}")
+            else:
+                print(f"  {_DIM}bypass — как exclude; split — только дробление "
+                      f"ServerHello; normal — как обычный клиент{_NC}")
+            for k, v, d in (("1", "bypass", "полный пропуск iOS (v3)"),
+                            ("2", "exclude", "iOS не трогаем (искл. из схемы)"),
+                            ("3", "split", "ServerHello дробится по MSS"),
+                            ("4", "normal", "iOS обрабатывается общей схемой")):
                 mark = f" {_GREEN}★{_NC}" if v == st["ios"] else ""
                 print(f"  {_DIM}[{k}]{NC} {v}{mark} {_DIM}— {d}{NC}")
-            c = proto_ask(f"{_CYAN}Режим [1-3]: {_NC}", c=True).strip()
-            pick = {"1": "exclude", "2": "split", "3": "normal"}.get(c)
+            c = proto_ask(f"{_CYAN}Режим [1-4]: {_NC}", c=True).strip()
+            pick = {"1": "bypass", "2": "exclude", "3": "split",
+                    "4": "normal"}.get(c)
             if pick:
                 st["ios"] = pick
-            v = _ask_int("MSS ServerHello (64..1460)", 64, 1460, st["ios_mss"])
-            if v is not None:
-                st["ios_mss"] = v
+            if st["profile"] != "v3":
+                # MSS актуален для v1/v2 (в v3 ответ режется по sh)
+                v = _ask_int("MSS ServerHello (64..1460)", 64, 1460, st["ios_mss"])
+                if v is not None:
+                    st["ios_mss"] = v
             _save_st(st)
             if st["applied"]:
                 zapret2_update_config(st)
