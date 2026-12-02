@@ -35,7 +35,7 @@ from .awg_constants import (
     AWGS_BACKUP_DIR, AWGS_LOG_FILE, AWGS_INIT_FILE,
     AWGS_STATE_FILE, AWGS_CRON_EXPIRES, AWGS_CRON_RU_UPDATE,
     AWGS_SYSTEMD_CASCADE, AWGS_CASCADE_DIR, AWGS_IPSET_NAME,
-    AWGS_DEFAULT_PORT,
+    AWGS_DEFAULT_PORT, AWGS_EXTRA_FOREIGN_SET,
 )
 from .awg_state import awgs_state_load, awgs_state_is_installed
 from .awg_standalone import awgs_stop_systemd
@@ -134,6 +134,21 @@ def awgs_uninstall_full(keep_backups: bool = True) -> bool:
     info("Удаление cron-задач...")
     AWGS_CRON_EXPIRES.unlink(missing_ok=True)
     AWGS_CRON_RU_UPDATE.unlink(missing_ok=True)
+    # block-ru (порт v6.3.10+): юнит + cron + wrapper + кэш; extra
+    # пользователя не трогаем; правило снимает ExecStop при disable --now
+    try:
+        core._run(["systemctl", "disable", "--now", "awg-block-ru"],
+                  check=False, quiet=True)
+        from .awg_constants import (AWGS_BLOCK_RU_UNIT as _bru,
+                                    AWGS_BLOCK_RU_CRON as _brc,
+                                    AWGS_BLOCK_RU_SCRIPT as _brs,
+                                    AWGS_BLOCK_RU_ZONE as _brz)
+        _brc.unlink(missing_ok=True)
+        _bru.unlink(missing_ok=True)
+        _brs.unlink(missing_ok=True)
+        _brz.unlink(missing_ok=True)
+    except Exception:
+        pass
 
     # 4. Удаляем конфиги
     info("Удаление конфигов...")
@@ -173,6 +188,13 @@ def awgs_uninstall_full(keep_backups: bool = True) -> bool:
             shutil.rmtree(AWGS_CASCADE_DIR, ignore_errors=True)
         # Удаляем ipset
         core._run(["ipset", "destroy", AWGS_IPSET_NAME],
+                  check=False, quiet=True)
+        # EXTRA_FOREIGN_NETS (порт v6.6.0): set + mark-правило — списком
+        # не владеет никто, кроме каскада; удаляем безусловно (drain —
+        # идемпотентен, set может отсутствовать)
+        from .awg_cascade import awgs_cascade_extra_foreign_drain
+        awgs_cascade_extra_foreign_drain()
+        core._run(["ipset", "destroy", AWGS_EXTRA_FOREIGN_SET],
                   check=False, quiet=True)
         # Удаляем iptables-правила (best-effort)
         _awgs_uninstall_cleanup_iptables()
@@ -436,6 +458,34 @@ def do_awg_uninstall_menu() -> None:
         if ch not in ("y", "yes", "д", "да"):
             info("Отмена")
             return
+
+    # Порт bivlked v6.3.13: бэкап ПЕРЕД удалением, и неудачный бэкап
+    # ОСТАНАВЛИВАЕТ удаление. Прежний флоу спрашивал только «сохранить
+    # существующие backups/» и при любом исходе сносил ключи: жёлтая
+    # строка про неудачный бэкап не защита. Теперь: создание бэкапа
+    # (awgs_backup_create с read-back проверкой) → провал = красный
+    # бокс + явное «да» на удаление без бэкапа (осознанный обход).
+    if awgs_state_is_installed():
+        bk_ch = core._box_ask("Создать бэкап перед удалением? [Y/n]").lower()
+        if bk_ch not in ("n", "no", "н", "нет"):
+            from .awg_backup import awgs_backup_create
+            info("Создание бэкапа перед удалением...")
+            if awgs_backup_create("pre-uninstall") is None:
+                print()
+                _box_top(f"{RED}БЭКАП НЕ СОЗДАЛСЯ — удаление остановлено{NC}")
+                _box_row()
+                _box_row(f"  Причина видна выше (tar/диск/права); ключи и конфиги")
+                _box_row(f"  ещё на месте. Устраните причину и повторите удаление.")
+                _box_row()
+                _box_row(f"  {YELLOW}Удалить всё БЕЗ бэкапа?{NC} Введите {RED}yes{NC} целиком:")
+                _box_bottom()
+                try:
+                    force = input(f"{RED}Удалить без бэкапа [yes/нет]: {NC}").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    force = ""
+                if force not in ("yes", "да"):
+                    info("Отмена удаления — сервер не тронут")
+                    return
 
     # Спрашиваем про backup'ы
     keep_ch = core._box_ask("Сохранить backup'ы (для возможного restore)? [Y/n]").lower()

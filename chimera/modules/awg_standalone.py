@@ -344,6 +344,146 @@ def awgs_ppa_probe_decide(http_code: str) -> str:
     return "fallback"
 
 
+# ── Secure Boot hint (порт bivlked v6.3.10, #403) ───────────────────────────
+
+def _awgs_sb_serial_norm(s: str) -> str:
+    """Серийный номер сертификата в одном виде: без двоеточий и ВСЕЙ
+    соли-пробелов/переводов строк (stdout команд), заглавными, без
+    ведущих нулей (modinfo печатает байты через двоеточие, openssl —
+    числом). Порт _awg_serial_norm апстрима (tr -d ':[:space:]')."""
+    return re.sub(r"[\s:]+", "", s).upper().lstrip("0")
+
+
+def _awgs_sb_cert_serial(path: str) -> str:
+    """Серийный номер сертификата из файла: DER (так DKMS пишет mok.pub),
+    иначе PEM. Пусто — не прочитался. Порт _awg_cert_serial."""
+    r = _core_module()._run(
+        ["openssl", "x509", "-inform", "DER", "-in", path,
+         "-noout", "-serial"], capture=True, check=False, quiet=True)
+    if r.returncode != 0:
+        r = _core_module()._run(
+            ["openssl", "x509", "-inform", "PEM", "-in", path,
+             "-noout", "-serial"], capture=True, check=False, quiet=True)
+    if r.returncode != 0:
+        return ""
+    out = (r.stdout or "").strip()
+    if out.startswith("serial="):
+        out = out[len("serial="):]
+    return _awgs_sb_serial_norm(out)
+
+
+# Кандидаты ключа DKMS (как upstream: Debian /var/lib/dkms/mok.pub,
+# Ubuntu /var/lib/shim-signed/mok/MOK.der)
+_AWGS_SB_MOK_CANDIDATES = ("/var/lib/dkms/mok.pub",
+                            "/var/lib/shim-signed/mok/MOK.der")
+
+
+def _awgs_sb_modprobe_hint(modprobe_out: str) -> str:
+    """Подсказка при отказе загрузки модуля под Secure Boot.
+
+    Триггеры (по словам modprobe): "Key was rejected" / "Required key not
+    available"; "Operation not permitted" — только если mokutil
+    подтверждает включённый Secure Boot (EPERM бывает и не от него).
+    Остальные отказы подсказки не получают.
+
+    Ветви (зеркало _awg_modprobe_hint):
+      • нет sig_id / modinfo молчит — общийSecure-Boot-хинт (два выхода);
+      • sig_id пуст — модуль НЕ подписан: регистрация ключа не поможет,
+        выключить SB либо настроить подпись в DKMS;
+      • подписан: ключи-кандидаты сверяются с sig_key по серийному
+        номеру: совпал → точная команда mokutil --import (+ PEM→DER
+        конверт, mokutil принимает только DER); все читаемы и не
+        совпали → «ключ на диске другой» (регистрация не поможет);
+        сверить нечем → команда с оговоркой как проверить самому.
+    Возвращает строку-подсказку (пусто — не Secure-Boot-случай).
+    """
+    core = _core_module()
+    out = modprobe_out or ""
+    tail = " Затем запустите установку снова — она продолжит с шага модуля."
+    if "Key was rejected" in out or "Required key not available" in out:
+        pass
+    elif "Operation not permitted" in out:
+        r = core._run(["mokutil", "--sb-state"], capture=True,
+                      check=False, quiet=True)
+        if r.returncode != 0 or "SecureBoot enabled" not in (r.stdout or ""):
+            return ""
+    else:
+        return ""
+
+    _MOD = "amnezia"   # имя модуля в стеке Химеры (modprobe amnezia)
+    r = core._run(["modinfo", "-F", "sig_id", _MOD], capture=True,
+                  check=False, quiet=True)
+    if r.returncode != 0:
+        return (" Ядро не пропустило модуль: так бывает при включённом "
+                "Secure Boot (проверка: mokutil --sb-state). Выключите "
+                "Secure Boot в UEFI либо зарегистрируйте в MOK ключ, "
+                "которым подписан модуль (подписан ли: modinfo -F signer "
+                f"{_MOD})." + tail)
+    sig_id = (r.stdout or "").strip()
+    if not sig_id:
+        return (" Модуль не подписан (modinfo -F signer " + _MOD +
+                " ничего не выводит), а при включённом Secure Boot ядро "
+                "пропускает только подписанные. Регистрация ключа тут не "
+                "поможет: выключите Secure Boot в UEFI либо настройте "
+                "подпись модулей в DKMS и пересоберите модуль." + tail)
+
+    signer = (core._run(["modinfo", "-F", "signer", _MOD], capture=True,
+                        check=False, quiet=True).stdout or "").strip()
+    signer_txt = f" «{signer}»" if signer else ""
+    want = _awgs_sb_serial_norm(
+        (core._run(["modinfo", "-F", "sig_key", _MOD], capture=True,
+                   check=False, quiet=True).stdout or ""))
+    key, readable, unread = "", "", ""
+    for cand in _AWGS_SB_MOK_CANDIDATES:
+        if not Path(cand).exists():
+            continue
+        serial = _awgs_sb_cert_serial(cand)
+        if serial:
+            readable = readable or cand
+            if want and serial == want:
+                key = cand
+                break
+        else:
+            unread = unread or cand
+    head = (" Модуль подписан ключом" + signer_txt + ", но ядро этому "
+            "ключу не доверяет: он не зарегистрирован в MOK, а Secure "
+            "Boot включён (проверка: mokutil --sb-state).")
+    how = (" (попросит придумать пароль), перезагрузка, на синем экране "
+           "MOK Manager выберите Enroll MOK и введите этот пароль. Экран "
+           "виден только на мониторе машины или в консоли хостера, "
+           "по ssh этот шаг не пройти.")
+    if key:
+        # mokutil --import принимает только DER: PEM сначала переводим
+        conv = ""
+        imp = key
+        r = core._run(["openssl", "x509", "-inform", "DER", "-in", key,
+                       "-noout"], capture=True, check=False, quiet=True)
+        if r.returncode != 0:
+            imp = "/root/dkms-mok.der"
+            conv = (f"openssl x509 -in {key} -outform DER -out {imp} && ")
+        return (head + " Выключите Secure Boot в UEFI либо зарегистрируйте "
+                "ключ DKMS: " + conv + f"mokutil --import {imp}" + how + tail)
+    if want and readable and not unread:
+        return (head + " Ключ DKMS на диске — другой, не тот, которым "
+                "подписан модуль, поэтому его регистрация не поможет. "
+                "Выключите Secure Boot в UEFI либо зарегистрируйте в MOK "
+                "сертификат того ключа, которым подписан модуль (его "
+                f"серийный номер: modinfo -F sig_key {_MOD})." + tail)
+    check = unread or readable
+    if not want:
+        check = readable or unread
+    if check:
+        return (head + " Выключите Secure Boot в UEFI либо зарегистрируйте "
+                f"ключ DKMS: mokutil --import {check}" + how +
+                " Сверить этот файл с подписью модуля не удалось, поэтому "
+                "до регистрации проверьте, что номер из openssl x509 -in "
+                f"{check} -noout -serial совпадает с modinfo -F sig_key "
+                f"{_MOD}: чужой ключ расширит доверие ядра, а модуль так "
+                "и не загрузится." + tail)
+    return (head + " Выключите Secure Boot в UEFI либо зарегистрируйте "
+            "этот ключ в MOK (mokutil --import)." + tail)
+
+
 def awgs_install_dkms() -> bool:
     """
     Устанавливает amneziawg-tools + DKMS kernel module через PPA amnezia/ppa.
@@ -666,8 +806,12 @@ def awgs_install_dkms() -> bool:
     # WARN вылез, при этом awg0 поднялся и туннель работал). Проба
     # `ip link add test_awg0 type amneziawg` — единственный надёжный тест.
     kmod_ok = False
+    _modprobe_out = ""   # stderr последнего modprobe (для Secure-Boot-хинта)
     for attempt in range(3):
-        core._run(["modprobe", "amnezia"], check=False, quiet=True)
+        r_mp = core._run(["modprobe", "amnezia"], capture=True,
+                         check=False, quiet=True)
+        if r_mp.returncode != 0:
+            _modprobe_out = (r_mp.stderr or "").strip()
         probe = core._run(
             ["bash", "-c",
              "ip link add test_awg0 type amneziawg 2>/dev/null && "
@@ -682,6 +826,16 @@ def awgs_install_dkms() -> bool:
     if not kmod_ok:
         # Возможно, нужен reboot (DKMS собрал модуль, но ядро его не подгрузило)
         core.warn("DKMS-модуль amnezia не загрузился в runtime — может потребоваться reboot")
+        # Порт bivlked v6.3.10 (#403): подсказка к отказу modprobe по его
+        # собственным словам. Secure-Boot-ядра отвечают "Key was rejected
+        # by service" и на неподписанный, и на незарегистрированный
+        # модуль — различаем сами (modinfo -F sig_id), ключ DKMS
+        # сверяем по серийному номеру сертификата (sig_key): точная
+        # команда mokutil --import для найденного файла, «ключ другой»
+        # без команды, либо вариант с оговоркой, если сверить нечем.
+        _sb_hint = _awgs_sb_modprobe_hint(_modprobe_out)
+        if _sb_hint:
+            core.warn(_sb_hint)
         # Не возвращаем False — бинарники awg/awg-quick всё равно должны работать
 
     # Проверяем бинарники
@@ -2595,6 +2749,7 @@ def do_manage_awg_standalone() -> None:
                        f"(анти-утечка AAAA, без сброса пиров)")
         _box_item("9", f"Восстановить state из живой системы "
                        f"(AWG «пропал» при живом туннеле)")
+        _box_item("10", f"block-ru: запрет клиентам выхода на российские IPv4")
         _box_item("Q", f"Назад")
         _box_bottom()
         ch = input(f"{CYAN}Выбор:{NC} ").strip().lower()
@@ -2630,6 +2785,10 @@ def do_manage_awg_standalone() -> None:
             from .awg_recover import do_awg_recover_menu
             do_awg_recover_menu()
             input(f"{core.BLUE}Нажмите Enter...{NC}")
+        elif ch == "10":
+            # block-ru (порт bivlked v6.3.10–v6.3.13, волна до v6.6.0)
+            from .awg_block_ru import do_manage_awg_block_ru
+            do_manage_awg_block_ru()
         elif ch in ("q", ""):
             break
         else:

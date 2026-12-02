@@ -2,18 +2,20 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **360** (гейт-манифест: **360**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **365** (гейт-манифест: **365**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
-## AmneziaWG (transport Mode B + standalone 2.0) (35)
+## AmneziaWG (transport Mode B + standalone 2.0) (40)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
 |---|---|---|
 | [`test_awg_apply.py`](../tests/test_awg_apply.py) | Unit-тесты для chimera/modules/awg_apply.py. | ✓ |
 | [`test_awg_b4_split.py`](../tests/test_awg_b4_split.py) | Unit-тесты для B4-сплита AWG-каскада. | ✓ |
 | [`test_awg_backup.py`](../tests/test_awg_backup.py) | Unit-тесты для chimera/modules/awg_backup.py. | ✓ |
+| [`test_awg_block_ru.py`](../tests/test_awg_block_ru.py) | Порт bivlked v6.3.10–v6.3.13 (block-ru) в chimera/modules/awg_block_ru.py. | ✓ |
 | [`test_awg_cascade.py`](../tests/test_awg_cascade.py) | Unit-тесты для chimera/modules/awg_cascade.py. | ✓ |
 | [`test_awg_cascade_31.py`](../tests/test_awg_cascade_31.py) | Unit-тесты AWG 3.1 в awg_cascade.py — каскад из 2 серверов. | ✓ |
+| [`test_awg_cascade_extra_foreign.py`](../tests/test_awg_cascade_extra_foreign.py) | Порт bivlked v6.6.0 (#440): EXTRA_FOREIGN_NETS каскада — адреса/сети | ✓ |
 | [`test_awg_cascade_lb.py`](../tests/test_awg_cascade_lb.py) | Unit-тесты балансировки мульти-exit каскада (chimera/modules/awg_cascade_lb.py | ✓ |
 | [`test_awg_cascade_multiexit.py`](../tests/test_awg_cascade_multiexit.py) | Unit-тесты мульти-exit каскада в awg_cascade.py. | ✓ |
 | [`test_awg_compat.py`](../tests/test_awg_compat.py) | Unit-тесты для chimera/modules/awg_compat.py. | ✓ |
@@ -28,13 +30,16 @@
 | [`test_awg_kernel_relay.py`](../tests/test_awg_kernel_relay.py) | Unit-тесты kernel-relay — одного туннеля + userspace UDP-релея (кейс | ✓ |
 | [`test_awg_link_probe.py`](../tests/test_awg_link_probe.py) | Unit-тесты зонда плеча каскада и классификатора паттернов среды | ✓ |
 | [`test_awg_net_common.py`](../tests/test_awg_net_common.py) | Unit-тесты для chimera/modules/awg_net_common.py. | ✓ |
+| [`test_awg_peer_v660_wave.py`](../tests/test_awg_peer_v660_wave.py) | Порт-волна bivlked v6.4.0/v6.5.0 в awg_peers/awg_expires (синк до v6.6.0). | ✓ |
 | [`test_awg_peers.py`](../tests/test_awg_peers.py) | Unit-тесты для chimera/modules/awg_peers.py. | ✓ |
 | [`test_awg_presets.py`](../tests/test_awg_presets.py) | Unit-тесты для chimera/modules/awg_presets.py. | ✓ |
 | [`test_awg_presets_31.py`](../tests/test_awg_presets_31.py) | Unit-тесты генерации/валидации параметров AmneziaWG 3.1 в awg_presets.py. | ✓ |
 | [`test_awg_protocol_31.py`](../tests/test_awg_protocol_31.py) | Unit-тесты для chimera/modules/awg_protocol.py — версионное ядро AWG 2.0/3.1. | ✓ |
 | [`test_awg_qr.py`](../tests/test_awg_qr.py) | Unit-тесты для chimera/modules/awg_qr.py. | ✓ |
 | [`test_awg_qr_31.py`](../tests/test_awg_qr_31.py) | Unit-тесты AWG 3.1 в awg_qr.py — клиентские конфиги и vpn:// URI. | ✓ |
+| [`test_awg_qr_acl_v660.py`](../tests/test_awg_qr_acl_v660.py) | Порт bivlked v6.4.1/#437 и v6.3.13/#256 (волна до v6.6.0): | ✓ |
 | [`test_awg_rest_api.py`](../tests/test_awg_rest_api.py) | Unit-тесты для chimera/modules/awg_rest_api.py и интеграции с rest_api. | ✓ |
+| [`test_awg_sb_hint.py`](../tests/test_awg_sb_hint.py) | Порт bivlked v6.3.10 (#403): Secure-Boot-подсказка к отказу modprobe | ✓ |
 | [`test_awg_split_direction.py`](../tests/test_awg_split_direction.py) | Unit-тесты split-direction — пары однонаправленных туннелей entry↔exit | ✓ |
 | [`test_awg_standalone.py`](../tests/test_awg_standalone.py) | Unit-тесты для chimera/modules/awg_standalone.py. | ✓ |
 | [`test_awg_standalone_31.py`](../tests/test_awg_standalone_31.py) | Unit-тесты AWG 3.1 в awg_standalone.py / awg_state.py / awg_peers.py. | ✓ |

@@ -36,6 +36,7 @@ from .awg_constants import (
     AWGS_ROUTING_SCRIPT,
     AWGS_IPSET_NAME, AWGS_CASCADE_FWMARK, AWGS_CASCADE_FWMARK_LEGACY,
     AWGS_B4_EXEMPT_BIT,
+    AWGS_EXTRA_FOREIGN_SET, AWGS_EXTRA_FOREIGN_KEY,
     AWGS_CRON_RU_UPDATE, AWGS_CRON_RU_UPDATE_SCRIPT, AWGS_SYSTEMD_CASCADE,
     AWGS_RU_ZONE_URL, AWGS_RU_ZONE_FALLBACK_GH,
     AWGS_CASCADE_ENTRY_PEER, AWGS_DEFAULT_SUBNET,
@@ -280,6 +281,121 @@ def awgs_cascade_load_ipset() -> bool:
         return True
     core.log_to_file("WARN", "awgs_cascade_load_ipset: restore провалился")
     return False
+
+
+# ============================================================================
+#  EXTRA_FOREIGN_NETS (порт bivlked v6.6.0, #440)
+# ============================================================================
+# Адреса/сети, которые надо вести через зарубежный выход ВОПРЕКИ
+# российскому списку: кэши YouTube/Google стоят в сетях российских
+# операторов, по адресу это Россия → без этого списка идут напрямую с
+# entry (Google видит RU-IP: реклама, RU-выдача). Пара к обратному
+# случаю B4-сплита (домены напрямую). Попадание адреса в ОБА списка
+# (ru.zone и extra_foreign) — побеждает extra_foreign: mark-правило
+# ставится РАНЬШЕ прямого плеча; при пересечении с awg_b4_direct
+# extra_foreign тоже сильнее (осознанное исключение).
+# Только IPv4 (как весь каскад). Только однотуннельный режим: в LB
+# решает диспетчер awg_lb — пункт меню честно предупреждает.
+
+def awgs_cascade_extra_foreign_load() -> list:
+    """Список CIDR из state (ключ AWGS_EXTRA_FOREIGN_KEY)."""
+    return list(awgs_state_load().get(AWGS_EXTRA_FOREIGN_KEY) or [])
+
+
+def awgs_cascade_extra_foreign_save(entries: list) -> bool:
+    """Сохраняет список CIDR в state (валидацию делает вызывающий)."""
+    state = awgs_state_load()
+    state[AWGS_EXTRA_FOREIGN_KEY] = list(entries)
+    return awgs_state_save(state)
+
+
+def awgs_cascade_extra_foreign_parse(value: str):
+    """Нормализует запись extra_foreign: '1.2.3.4' → '1.2.3.4/32',
+    '10.0.0.0/8' → как есть. None — не адрес/не сеть: октет > 255,
+    префикс вне 8..32 (как strict() апстрима: /0 и /1 закрыли бы
+    половину интернета; /7 и короче — не бывает в осмысленных списках),
+    мусор. V6 — None (каскад v4-only)."""
+    import ipaddress
+    v = (value or "").strip()
+    if not v:
+        return None
+    try:
+        net = ipaddress.ip_network(v, strict=False)
+    except ValueError:
+        return None
+    if net.version != 4:
+        return None
+    if net.prefixlen < 8:
+        return None
+    return str(net)
+
+
+def awgs_cascade_extra_foreign_rule() -> str:
+    """Mark-правило extra_foreign (одна форма для apply и скрипта)."""
+    return (f"iptables -t mangle -A PREROUTING -i awg0 "
+            f"-m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst "
+            f"-j MARK --set-mark {AWGS_CASCADE_FWMARK}")
+
+
+def awgs_cascade_extra_foreign_drain() -> None:
+    """Снимает все копии mark-правила extra_foreign (идемпотентно)."""
+    core = _core_module()
+    core._run(
+        ["bash", "-c",
+         f"while iptables -t mangle -D PREROUTING -i awg0 "
+         f"-m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst "
+         f"-j MARK --set-mark {AWGS_CASCADE_FWMARK} 2>/dev/null; do :; done"],
+        check=False, quiet=True)
+
+
+def awgs_cascade_extra_foreign_apply() -> tuple:
+    """Наполняет ipset extra_foreign из state и ставит mark-правило.
+
+    Возвращает (ok, n_bad): n_bad — записей из state, которые не
+    прошли валидацию (они НЕ попадают в set; «OK С ОГОВОРКОЙ» —
+    зеркало апстрима: каскад применён, непринятые адреса пойдут по
+    общему списку). Пустой список — правило снимается, set
+    уничтожается (чистый состояние «фичи нет»).
+    """
+    core = _core_module()
+    entries = awgs_cascade_extra_foreign_load()
+    if not entries:
+        awgs_cascade_extra_foreign_drain()
+        core._run(["ipset", "destroy", AWGS_EXTRA_FOREIGN_SET],
+                  check=False, quiet=True)
+        return True, 0
+
+    valid, bad = [], []
+    for e in entries:
+        norm = awgs_cascade_extra_foreign_parse(e)
+        if norm is None:
+            bad.append(e)
+        elif norm not in valid:
+            valid.append(norm)
+
+    # атомарная подмена через _new + swap (окна без набора нет):
+    # прямой ipset restore с input (канон awg_block_ru._br_load)
+    core._run(["ipset", "create", AWGS_EXTRA_FOREIGN_SET, "hash:net",
+               "family", "inet", "maxelem", "1024", "-exist"],
+              check=False, quiet=True)
+    tmp_set = f"{AWGS_EXTRA_FOREIGN_SET}_new"
+    core._run(["bash", "-c",
+               f"ipset create {tmp_set} hash:net family inet "
+               f"maxelem 1024 -exist; ipset flush {tmp_set}"],
+              check=False, quiet=True)
+    adds = "\n".join(f"add {tmp_set} {net}" for net in valid)
+    core._run(["ipset", "restore", "-exist"], input_text=adds,
+              capture=True, check=False, quiet=True)
+    core._run(["ipset", "swap", tmp_set, AWGS_EXTRA_FOREIGN_SET],
+              check=False, quiet=True)
+    core._run(["ipset", "destroy", tmp_set], check=False, quiet=True)
+
+    # mark-правило: идемпотентно (снимаем все копии → ставим одну)
+    awgs_cascade_extra_foreign_drain()
+    core._run(["bash", "-c",
+               f"{awgs_cascade_extra_foreign_rule().replace(' -A ', ' -I ', 1)}"],
+              check=False, quiet=True)
+    return True, len(bad)
 
 
 # ============================================================================
@@ -728,10 +844,36 @@ def _awgs_cascade_apply_iptables(exit_subnet: str, subnet_v6: str = "") -> bool:
     try:
         from . import awg_cascade_lb as _lbm
         if _lbm.lb_is_on():
+            # EXTRA_FOREIGN_NETS (порт v6.6.0): в LB решает диспетчер,
+            # каскадное mark-правило extra_foreign снимаем + set убираем
+            # (иначе правилом гнало бы трафик в table 2000 мимо слотов LB)
+            awgs_cascade_extra_foreign_drain()
+            _lbc = _core_module()
+            _lbc._run(["ipset", "destroy", AWGS_EXTRA_FOREIGN_SET],
+                      check=False, quiet=True)
             return _lbm.lb_dispatcher_install()
     except Exception:
         pass
     core = _core_module()
+
+    # EXTRA_FOREIGN_NETS (порт bivlked v6.6.0): наполняет ipset из state
+    # и ставит mark-правило -I ПЕРВЫМ в PREROUTING (выше прямого плеча:
+    # адрес в ru.zone ∩ extra_foreign — побеждает extra_foreign; при
+    # пересечении с awg_b4_direct — тоже extra_foreign, осознанно).
+    # Пустой список — дрен правила + set уничтожен (чистое «фичи нет»).
+    # «OK С ОГОВОРКОЙ»: негодные записи state не попадают в set — они
+    # пойдут по общему списку (зеркало семантики апстрима).
+    _ef_ok, _ef_bad = awgs_cascade_extra_foreign_apply()
+    if not _ef_ok:
+        core.log_to_file(
+            "WARN", "extra_foreign: применить список не удалось "
+                    "(ipset/mark — см. команды выше)")
+    if _ef_bad:
+        core.log_to_file(
+            "WARN",
+            f"extra_foreign: {_ef_bad} записей из state не прошли "
+            f"валидацию (IPv4-CIDR, префикс 8..32) — эти адреса идут по "
+            f"общему списку (OK С ОГОВОРКОЙ)")
 
     # B4-сплит — mark-правило получает исключение direct-плеча
     # (dst ∈ awg_b4_direct НЕ маркируется → main → WAN → b4 → RU-IP)
@@ -1057,6 +1199,14 @@ fi
         from . import awg_cascade_lb as _lbm
         if _lbm.lb_is_on():
             from . import awg_b4_split as _b4s
+            # EXTRA_FOREIGN в LB не применяется (решает диспетчер):
+            # в boot-скрипте — только дрен правила, вдруг осталось от
+            # однотуннельной эпохи
+            _EF_LB_GUARD = (
+                "# EXTRA_FOREIGN_NETS: LB-режим — каскадное правило снято\n"
+                f"while iptables -t mangle -D PREROUTING -i awg0 "
+                f"-m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst "
+                f"-j MARK --set-mark {AWGS_CASCADE_FWMARK} 2>/dev/null; do :; done\n")
             head = f"""#!/bin/bash
 # AWG Cascade routing (LB-ФОРМА — балансировка) — пересоздаёт правила при старте
 # Автоматически сгенерировано chimera/modules/awg_cascade.py
@@ -1067,7 +1217,7 @@ ipset create {AWGS_IPSET_NAME} hash:net family inet hashsize 4096 maxelem 65536 
 if [ -f "{AWGS_RU_ZONE_FILE}" ]; then
     grep -vE '^#|^$|;' "{AWGS_RU_ZONE_FILE}" | sed "s/^/add {AWGS_IPSET_NAME} /" | ipset restore -exist 2>/dev/null || true
 fi
-{_B4_SPLIT_IPSET_BLOCK}{_IPSET_GUARD}"""
+{_EF_LB_GUARD}{_B4_SPLIT_IPSET_BLOCK}{_IPSET_GUARD}"""
             script = (head + _b4s.routing_nft_block()
                       + _lbm.lb_routing_script_text()
                       + '\necho "AWG Cascade routing (LB) started"\n')
@@ -1076,6 +1226,37 @@ fi
             return
     except Exception:
         pass
+
+    # EXTRA_FOREIGN_NETS-блок boot-скрипта (порт v6.6.0): список
+    # вшивается литералом в момент генерации (скрипт самодостаточен,
+    # state на раннем буте не читает — как EXTRA_*_NETS у апстрима).
+    # Изменение списка через меню → перегенерация скрипта (reapply).
+    _ef_entries = awgs_cascade_extra_foreign_load()
+    _ef_valid = [n for n in (awgs_cascade_extra_foreign_parse(e)
+                             for e in _ef_entries) if n]
+    if _ef_valid:
+        _ef_adds = "\n".join(
+            f"ipset add {AWGS_EXTRA_FOREIGN_SET} {n} -exist"
+            for n in _ef_valid)
+        _EXTRA_FOREIGN_BLOCK = f"""
+# 1.7 EXTRA_FOREIGN_NETS (порт bivlked v6.6.0, #440): адреса/сети —
+# через зарубежный выход ВОПРЕКИ РФ-списку (кэши YouTube/Google в сетях
+# РФ-операторов). Set + mark-правило ПЕРВЫМ в PREROUTING (выше прямого
+# плеча RU): адрес в обоих списках — побеждает extra_foreign.
+ipset create {AWGS_EXTRA_FOREIGN_SET} hash:net family inet maxelem 1024 -exist
+ipset flush {AWGS_EXTRA_FOREIGN_SET}
+{_ef_adds}
+while iptables -t mangle -D PREROUTING -i awg0 -m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst -j MARK --set-mark {AWGS_CASCADE_FWMARK} 2>/dev/null; do :; done
+iptables -t mangle -I PREROUTING 1 -i awg0 -m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst -j MARK --set-mark {AWGS_CASCADE_FWMARK}
+
+"""
+    else:
+        _EXTRA_FOREIGN_BLOCK = f"""
+# 1.7 EXTRA_FOREIGN_NETS: список пуст — правило снято, set убран
+while iptables -t mangle -D PREROUTING -i awg0 -m set --match-set {AWGS_EXTRA_FOREIGN_SET} dst -j MARK --set-mark {AWGS_CASCADE_FWMARK} 2>/dev/null; do :; done
+ipset destroy {AWGS_EXTRA_FOREIGN_SET} 2>/dev/null
+
+"""
 
     script = f"""#!/bin/bash
 # AWG Cascade routing — пересоздаёт правила при старте системы
@@ -1090,7 +1271,7 @@ ipset create {AWGS_IPSET_NAME} hash:net family inet hashsize 4096 maxelem 65536 
 if [ -f "{AWGS_RU_ZONE_FILE}" ]; then
     grep -vE '^#|^$|;' "{AWGS_RU_ZONE_FILE}" | sed "s/^/add {AWGS_IPSET_NAME} /" | ipset restore -exist 2>/dev/null || true
 fi
-{_B4_SPLIT_IPSET_BLOCK}{_IPSET_GUARD}# 2. iptables правила (идентичны live-набору _awgs_cascade_apply_iptables)
+{_B4_SPLIT_IPSET_BLOCK}{_IPSET_GUARD}{_EXTRA_FOREIGN_BLOCK}# 2. iptables правила (идентичны live-набору _awgs_cascade_apply_iptables)
 # 2.1 ГЛАВНЫЙ ФИКС: маркируем КЛИЕНТСКИЙ трафик в PREROUTING
 #     (ДО route decision — метка в FORWARD ставилась ПОСЛЕ маршрутизации,
 #     транзит уходил в main → DROP; метка в OUTPUT маркировала серверный
@@ -2169,6 +2350,13 @@ def do_manage_awg_cascade() -> None:
                   "второй туннель: kernel AWG говорит с релеем на localhost, "
                   "релей сеет каждый флоу DNS-датаграммой (белый список DPI). "
                   "Ставится на ОБЕИХ нодах линка awg1.")
+        _ef = awgs_cascade_extra_foreign_load()
+        _box_item("10", f"EXTRA_FOREIGN_NETS: адреса через exit вопреки "
+                 f"РФ-списку {'(' + str(len(_ef)) + ' записей)' if _ef else '(пуст)'}")
+        _box_desc("Кэши YouTube/Google стоят в сетях РФ-операторов: по адресу "
+                  "это Россия → идут напрямую с entry (Google видит RU-IP). "
+                  "Впишите их адреса/сети — пойдут через зарубежный выход, "
+                  "даже если они в ru.zone. Порт bivlked v6.6.0 (#440).")
         _box_item("Q", f"Назад")
         _box_bottom()
         ch = input(f"{CYAN}Выбор:{NC} ").strip().lower()
@@ -2223,8 +2411,158 @@ def do_manage_awg_cascade() -> None:
             # kernel-relay — один туннель + UDP-релей (кейс Виталия, 16к)
             from .awg_kernel_relay import do_manage_awg_kernel_relay
             do_manage_awg_kernel_relay()
+        elif ch == "10":
+            # EXTRA_FOREIGN_NETS — адреса через exit вопреки РФ-списку
+            _awgs_cascade_menu_extra_foreign()
         elif ch in ("q", ""):
             break
+
+
+def _awgs_cascade_menu_extra_foreign() -> None:
+    """Подменю EXTRA_FOREIGN_NETS (порт bivlked v6.6.0, #440).
+
+    Список адресов/сетей, которые обязаны идти через зарубежный выход,
+    даже если они в ru.zone (кэши YouTube/Google в сетях РФ-операторов).
+    Как найти адреса кэшей — conntrack-метод из CASCADE.md апстрима
+    (учёт байт, видео минуту, крупные объёмы сверху) — подсказка в шапке.
+    """
+    core = _core_module()
+    _box_top = core._box_top
+    _box_row = core._box_row
+    _box_item = core._box_item
+    _box_desc = core._box_desc
+    _box_bottom = core._box_bottom
+    info = core.info
+    warn = core.warn
+    CYAN, NC, GREEN, YELLOW, DIM, RED = (core.CYAN, core.NC, core.GREEN,
+                                         core.YELLOW, core.DIM, core.RED)
+
+    state = awgs_state_load()
+    if state.get("cascade_role") != "entry":
+        print()
+        _box_top("EXTRA_FOREIGN_NETS")
+        _box_row()
+        _box_row(f"  {RED}Применим только к entry-ноде каскада{NC} — этот сервер")
+        _box_row(f"  должен принимать клиентов и делить трафик (пункт 1).")
+        _box_bottom()
+        return
+    try:
+        from . import awg_cascade_lb as _lbm
+        _lb_on = _lbm.lb_is_on()
+    except Exception:
+        _lb_on = False
+
+    while True:
+        import os
+        os.system("clear")
+        print()
+        entries = awgs_cascade_extra_foreign_load()
+        _box_top(f"EXTRA_FOREIGN_NETS — через зарубежный выход вопреки РФ-списку")
+        _box_row()
+        _box_row(f"  Кэши YouTube/Google в сетях РФ-операторов по адресу — Россия:")
+        _box_row(f"  без списка идут напрямую с entry (Google видит RU-IP).")
+        _box_row(f"  Адреса кэшей: {DIM}conntrack-учёт байт на awg0 во время видео{NC}")
+        _box_row(f"  {DIM}(net.netfilter.nf_conntrack_acct=1) — крупные объёмы сверху.{NC}")
+        _box_row()
+        if entries:
+            _box_row(f"  {GREEN}Записей: {len(entries)}{NC} (правило активно, set "
+                     f"{AWGS_EXTRA_FOREIGN_SET})")
+            _box_row()
+            # длинные списки — с прокруткой (UI-стандарт: max-h + скролл)
+            shown = entries[:14]
+            for i, e in enumerate(shown, 1):
+                _box_row(f"    {i:2}. {e}")
+            if len(entries) > 14:
+                _box_row(f"    {DIM}… и ещё {len(entries) - 14} (удаление — по номеру){NC}")
+            _box_row()
+        else:
+            _box_row(f"  {DIM}Список пуст — правило не ставится (каскад как был).{NC}")
+            _box_row()
+        if _lb_on:
+            _box_row(f"  {YELLOW}LB-режим активен: список НЕ применяется{NC} — "
+                     f"маршрутизацию решает диспетчер")
+            _box_row(f"  балансировки. Выключите LB (пункт 5), чтобы использовать.")
+            _box_row()
+        _box_item("1", "Добавить адрес/сеть (IPv4; голый IP → /32)")
+        _box_item("2", "Удалить по номеру")
+        _box_item("3", "Очистить список (снять правило)")
+        _box_item("4", "Применить сейчас (live + boot-скрипт)")
+        _box_item("Q", "Назад")
+        _box_bottom()
+        ch = input(f"{CYAN}Выбор:{NC} ").strip().lower()
+
+        if ch == "1":
+            val = core._box_ask("Адрес или сеть (1.2.3.4 или 10.0.0.0/24)")
+            if val:
+                norm = awgs_cascade_extra_foreign_parse(val)
+                if norm is None:
+                    warn(f"'{val}' — не IPv4-адрес/сеть с префиксом 8..32")
+                elif norm in entries:
+                    warn(f"'{norm}' уже в списке")
+                else:
+                    entries.append(norm)
+                    if awgs_cascade_extra_foreign_save(entries):
+                        core.success(f"Добавлено: {norm} (не забыть "
+                                     f"«Применить» — пункт 4)")
+                    else:
+                        warn("Не удалось сохранить state")
+        elif ch == "2":
+            if not entries:
+                warn("Список пуст")
+            else:
+                num = core._box_ask("Номер записи (последние 14 — в списке)")
+                try:
+                    idx = int(num) - 1
+                    if 0 <= idx < len(entries):
+                        removed = entries.pop(idx)
+                        if awgs_cascade_extra_foreign_save(entries):
+                            core.success(f"Удалено: {removed}")
+                        else:
+                            warn("Не удалось сохранить state")
+                    else:
+                        warn("Номер вне списка")
+                except ValueError:
+                    warn("Введите число")
+        elif ch == "3":
+            if entries and core._box_ask("Точно очистить весь список? "
+                                         "[y/N]").lower() in ("y", "yes", "д", "да"):
+                if awgs_cascade_extra_foreign_save([]):
+                    core.success("Список очищен — примените (пункт 4), "
+                                 "чтобы снять правило")
+        elif ch == "4":
+            if _lb_on:
+                warn("LB-режим: список не применяется (см. выше)")
+            else:
+                info("Применение EXTRA_FOREIGN_NETS (live + boot-скрипт)...")
+                if awgs_cascade_extra_foreign_reapply():
+                    core.success("Применено: ipset + mark-правило + "
+                                 "awg-routing.sh перегенерирован")
+                else:
+                    warn("Не применилось (см. выше)")
+        elif ch in ("q", ""):
+            break
+
+
+def awgs_cascade_extra_foreign_reapply() -> bool:
+    """Live-применение списка extra_foreign + перегенерация boot-скрипта.
+
+    Канон awgs_cascade_set_exit_all: state → apply_iptables (внутри —
+    extra_foreign_apply: set + mark-правило) → create_routing_script
+    (вшивает список литералом) → restart awg-cascade-routing.
+    """
+    core = _core_module()
+    state = awgs_state_load()
+    if state.get("cascade_role") != "entry":
+        return False
+    from .awg_net_common import awg_v6_ula_from_subnet
+    subnet = state.get("cascade_subnet") or AWGS_DEFAULT_SUBNET
+    v6 = (awg_v6_ula_from_subnet(subnet)
+          if state.get("allow_ipv6_tunnel") else "")
+    _awgs_cascade_apply_iptables(subnet, subnet_v6=v6)
+    _awgs_cascade_create_routing_script(subnet, subnet_v6=v6)
+    core._run(["systemctl", "restart", "awg-cascade-routing"],
+              check=False, quiet=True)
+    return True
 
 
 def _awgs_cascade_prompt_exit_version() -> str:
