@@ -398,6 +398,30 @@ def awgs_state_peer_update(name: str, **fields) -> bool:
     return False
 
 
+def awgs_state_peer_rename(old: str, new: str) -> bool:
+    """Переименовывает пира в state (порт bivlked v6.5.0).
+
+    Отдельный хелпер (не peer_update): поле name коллидирует с
+    позиционным аргументом. Отказ, если пира нет или имя new занято
+    (гонка между проверкой вызывающего и записью — вторая проверка
+    здесь, у единственной точки записи)."""
+    state = awgs_state_load()
+    peers = state.get("peers", [])
+    found = False
+    for p in peers:
+        if p.get("name") == new:
+            return False   # имя занято (в т.ч. самим old при old==new)
+    for p in peers:
+        if p.get("name") == old:
+            p["name"] = new
+            found = True
+            break
+    if not found:
+        return False
+    state["peers"] = peers
+    return awgs_state_save(state)
+
+
 def awgs_state_ensure_peer_owner_field() -> None:
     """
     Миграция: гарантирует что у каждого пира есть поле owner_email.

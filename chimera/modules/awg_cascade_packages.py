@@ -73,11 +73,20 @@ def _post_install_ru_zone(src: Path, install_dests: list[Path]) -> bool:
     Шаги:
       1. mkdir install_dest (parents=True, exist_ok=True).
       2. shutil.copy2(src → install_dest/ru.zone).
-      3. Sanity check: lines_count > 100 (защита от усечённых загрузок).
+      3. Sanity check (порт bivlked v6.3.11 — гвард /8):
+         • lines_count > 100 (защита от усечённых загрузок)
+         • каждая непустая строка без '#' — IPv4-CIDR с октетами
+           0-255 и префиксом 8-32; сеть короче /8 (например
+           0.0.0.0/1) закрывала бы клиентам почти весь интернет,
+           и такой список НЕ принимается ни из одного источника
+           (как в upstream list_ok/strict: в настоящих списках
+           самая короткая сеть /13)
+      4. dest — результат; его маску не сбиваем (ACL не трогаем: dest
+         в /etc, не в расшариваемом каталоге).
 
     Возвращает True если скопировано и sanity check прошёл. False если
-    файл слишком маленький или копирование упало — даёт fetch_package
-    шанс попробовать следующее зеркало.
+    файл слишком маленький, содержащий негодную строку, или копирование
+    упало — даёт fetch_package шанс попробовать следующее зеркало.
     """
     if not install_dests:
         return False
@@ -87,15 +96,37 @@ def _post_install_ru_zone(src: Path, install_dests: list[Path]) -> bool:
 
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
+
+        # ГАРД /8 (порт bivlked v6.3.11): валидируем ДО копирования —
+        # битый список не должен попадать в рабочий ru.zone даже на
+        # время (boot-скрипт и cron читают его без повторной валидации).
+        import re
+        cidr_re = re.compile(
+            r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$")
+        lines = [ln.strip() for ln in src.read_text(errors="replace")
+                 .splitlines()]
+        n_valid = 0
+        for ln in lines:
+            if not ln or ln.startswith("#") or ln.startswith(";"):
+                continue
+            m = cidr_re.match(ln)
+            if (not m
+                    or any(int(m.group(i)) > 255 for i in (1, 2, 3, 4))
+                    or not 8 <= int(m.group(5)) <= 32):
+                return False  # негодная строка — список целиком негоден
+            n_valid += 1
+        if n_valid <= 100:
+            # Усечённая загрузка или HTML-страница — отказываемся
+            return False
+
         shutil.copy2(str(src), str(dest))
 
-        # Sanity check: lines_count > 100
+        # Read-back: файл на месте и не пустой
         try:
             lines_count = sum(1 for _ in dest.open())
         except Exception:
             return False
         if lines_count <= 100:
-            # Усечённая загрузка или HTML-страница — отказываемся
             return False
 
         return True

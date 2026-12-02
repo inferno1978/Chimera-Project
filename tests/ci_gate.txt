@@ -1,3 +1,19 @@
+# v33: +107 тестов (+5 модулей) — fix(awg): синк-волна апстрима
+# bivlked/amneziawg-installer v6.3.10–v6.6.0 (AWGS_UPSTREAM_SYNCED_TAG
+# v6.3.9→v6.6.0). НОВЫЕ модули: test_awg_block_ru (+37, порт
+# manage block-ru: /8-гард, ipverse-источник, кэш с source-строкой,
+# rc=3-модель, Docker-aware судейство), test_awg_peer_v660_wave (+31,
+# rename in-place / expiry set-extend-clear / гонки remove+крон /
+# кап 1..999999 / >15-симв предупреждение), test_awg_cascade_extra_foreign
+# (+19, EXTRA_FOREIGN_NETS: parse/apply/swap/LB-дрен/boot-скрипт-блок/
+# reapply), test_awg_qr_acl_v660 (+13, ACL-маска v6.4.1 + read-back
+# бэкапа v6.3.13), test_awg_sb_hint (+10, Secure-Boot-подсказка modprobe).
+# Расширены: test_upstream_awg_sync 19→24 (v-префикс тегов против
+# заголовков ченджлога + FILE_TARGETS EN/.github), test_wave5_mirrors
+# 51→52 (ipverse вторым источником, 9 зеркал). Смежные чанками зелёные
+# без правок: test_awg_expires 41, test_awg_peers 28, test_awg_qr 24,
+# test_awg_backup 23, test_awg_standalone 24, cascade/lb/multiexit/31
+# 228, tests_index FRESH после регена.
 # v32: +12 тестов (feat(telemt): порт волны MTProxyL v1.8.10–v1.8.12 —
 # Zapret2 v3-фиксы в telemt_zapret2.py: v3_other_fragment, iOS-режим
 # bypass, conntrack-modprobe ДО sysctl acct (v3 fail-fast),
@@ -336,10 +352,12 @@ tests.test_all_specs_real_fetch_package
 tests.test_as_direct
 tests.test_asn_cache
 tests.test_autoban
+tests.test_awg_block_ru
 tests.test_awg_apply
 tests.test_awg_b4_split
 tests.test_awg_backup
 tests.test_awg_cascade
+tests.test_awg_cascade_extra_foreign
 tests.test_awg_cascade_31
 tests.test_awg_cascade_lb
 tests.test_awg_cascade_multiexit
@@ -355,16 +373,19 @@ tests.test_awg_ipv6_dualstack
 tests.test_awg_kernel_relay
 tests.test_awg_link_probe
 tests.test_awg_net_common
+tests.test_awg_peer_v660_wave
 tests.test_awg_peers
 tests.test_awg_presets
 tests.test_awg_presets_31
 tests.test_awg_protocol_31
 tests.test_awg_qr
+tests.test_awg_qr_acl_v660
 tests.test_awg_qr_31
 tests.test_awg_rest_api
 tests.test_awg_split_direction
 tests.test_awg_standalone
 tests.test_awg_standalone_31
+tests.test_awg_sb_hint
 tests.test_awg_state
 tests.test_awg_state_race
 tests.test_awg_state_stub_guard

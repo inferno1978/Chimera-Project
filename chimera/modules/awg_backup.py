@@ -36,6 +36,11 @@ def awgs_backup_create(label: str = "") -> Path | None:
       • /etc/amnezia/amneziawg/awg0.conf
       • /var/lib/xray-installer/awg_standalone_state.json
       • /root/awg/keys/ (все клиентские конфиги)
+
+    Порт bivlked v6.3.13: read-back проверка архива (tar обязан
+    читаться и быть непустым), путь архива не перезатирается
+    (суффиксы -2..-6), default-ACL каталога backups/ сохраняется
+    на архиве (маска не сбрасывается chmod'ом 600).
     """
     core = _core_module()
     info = core.info
@@ -81,6 +86,22 @@ def awgs_backup_create(label: str = "") -> Path | None:
     suffix = f"-{label}" if label else ""
     backup_path = AWGS_BACKUP_DIR / f"awg-standalone-{ts}{suffix}.tar.gz"
 
+    # Порт bivlked v6.3.13 (#256): путь архива НЕ перезатирается. Прежний
+    # код делал tmp.replace(backup_path) поверх существующего файла —
+    # повторный запуск в ту же секунду (или совпавший label) молча
+    # затирал готовый архив. Суффиксы -2..-5; все заняты — отказ
+    # (файлы не трогаем, как upstream: «файл, уже лежавший на пути
+    # архива, не перезаписывается»).
+    _tries = 0
+    while backup_path.exists() and _tries < 5:
+        _tries += 1
+        backup_path = AWGS_BACKUP_DIR / \
+            f"awg-standalone-{ts}{suffix}-{_tries + 1}.tar.gz"
+    if backup_path.exists():
+        warn(f"Путь архива занят ({backup_path} и -2..-6) — backup отменён, "
+             f"существующие файлы не тронуты")
+        return None
+
     info(f"Создание backup: {backup_path}")
 
     try:
@@ -113,6 +134,17 @@ def awgs_backup_create(label: str = "") -> Path | None:
             # Atomic move
             tmp_path.replace(backup_path)
             backup_path.chmod(0o600)
+            # Порт bivlked v6.3.13: read-back — архив обязан читаться и
+            # иметь содержимое; «недописанный» архив от обрыва tar — не
+            # backup (проверка кода tar + чтение назад, как upstream).
+            with tarfile.open(backup_path, "r:gz") as _verify:
+                if not _verify.getmembers():
+                    raise RuntimeError("архив пуст после read-back")
+            # Порт bivlked v6.3.13 (#256): default ACL на backups/ —
+            # chmod 600 снял маску; вернуть из default-маски каталога,
+            # чтобы бот-читатель видел архив (без ACL — как было, 600).
+            from .awg_qr import awgs_qr_acl_mask_restore
+            awgs_qr_acl_mask_restore(backup_path)
         finally:
             tmp_path.unlink(missing_ok=True)
 

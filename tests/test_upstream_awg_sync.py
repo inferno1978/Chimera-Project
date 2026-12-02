@@ -101,6 +101,27 @@ class TestExtractChangelogSections(unittest.TestCase):
         self.assertIn("v6.3.9", got["6.3.9"])
         self.assertNotIn("6.3.8", got)
 
+    def test_v_prefix_tags_match_unprefixed_headers(self):
+        # ФИКС волны v6.6.0: теги с 'v' (как git ls-remote) против
+        # заголовков '## [6.6.0]' без префикса — раньше пустой отчёт
+        got = _SYNC.extract_changelog_sections(
+            self._FIXTURE, ["v6.4.0", "v6.3.9"])
+        self.assertEqual(sorted(got), ["v6.3.9", "v6.4.0"])
+        self.assertIn("Фикс раз.", got["v6.4.0"])
+
+    def test_v_prefixed_headers_also_matched(self):
+        # симметрия: запрос БЕЗ префикса против заголовка с 'v'
+        fixture = ("## [v7.0.0] - 2027-01-01\n\nСедьмая.\n\n"
+                   "## [v6.6.0]\nШестая.\n")
+        got = _SYNC.extract_changelog_sections(fixture, ["7.0.0"])
+        self.assertIn("Седьмая.", got["7.0.0"])
+
+    def test_mixed_prefixes_no_false_match(self):
+        # '6.4.0' и 'v6.4.0' — одна версия; '6.4.10' не матчится в '6.4.1'
+        got = _SYNC.extract_changelog_sections(
+            self._FIXTURE, ["v6.4.10"])
+        self.assertEqual(got, {})
+
     def test_missing_version_absent(self):
         got = _SYNC.extract_changelog_sections(self._FIXTURE, ["9.9.9"])
         self.assertEqual(got, {})
@@ -130,6 +151,25 @@ class TestClassifyPath(unittest.TestCase):
                   "signing/k.txt", "tests/t.sh", "KEYS.txt", "logo.jpg"):
             verdict, _ = _SYNC.classify_path(f)
             self.assertEqual(verdict, "ignore", msg=f)
+
+    def test_en_localization_ignored(self):
+        # EN-локализация апстрима (волна v6.3.10–v6.6.0) — не переносить
+        for f in ("awg_common_en.sh", "install_amneziawg_en.sh",
+                  "manage_amneziawg_en.sh"):
+            verdict, _ = _SYNC.classify_path(f)
+            self.assertEqual(verdict, "ignore", msg=f)
+        verdict, _ = _SYNC.classify_path("CHANGELOG.en.md")
+        self.assertEqual(verdict, "info")
+
+    def test_github_workflows_ignored(self):
+        verdict, _ = _SYNC.classify_path(".github/workflows/release.yml")
+        self.assertEqual(verdict, "ignore")
+        verdict, _ = _SYNC.classify_path(".github/workflows/test.yml")
+        self.assertEqual(verdict, "ignore")
+
+    def test_docs_clients_matrix_ignored(self):
+        verdict, _ = _SYNC.classify_path("docs/clients-matrix.json")
+        self.assertEqual(verdict, "ignore")
 
     def test_unknown_file_is_port_with_note(self):
         verdict, target = _SYNC.classify_path("brand_new_module.go")

@@ -43,6 +43,11 @@ def awgs_expires_parse(duration_str: str) -> Optional[timedelta]:
     Парсит строку duration в timedelta.
     Поддерживаемые форматы: 1h, 12h, 1d, 7d, 30d, 4w, 1mo, 5m, 600s
     Возвращает None если строка невалидна.
+
+    Кап 1..999999 (порт bivlked v6.4.0): восьмеричная ловушка '010d' и
+    64-битный wrap в Python не существуют — int() произвольной точности;
+    кап остаётся защитой от опечаток вида 99999999d и upper-bound
+    совместно с апстримом (дальше — месяцы, их и пишут как 24mo).
     """
     if not duration_str:
         return None
@@ -51,6 +56,8 @@ def awgs_expires_parse(duration_str: str) -> Optional[timedelta]:
         return None
     try:
         n = int(m.group(1))
+        if not (1 <= n <= 999999):
+            return None
         unit = m.group(2).lower()
         delta = _DURATION_UNITS.get(unit)
         if delta is None:
@@ -153,15 +160,41 @@ def awgs_expires_check() -> int:
 
     core.log_to_file("INFO", f"awgs_expires_check: истекло {len(expired)} пир(ов)")
 
-    # Удаляем каждого
+    # Удаляем каждого.
+    #
+    # ПОРТ bivlked v6.4.0 (двойной фикс):
+    #   (а) ЛАТЕНТНЫЙ БАГ, найденный при порте: вызов шёл с save_state=False
+    #       — awg_peer_remove пропускал удаление из state, истёкший пир
+    #       ОСТАВАЛСЯ в state и в awg0.conf навсегда, а крон каждые 5 минут
+    #       повторно «удалял» его (unlink файлов + rebuild без эффекта).
+    #       Теперь save_state=True (дефолт) — реальное удаление.
+    #   (б) ГАРД гонки (зеркало апстрима «крон сверяет метку ещё раз перед
+    #       удалением»): между снимком списка и удалением конкурентный
+    #       expiry-extend (REST/TUI) мог продлить клиента — сверяем СВЕЖИЙ
+    #       state: имя на месте, метка НЕ ИЗМЕНИЛАСЬ, срок всё ещё истёк.
+    #       Продление в эту секунду не теряется.
+    removed = 0
     for peer in expired:
         name = peer.get("name", "?")
+        from .awg_state import awgs_state_peer_find
+        fresh = awgs_state_peer_find(name)
+        if fresh is None:
+            # уже убран другим путём (REST remove) — не считаем
+            continue
+        if (fresh.get("expires_at", "") != peer.get("expires_at", "")
+                or not awgs_expires_is_expired(
+                    fresh.get("expires_at", ""))):
+            core.log_to_file(
+                "INFO",
+                f"awgs_expires_check: '{name}' продлён после снимка — пропуск")
+            continue
         core.log_to_file("INFO", f"awgs_expires_check: удаляю пира '{name}'")
         # Делегируем в awg_peers для корректного удаления + syncconf
         try:
             from .awg_peers import awg_peer_remove
-            awg_peer_remove(name, apply=True, save_state=False)
+            if awg_peer_remove(name, apply=True):
+                removed += 1
         except Exception as e:
             core.log_to_file("ERROR", f"awgs_expires_check remove {name}: {e}")
 
-    return len(expired)
+    return removed

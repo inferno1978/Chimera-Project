@@ -42,18 +42,29 @@ def _setup_core_in_sysmodules():
 #  awg_cascade_mirrors — ru.zone
 # ============================================================================
 class TestAwgCascadeMirrors(unittest.TestCase):
-    """awg_cascade_mirrors — 5 зеркал для ru.zone (ipdeny + raw + 3 proxy)."""
+    """awg_cascade_mirrors — 9 зеркал ru.zone (порт bivlked v6.3.11:
+    ipdeny + ipverse + 3 прокси + raw-снимок + 3 прокси)."""
 
     def setUp(self):
         _setup_core_in_sysmodules()
 
-    def test_returns_5_urls(self):
+    def test_returns_9_urls(self):
         from chimera.modules.awg_cascade_mirrors import (
             get_ru_zone_mirrors, RU_ZONE_MIRRORS_COUNT,
         )
         urls = get_ru_zone_mirrors()
-        self.assertEqual(len(urls), 5)
-        self.assertEqual(RU_ZONE_MIRRORS_COUNT, 5)
+        self.assertEqual(len(urls), 9)
+        self.assertEqual(RU_ZONE_MIRRORS_COUNT, 9)
+
+    def test_ipverse_second_source(self):
+        # Порт bivlked v6.3.11: ipverse — ВТОРОЙ источник (живой список),
+        # стоит ДО статического снимка bivlked
+        from chimera.modules.awg_cascade_mirrors import get_ru_zone_mirrors
+        urls = get_ru_zone_mirrors()
+        self.assertIn("ipverse/country-ip-blocks", urls[1])
+        snap_idx = next(i for i, u in enumerate(urls)
+                        if "bivlked" in u)
+        self.assertLess(1, snap_idx)
 
     def test_all_urls_are_https(self):
         from chimera.modules.awg_cascade_mirrors import get_ru_zone_mirrors
@@ -105,14 +116,17 @@ class TestRuZoneFallbackUpstreamTag(unittest.TestCase):
             "https://raw.githubusercontent.com/bivlked/amneziawg-installer/"))
         self.assertTrue(AWGS_RU_ZONE_FALLBACK_GH.endswith("/cascade/ru.zone"))
 
-    def test_fallback_is_second_mirror(self):
+    def test_fallback_is_third_group(self):
+        # Порт v6.3.11: между ipdeny и снимком появился ipverse — снимок
+        # теперь идёт ВТОРОЙ ГРУППОЙ (после ipverse+прокси)
         from chimera.modules.awg_cascade_mirrors import get_ru_zone_mirrors
         urls = get_ru_zone_mirrors()
         self.assertIn(
             "bivlked/amneziawg-installer/v6.2.2/cascade/ru.zone",
-            urls[1])
-        # прокси оборачивают полный raw-URL с тем же тегом
-        for proxy_url in urls[2:]:
+            urls[5])
+        # прокси-группа снимка (после ipverse-группы) оборачивает
+        # полный raw-URL с тем же тегом
+        for proxy_url in urls[6:]:
             self.assertIn("v6.2.2", proxy_url)
 
 
