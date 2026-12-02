@@ -263,7 +263,7 @@
 | `telemt_pq_check.py` | PQ/SNI-маркер-чекер (порт proxy_checker.py из MTPROTO_FIX_By_MEKO): X25519MLKEM768-проба + маркер по Temp Key, tg://ссылки с ee-secret SNI, вердикты ok/no_pq/danger/partial, тротлинг 1.3 с против syn-limiter |
 | `telemt_geoip_bypass.py` | GEOIP-обход SYN-лимита (порт data/rules.sh MEKO): xt_geoip `! --src-cc RU,CN,IR…` → INPUT 1 ACCEPT, xtables-addons + база GeoLite2 + cron.daily, кастомный список стран |
 | `telemt_caddy_pq.py` | Caddy PQ-заглушка SelfSteal (порт proxys/caddy_pq.sh MEKO): Caddy 2.10+ из официального репо с верификацией PQ, LE-серт + копии 0640 + хук продления, атомарный Caddyfile с защитой чужого конфига |
-| `telemt_zapret2.py` | Zapret2 MTProto-fix v4 (порт zapret2_fix.sh MEKO + механика MTProxyL): nfqws2 bol-van v1.0.7, профили v1 lets_resend/v2 window/v3 paws (lua-шаблоны дословно), NFQUEUE-менеджмент, nft-таблица, tcp_tw_reuse, exclude-лист, wscale-проверка |
+| `telemt_zapret2.py` | Zapret2 MTProto-fix v4 (порт zapret2_fix.sh MEKO + механика MTProxyL): nfqws2 bol-van v1.0.7, профили v1 lets_resend/v2 window/v3 paws (lua-шаблоны дословно), NFQUEUE-менеджмент, nft-таблица, tcp_tw_reuse, exclude-лист, wscale-проверка; волна MTProxyL v1.8.10–v1.8.12 (v3: iOS bypass, v3_other_fragment, conntrack-modprobe, V3_RULES_REV=4) |
 | `telemt_fallback.py` | Fallback телеметрии (Middle Proxy → Direct Mode, гибрид ME) — **НЕ путать** с nginx-fallback для маскировки (тот в `mtproto.py:_setup_own_site`) |
 | `telemt_self_route.py` | Self-route телеметрии |
 | `telemt_warp_route.py` | WARP-route телеметрии + MTProto-проба в watchdog (раз в 10 мин, WARN при падении <5/5 ДЦ) |

@@ -1,3 +1,17 @@
+# v32: +12 тестов (feat(telemt): порт волны MTProxyL v1.8.10–v1.8.12 —
+# Zapret2 v3-фиксы в telemt_zapret2.py: v3_other_fragment, iOS-режим
+# bypass, conntrack-modprobe ДО sysctl acct (v3 fail-fast),
+# port-specific invalid-drop, V3_RULES_REV=4 + rules_stale-
+# автоперегенерация, Lua-транзакционность paws;
+# TELEMT_MTPROXYL_SYNCED_TAG v1.8.9→v1.8.12). test_telemt_zapret2
+# 51→63 (TestV3Wave); смежные чанками зелёные: test_mtproto 179,
+# telemt engine/expert/ipblock/runtime/dc_watch/shaping 167,
+# caddy_pq/pq_check/syn_limiter/panel/ios_fix 175, fallback/mirrors/
+# download/mss_selector/nginx_fallback 158, tests_index+box_renderer
+# 58; tests_index.py --check FRESH; upstream_telemt_sync.py живой
+# прогон EXIT=0 (оба апстрима синкаются). test_telemt_geoip_bypass —
+# OOM-килл СРЕДЫ: воспроизведён на чистом HEAD (git stash), как в v30;
+# модуль волной не тронут.
 # v31: +2 модуля (+11 тестов) — fix(chain): DNS-пин exit-доменов в
 # dns.hosts entry-конфига (test_chain_dns_pin, +6) + транзакционный
 # port knocking (test_port_knocking_atomic, +5). Инцидент каскада
