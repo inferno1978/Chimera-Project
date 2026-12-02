@@ -390,5 +390,227 @@ class TestStatusLine(unittest.TestCase):
             line = ex.expert_status_line()
             self.assertIn("оверрайдов нет", ex._plain(line))
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Пагинация + переключатели (инцидент 03.12.2026: «как перейти на следующую
+#  страницу?» / «не понятно, как задаются параметры»)
+# ══════════════════════════════════════════════════════════════════════════════
+class TestPaginate(unittest.TestCase):
+    """box_renderer.paginate — единая арифметика страниц TUI-меню."""
+
+    def _pg(self, *a):
+        from chimera.modules.box_renderer import paginate
+        return paginate(*a)
+
+    def test_basic_slice(self):
+        # 67 параметров (general) на страницах по 24 → 3 страницы
+        self.assertEqual(self._pg(67, 0, 24), (0, 24, 3))
+        self.assertEqual(self._pg(67, 1, 24), (24, 48, 3))
+        self.assertEqual(self._pg(67, 2, 24), (48, 67, 3))
+
+    def test_short_list_single_page(self):
+        self.assertEqual(self._pg(10, 0, 24), (0, 10, 1))
+        self.assertEqual(self._pg(24, 0, 24), (0, 24, 1))
+        self.assertEqual(self._pg(25, 0, 24), (0, 24, 2))
+
+    def test_page_clamped(self):
+        # страница за пределами зажимается к последней (список укоротился)
+        self.assertEqual(self._pg(30, 9, 24), (24, 30, 2))
+        self.assertEqual(self._pg(30, -5, 24), (0, 24, 2))
+
+    def test_empty_list_one_page(self):
+        # пустой список → одна «пустая» страница, не «страница 1/0»
+        self.assertEqual(self._pg(0, 0, 24), (0, 0, 1))
+
+    def test_bad_per_page(self):
+        self.assertEqual(self._pg(10, 0, 0), (0, 10, 1))
+        self.assertEqual(self._pg(10, 2, -3), (0, 10, 1))
+
+
+class TestChoiceOptions(unittest.TestCase):
+    """_choice_options: закрытое множество значений → выбор без клавиатуры."""
+
+    def _opts(self, sec, key):
+        from chimera.modules.telemt_expert import _choice_options, expert_find
+        return _choice_options(expert_find(sec, key))
+
+    def test_bool_entry(self):
+        opts = self._opts("general", "fast_mode")
+        self.assertEqual(opts, [("true", "Включить"), ("false", "Выключить")])
+
+    def test_enum_entry(self):
+        opts = self._opts("censorship", "unknown_sni_action")
+        vals = [v for v, _ in opts]
+        self.assertEqual(vals, ["drop", "mask", "accept", "reject_handshake"])
+
+    def test_enum_by_validator_only(self):
+        # network.prefer: тип u8, валидатор enum:4,6 — тоже закрытое множество
+        opts = self._opts("network", "prefer")
+        self.assertEqual([v for v, _ in opts], ["4", "6"])
+
+    def test_synlimit_entry(self):
+        opts = self._opts("server.listeners", "synlimit")
+        self.assertEqual([v for v, _ in opts], ["false", "iptables", "nftables"])
+        self.assertEqual(opts[0][1], "Выключить")
+
+    def test_free_form_returns_none(self):
+        self.assertIsNone(self._opts("general", "proxy_secret_path"))   # путь
+        self.assertIsNone(self._opts("general", "proxy_secret_url"))    # url
+        self.assertIsNone(self._opts("general", "ad_tag"))              # custom:ad_tag
+        self.assertIsNone(self._opts("censorship", "tls_domains"))      # список
+
+    def test_none_entry_returns_none(self):
+        from chimera.modules.telemt_expert import _choice_options
+        self.assertIsNone(_choice_options(None))
+
+    def test_catalog_closed_set_coverage(self):
+        # все bool/enum/synlimit параметры каталога получают переключатели
+        from chimera.modules.telemt_expert import CATALOG, _choice_options
+        closed = sum(1 for e in CATALOG if _choice_options(e) is not None)
+        n_bool = sum(1 for e in CATALOG if e[2] == "bool")
+        n_enum = sum(1 for e in CATALOG if e[5].startswith("enum:"))
+        self.assertEqual(closed, n_bool + n_enum + 1)  # +1 synlimit
+
+
+class TestBoolState(unittest.TestCase):
+    """_bool_state: true/false → вкл/выкл (человекочитаемое состояние)."""
+
+    def test_mapping(self):
+        from chimera.modules.telemt_expert import _bool_state
+        self.assertEqual(_bool_state("true"), "вкл")
+        self.assertEqual(_bool_state("False"), "выкл")
+        self.assertEqual(_bool_state(" true "), "вкл")
+
+    def test_garbage_visible_as_is(self):
+        from chimera.modules.telemt_expert import _bool_state
+        self.assertEqual(_bool_state("maybe"), "maybe")
+        self.assertEqual(_bool_state(""), "")
+
+
+class TestSectionMenuFlow(unittest.TestCase):
+    """Сквозной прогон _menu_section/_edit_param на моках ввода:
+    пагинация [+] / [-], выбор параметра номером, переключатель bool,
+    enum-выбор номером, сброс оверрайда [X], удаление по номеру [D]."""
+
+    def setUp(self):
+        import io
+        import contextlib
+        self._tmp = Path(tempfile.mkdtemp())
+        self._cfg = self._tmp / "telemt.toml"
+        self._cfg.write_text("[general]\nfast_mode = true\n")
+        self._p = [
+            patch("chimera.modules.telemt_expert.OVERRIDES_FILE",
+                  self._tmp / "expert.conf"),
+            patch("chimera.modules.telemt_expert.CONFIG_FILE", self._cfg),
+            patch("os.system", lambda *a, **k: 0),
+            patch("builtins.input", lambda *a, **k: ""),
+        ]
+        for p in self._p:
+            p.start()
+        self._stdout = io.StringIO()
+        self._ctx = contextlib.redirect_stdout(self._stdout)
+        self._ctx.__enter__()
+
+    def tearDown(self):
+        self._ctx.__exit__(None, None, None)
+        for p in self._p:
+            p.stop()
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _drive(self, answers: list):
+        """Прогнать _menu_section('general') со сценарными ответами proto_ask."""
+        from chimera.modules import telemt_expert as ex
+        it = iter(answers)
+
+        def fake_ask(prompt, default="", c=False):
+            return next(it)
+
+        with patch.object(ex, "proto_ask", side_effect=fake_ask):
+            ex._menu_section("general")
+        return self._stdout.getvalue()
+
+    def _drive_edit(self, key, answers):
+        from chimera.modules import telemt_expert as ex
+        it = iter(answers)
+
+        def fake_ask(prompt, default="", c=False):
+            return next(it)
+
+        with patch.object(ex, "proto_ask", side_effect=fake_ask):
+            ex._edit_param("general", key)
+        return self._stdout.getvalue()
+
+    def test_bool_toggle_saves_override(self):
+        from chimera.modules import telemt_expert as ex
+        out = self._drive(["1", "1", "0"])   # №1 config_strict → Включить → выход
+        self.assertIn("Включить", out)
+        self.assertIn("ВЫКЛЮЧЕН", out)       # текущее состояние (def false)
+        self.assertEqual(ex.expert_override_value("general", "config_strict"),
+                         "true")
+
+    def test_bool_toggle_off(self):
+        from chimera.modules import telemt_expert as ex
+        self._drive(["3", "2", "0"])          # №3 fast_mode → Выключить
+        self.assertEqual(ex.expert_override_value("general", "fast_mode"),
+                         "false")
+
+    def test_pagination_reaches_all_pages(self):
+        out = self._drive(["+", "+", "-", "0"])   # 1→2→3→2→выход
+        self.assertIn("страница 1/3", out)
+        self.assertIn("страница 2/3", out)
+        self.assertIn("страница 3/3", out)
+        self.assertIn("… и ещё 43", out)          # 67 - 24 на первой странице
+
+    def test_number_past_page_ignored(self):
+        # «25» за пределами страницы (24 строки) игнорируется, меню живо
+        out = self._drive(["25", "0"])
+        self.assertIn("страница 1/3", out)
+
+    def test_delete_override_by_number(self):
+        from chimera.modules import telemt_expert as ex
+        ex.expert_override_save("general", "fast_mode", "false")
+        out = self._drive(["d", "3", "0"])   # [D] → №3 fast_mode → выход
+        self.assertIn("удалён", out)
+        self.assertIsNone(ex.expert_override_value("general", "fast_mode"))
+
+    def test_delete_override_wrong_number_warns(self):
+        from chimera.modules import telemt_expert as ex
+        ex.expert_override_save("general", "fast_mode", "false")
+        out = self._drive(["d", "2", "0"])   # №2 prefer_ipv6 — без оверрайда
+        self.assertIn("нет оверрайда", out)
+        self.assertEqual(ex.expert_override_value("general", "fast_mode"),
+                         "false")
+
+    def test_edit_param_reset_via_x(self):
+        from chimera.modules import telemt_expert as ex
+        ex.expert_override_save("general", "fast_mode", "false")
+        out = self._drive_edit("fast_mode", ["x"])
+        self.assertIn("удалён", out)
+        self.assertIsNone(ex.expert_override_value("general", "fast_mode"))
+
+    def test_edit_param_enum_choice_by_number(self):
+        from chimera.modules import telemt_expert as ex
+        out = self._drive_edit("log_level", ["2"])   # enum → verbose
+        self.assertIn("verbose", out)
+        self.assertEqual(ex.expert_override_value("general", "log_level"),
+                         "verbose")
+
+    def test_edit_param_free_input_still_validates(self):
+        from chimera.modules import telemt_expert as ex
+        # proxy_secret_url — свободный ввод; мусор отклоняется валидатором url
+        out = self._drive_edit("proxy_secret_url", ["ftp://x"])
+        self.assertIn("отклонено", out)
+        self.assertIsNone(ex.expert_override_value("general", "proxy_secret_url"))
+        # вторым заходом — корректный URL сохраняется
+        out = self._drive_edit("proxy_secret_url", ["https://ok.example"])
+        self.assertEqual(ex.expert_override_value("general", "proxy_secret_url"),
+                         "https://ok.example")
+
+    def test_cancel_does_not_save(self):
+        from chimera.modules import telemt_expert as ex
+        self._drive(["1", "0", "0"])   # выбрал №1, отмена, выход
+        self.assertIsNone(ex.expert_override_value("general", "config_strict"))
+
 if __name__ == "__main__":
     unittest.main()

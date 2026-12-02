@@ -239,6 +239,25 @@ def _box_narrow(s: str) -> str:
     return s.translate(_BOX_NARROW_TABLE)
 
 
+def paginate(total: int, page: int, per_page: int) -> tuple:
+    """Срез страницы списка длиной total → (start, end, total_pages).
+
+    Единая арифметика постраничной навигации для TUI-меню (клавиши
+    [+] / [-]): страница 0-based, вход за границы зажимается
+    (список мог укоротиться между перерисовками), per_page >= 1.
+    Пустой список → (0, 0, 1): одна «пустая» страница, чтобы меню
+    не показывало «страница 1/0».
+    """
+    if per_page < 1:
+        # вырожденный размер страницы — «без пагинации»: всё на одной
+        per_page = max(1, max(0, total))
+    total_pages = max(1, (max(0, total) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    end = min(start + per_page, max(0, total))
+    return start, end, total_pages
+
+
 def _box_line_top() -> None:
     """Верхняя граница: ╔════╗"""
     print(f"{CYAN}╔{'═' * _BOX_W}╗{NC}")

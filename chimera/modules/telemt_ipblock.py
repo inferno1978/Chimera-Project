@@ -307,6 +307,7 @@ def ipblock_menu() -> None:
         BOLD as _BOLD, NC as _NC,
     )
     from chimera.modules.proto_common import ProtoCancelled, proto_ask
+    from chimera.modules.box_renderer import paginate
     _Cancelled = ProtoCancelled
 
     def _pause():
@@ -315,6 +316,8 @@ def ipblock_menu() -> None:
         except EOFError:
             print()
 
+    _PAGE = 18  # записей на странице (пагинация 03.12.2026)
+    page = 0
     while True:
         import os as _os
         _os.system("clear")
@@ -335,18 +338,28 @@ def ipblock_menu() -> None:
             _box_row(f"  Отбито:       v4 {h['v4'][0]} пак. {h['v4'][1]} б / "
                      f"v6 {h['v6'][0]} пак. {h['v6'][1]} б")
         _box_row()
+        start, end, total_pages = paginate(len(cfg["entries"]), page, _PAGE)
+        page = start // _PAGE
+        page_entries = cfg["entries"][start:end]
         if cfg["entries"]:
-            _box_row(f"  {_DIM}{'адрес':<20} комментарий{_NC}")
-            for e in cfg["entries"][:18]:
+            pg_s = f"  •  страница {page + 1}/{total_pages}" if total_pages > 1 else ""
+            _box_row(f"  {_DIM}{'№':<4}{'адрес':<21} комментарий{pg_s}{_NC}")
+            for i, e in enumerate(page_entries, start=1):
                 cmt = e.get("comment") or "—"
-                _box_row(f"  {e['value']:<20} {_DIM}{cmt[:40]}{_NC}")
-            if len(cfg["entries"]) > 18:
-                _box_row(f"  {_DIM}… и ещё {len(cfg['entries']) - 18}{_NC}")
+                _box_row(f"  {_DIM}{i:>2}{_NC}  {e['value']:<20} "
+                         f"{_DIM}{cmt[:40]}{_NC}")
+            rest = len(cfg["entries"]) - end
+            if rest > 0:
+                _box_row(f"  {_DIM}… и ещё {rest} (страница "
+                         f"{page + 1}/{total_pages}){_NC}")
         _box_row()
         _box_sep()
+        if total_pages > 1:
+            _box_item("+", "→   Следующая страница")
+            _box_item("-", "←   Предыдущая страница")
         _box_item("1", "⚡  Применить (перечитать правила из конфига)")
         _box_item("2", "➕  Добавить адрес/подсеть")
-        _box_item("3", "🗑️   Удалить запись")
+        _box_item("3", "🗑️   Удалить запись (номер на странице или адрес)")
         _box_item("4", "🧹  Очистить список")
         _box_item("5", "🔁  Действие drop ↔ reject")
         _box_item("6", "📥  Импорт списка (ввод строк)")
@@ -361,6 +374,12 @@ def ipblock_menu() -> None:
             return
         if ch == "q":
             return
+        if ch in ("+", "="):
+            if page + 1 < total_pages:
+                page += 1
+        elif ch in ("-", "_"):
+            if page > 0:
+                page -= 1
         if ch == "1":
             cfg["enabled"] = True
             _save_cfg(cfg)
@@ -377,11 +396,29 @@ def ipblock_menu() -> None:
                 (_ok if ok else _err)(msg)
                 _pause()
         elif ch == "3":
-            entry = proto_ask(f"{_CYAN}Запись для удаления: {_NC}", c=True).strip()
-            if entry:
-                ok, msg = ipblock_del(entry, apply=cfg["enabled"])
-                (_ok if ok else _err)(msg)
+            if not cfg["entries"]:
+                _warn("Список пуст — удалять нечего.")
                 _pause()
+            else:
+                sel = proto_ask(
+                    f"{_CYAN}Номер записи на странице (1-{len(page_entries)}) "
+                    f"или адрес/CIDR: {_NC}", c=True).strip()
+                if not sel:
+                    pass
+                elif sel.isdigit():
+                    n = int(sel)
+                    if 1 <= n <= len(page_entries):
+                        ok, msg = ipblock_del(page_entries[n - 1]["value"],
+                                              apply=cfg["enabled"])
+                        (_ok if ok else _err)(msg)
+                    else:
+                        _err(f"Нет номера {n} на этой странице "
+                             f"(1-{len(page_entries)}).")
+                    _pause()
+                else:
+                    ok, msg = ipblock_del(sel, apply=cfg["enabled"])
+                    (_ok if ok else _err)(msg)
+                    _pause()
         elif ch == "4":
             ans = proto_ask(f"{_RED}Очистить ВЕСЬ список? [y/N]: {_NC}",
                             default="N", c=True)
