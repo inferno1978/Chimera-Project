@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **356** (гейт-манифест: **356**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **358** (гейт-манифест: **358**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (35)
@@ -326,6 +326,21 @@
 | [`test_wave6_mirrors.py`](../tests/test_wave6_mirrors.py) | Unit-тесты для mirror-реестров и specs Волны 6 (awg_transport + olcrtc): | ✓ |
 | [`test_wave6_smoke.py`](../tests/test_wave6_smoke.py) | Smoke-тесты для оставшихся модулей Волны 6: | ✓ |
 
+## Каскад и ноды (Mode B) (10)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_chain_dns_pin.py`](../tests/test_chain_dns_pin.py) | Unit-тесты DNS-пина exit-доменов в dns.hosts entry-конфига (инцидент | ✓ |
+| [`test_chain_lb_nodes.py`](../tests/test_chain_lb_nodes.py) | Unit-тесты LB-состава (выбор нод для балансировки) VLESS-каскада | ✓ |
+| [`test_chain_nodes.py`](../tests/test_chain_nodes.py) | Unit-тесты для chimera/modules/chain_nodes.py — управление exit-нодами | ✓ |
+| [`test_chain_relay.py`](../tests/test_chain_relay.py) | Unit-тесты для chimera/modules/chain_relay.py — релейные хопы (многохоповый | ✓ |
+| [`test_chain_relay_speed_chunk.py`](../tests/test_chain_relay_speed_chunk.py) | Регрессия живого кейса (окт. 2026, №15): «Download (через цепочку): не измерен» | ✓ |
+| [`test_cluster_ops.py`](../tests/test_cluster_ops.py) | Unit-тесты для chimera/modules/cluster_ops.py. | ✓ |
+| [`test_exit_switch_watcher.py`](../tests/test_exit_switch_watcher.py) | Unit-тесты для chimera/modules/exit_switch_watcher.py. | ✓ |
+| [`test_failover.py`](../tests/test_failover.py) | Unit-тесты для chimera/modules/failover.py. | ✓ |
+| [`test_node_health_monitor.py`](../tests/test_node_health_monitor.py) | Unit-тесты для chimera/modules/node_health_monitor.py. | ✓ |
+| [`test_smart_balancer.py`](../tests/test_smart_balancer.py) | Unit-тесты для chimera/modules/smart_balancer.py. | ✓ |
+
 ## Сеть и системный слой (10)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -370,20 +385,6 @@
 | [`test_xray_install.py`](../tests/test_xray_install.py) | Unit-тесты для chimera/modules/xray_install.py — установка/обновление | ✓ |
 | [`test_xray_safe_apply.py`](../tests/test_xray_safe_apply.py) | Unit-тесты для chimera/modules/xray_safe_apply.py. | ✓ |
 | [`test_xray_safe_restart.py`](../tests/test_xray_safe_restart.py) | Unit-тесты для (start-limit-fix): | ✓ |
-
-## Каскад и ноды (Mode B) (9)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_chain_lb_nodes.py`](../tests/test_chain_lb_nodes.py) | Unit-тесты LB-состава (выбор нод для балансировки) VLESS-каскада | ✓ |
-| [`test_chain_nodes.py`](../tests/test_chain_nodes.py) | Unit-тесты для chimera/modules/chain_nodes.py — управление exit-нодами | ✓ |
-| [`test_chain_relay.py`](../tests/test_chain_relay.py) | Unit-тесты для chimera/modules/chain_relay.py — релейные хопы (многохоповый | ✓ |
-| [`test_chain_relay_speed_chunk.py`](../tests/test_chain_relay_speed_chunk.py) | Регрессия живого кейса (окт. 2026, №15): «Download (через цепочку): не измерен» | ✓ |
-| [`test_cluster_ops.py`](../tests/test_cluster_ops.py) | Unit-тесты для chimera/modules/cluster_ops.py. | ✓ |
-| [`test_exit_switch_watcher.py`](../tests/test_exit_switch_watcher.py) | Unit-тесты для chimera/modules/exit_switch_watcher.py. | ✓ |
-| [`test_failover.py`](../tests/test_failover.py) | Unit-тесты для chimera/modules/failover.py. | ✓ |
-| [`test_node_health_monitor.py`](../tests/test_node_health_monitor.py) | Unit-тесты для chimera/modules/node_health_monitor.py. | ✓ |
-| [`test_smart_balancer.py`](../tests/test_smart_balancer.py) | Unit-тесты для chimera/modules/smart_balancer.py. | ✓ |
 
 ## Зеркала и апстримы (8)
 
@@ -480,6 +481,16 @@
 | [`test_dpi_response.py`](../tests/test_dpi_response.py) | Unit-тесты для chimera/modules/dpi_response.py. | ✓ |
 | [`test_mask_gate.py`](../tests/test_mask_gate.py) | Unit-тесты для chimera/modules/mask_gate.py. | ✓ |
 
+## Порты (port_registry, knocking, hopping) (5)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_port_follow.py`](../tests/test_port_follow.py) | Unit-тесты (port-follow): зависимые модули следуют за портом Xray при его | ✓ |
+| [`test_port_hopping.py`](../tests/test_port_hopping.py) | Unit-тесты для chimera/modules/port_hopping.py. | ✓ |
+| [`test_port_knocking.py`](../tests/test_port_knocking.py) | Unit-тесты для chimera/modules/port_knocking.py. | ✓ |
+| [`test_port_knocking_atomic.py`](../tests/test_port_knocking_atomic.py) | Unit-тесты ТРАНЗАКЦИОННОСТИ установки port knocking (инцидент 02.12.2026, | ✓ |
+| [`test_port_registry.py`](../tests/test_port_registry.py) | Unit-тесты для chimera/modules/port_registry.py — централизованный реестр портов. | ✓ |
+
 ## Telegram-боты и уведомления (5)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -498,15 +509,6 @@
 | [`test_xhttp_cdn_masking.py`](../tests/test_xhttp_cdn_masking.py) | Unit-тесты для chimera/modules/xhttp_cdn_masking.py — экспертный профиль XHTTP | ✓ |
 | [`test_xhttp_extra.py`](../tests/test_xhttp_extra.py) | Unit-тесты для chimera/modules/xhttp_extra.py — персистенс дополнительного | ✓ |
 | [`test_xhttp_path_gen.py`](../tests/test_xhttp_path_gen.py) | Unit-тесты для chimera/modules/xhttp_path_gen.py — генератор случайного | ✓ |
-
-## Порты (port_registry, knocking, hopping) (4)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_port_follow.py`](../tests/test_port_follow.py) | Unit-тесты (port-follow): зависимые модули следуют за портом Xray при его | ✓ |
-| [`test_port_hopping.py`](../tests/test_port_hopping.py) | Unit-тесты для chimera/modules/port_hopping.py. | ✓ |
-| [`test_port_knocking.py`](../tests/test_port_knocking.py) | Unit-тесты для chimera/modules/port_knocking.py. | ✓ |
-| [`test_port_registry.py`](../tests/test_port_registry.py) | Unit-тесты для chimera/modules/port_registry.py — централизованный реестр портов. | ✓ |
 
 ## Бэкап и восстановление (3)
 

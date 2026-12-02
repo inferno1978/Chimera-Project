@@ -1,3 +1,10 @@
+# v31: +2 модуля (+11 тестов) — fix(chain): DNS-пин exit-доменов в
+# dns.hosts entry-конфига (test_chain_dns_pin, +6) + транзакционный
+# port knocking (test_port_knocking_atomic, +5). Инцидент каскада
+# RU→NL 02.12.2026: протухший DNS после миграции зоны + полу-установленный
+# knocking закрыл 443. Смежные 265 (port_knocking/chain_nodes/chain_relay)
+# зелёные без правок.
+#
 # v30: +171 тест (порт MTPROTO_FIX_By_MEKO — четыре НОВЫХ модуля:
 # test_telemt_pq_check (+60), test_telemt_geoip_bypass (+30),
 # test_telemt_caddy_pq (+26), test_telemt_zapret2 (+51) + test_mtproto (+4:
@@ -361,6 +368,7 @@ tests.test_cdn_masking_guide
 tests.test_cdn_masking_path_skip
 tests.test_cdn_ranges
 tests.test_certmon_v2
+tests.test_chain_dns_pin
 tests.test_chain_lb_nodes
 tests.test_chain_nodes
 tests.test_chain_relay
@@ -512,6 +520,7 @@ tests.test_panel_nginx_front_v6
 tests.test_port_follow
 tests.test_port_hopping
 tests.test_port_knocking
+tests.test_port_knocking_atomic
 tests.test_port_registry
 tests.test_pq_vless
 tests.test_proto_common

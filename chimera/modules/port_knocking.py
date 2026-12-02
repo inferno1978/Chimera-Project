@@ -40,6 +40,18 @@ UFW-конфликт:
   При remove: ufw allow <port>/tcp comment "chimera-vless VLESS REALITY :<port>"
   (восстанавливает IPv4+IPv6 ACCEPT от UFW).
 
+ТРАНЗАКЦИОННОСТЬ (инцидент 02.12.2026, каскад RU→NL, причина B):
+  Установка была «наполовину»: сняли ufw allow 443/tcp, но iptables-
+  правила knocking (-m recent, ipset xray_knocked) НЕ применились →
+  порт 443 закрыт для всех. Теперь:
+    • ДО снятия UFW — проба применимости правил в цепочке-песочнице
+      CHIMERA-PK-PROBE (_pk_probe_rules): отказ → отмена установки,
+      UFW не трогаем, state не включаем;
+    • падение ЛЮБОГО шага ПОСЛЕ снятия UFW → полный откат через
+      _pk_remove(): правила сняты, ipsets destroyed, ufw allow
+      восстановлен, state enabled=false — финальное состояние
+      согласовано (state.json ⇔ firewall).
+
 Точка входа из _core.py:
     from chimera.modules.port_knocking import do_manage_port_knocking
 ───────────────────────────────────────────────────────────────────────────────
@@ -102,6 +114,10 @@ _PK_WL_SET            = "clients_wl_v4"   # ipmask-1: старый monolithic cl
 # IPv6 rules use suffixed comments like "chimera-port-knocking:DROP-ban6" —
 # grep by tag substring works for both.
 _PK_COMMENT_TAG = "chimera-port-knocking"
+
+# Цепочка-песочница для пробы применимости правил ДО снятия UFW
+# (инцидент 02.12.2026, причина B — см. _pk_probe_rules).
+_PK_PROBE_CHAIN = "CHIMERA-PK-PROBE"
 
 # ── Дефолты (с объяснениями) ──────────────────────────────────────────────────
 # knock_count = 3       — покрывает Linux/macOS/iOS ретраи (обычно 4 ретрая SYN):
@@ -517,6 +533,66 @@ def _pk_find_rule_lines(table: str) -> list:
     return sorted(lines, reverse=True)
 
 
+# ── Проба применимости правил ДО снятия UFW (инцидент 02.12.2026) ──────────────
+def _pk_probe_rules(state: dict) -> "tuple[bool, str]":
+    """
+    Проба применимости knocking-правил в цепочке-песочнице CHIMERA-PK-PROBE.
+
+    Инцидент 02.12.2026 (каскад RU→NL, причина B): установка сняла
+    `ufw allow 443/tcp`, но iptables-правила knocking (`-m recent`,
+    `-j SET --add-set`, ipset `xray_knocked`) на этой системе НЕ
+    применились (iptables-nft без xt_recent и т.п.) → порт закрыт для
+    всех. Проба гоняет spec'ы первого порта в отдельной цепочке:
+    создать → применить все spec'ы → удалить, ДО снятия UFW. Первый же
+    отказ (exit code != 0) → установка отменяется, UFW не трогается.
+
+    Вызывается ПОСЛЕ создания ipset'ов (spec'ы с --match-set / SET
+    --add-set требуют живых сетов). Спеки структурно идентичны для всех
+    портов (dport + имя recent-таблицы) — пробы первого порта достаточно.
+
+    Возвращает (ok, first_error): ok=False → отмена установки, строка
+    ошибки — для сообщения юзеру.
+    """
+    port = int((state.get("ports") or [443])[0])
+    failures: list[str] = []
+    # (таблица, builder, ipset'ы с зеркальным skip'ом как в install)
+    for table, builder, skip_sets in (
+        ("iptables",  _pk_build_iptables_rules,  (_PK_MANUAL_BAN_SET, _PK_WL_SET)),
+        ("ip6tables", _pk_build_ip6tables_rules, (_PK_MANUAL_BAN_SET_V6,)),
+    ):
+        specs: list[list] = []
+        for rule in builder(port, state):
+            spec = rule["spec"]
+            if any(s in spec and not _pk_ipset_exists(s) for s in skip_sets):
+                continue   # сета нет — реальный install это правило тоже
+                           # пропустит, проба его не касается
+            specs.append(spec)
+        # Цепочка-песочница: убрать мусор от упавшей прошлой пробы
+        _run([table, "-F", _PK_PROBE_CHAIN], quiet=True)
+        _run([table, "-X", _PK_PROBE_CHAIN], quiet=True)
+        r = _run([table, "-N", _PK_PROBE_CHAIN], capture=True)
+        if r.returncode != 0:
+            failures.append(f"{table} -N {_PK_PROBE_CHAIN} rc={r.returncode}: "
+                            f"{(r.stderr or '').strip()[:80]}")
+            continue
+        try:
+            for spec in specs:
+                # -A (а не -I <pos>): для пробы важны match/target-модули,
+                # не позиция — -I 3 в ПУСТУЮ цепочку падает сам по себе.
+                rr = _run([table, "-A", _PK_PROBE_CHAIN] + spec, capture=True)
+                if rr.returncode != 0:
+                    failures.append(
+                        f"{table} -A [{_cmd_str(spec[:8])}]: "
+                        f"{(rr.stderr or '').strip()[:80]}")
+                    break   # первого отказа достаточно — модуля нет
+        finally:
+            _run([table, "-F", _PK_PROBE_CHAIN], quiet=True)
+            _run([table, "-X", _PK_PROBE_CHAIN], quiet=True)
+    if failures:
+        return False, failures[0]
+    return True, ""
+
+
 def _pk_install(state: dict) -> bool:
     """Устанавливает ipset + iptables + ip6tables-правила для всех портов.
 
@@ -528,20 +604,36 @@ def _pk_install(state: dict) -> bool:
     иначе UFW ACCEPT'ит :port ДО достижения knocking-правил, делая knocking
     бесполезным. При remove UFW восстанавливается.
 
+    ТРАНЗАКЦИОННОСТЬ (инцидент 02.12.2026, каскад RU→NL, причина B):
+    раньше «частичная установка лучше чем ничего» — при падении правил
+    ПОСЛЕ снятия ufw allow порт оставался ЗАКРЫТЫМ для всех (ufw снят,
+    knocking-правил нет). Теперь установка атомарна:
+      • ДО снятия UFW — проба применимости правил (_pk_probe_rules)
+        в цепочке-песочнице: отказ → отмена, UFW не трогается, state
+        не включается, ipset'ы за собой сносятся;
+      • падение ЛЮБОГО шага ПОСЛЕ снятия UFW → полный откат через
+        _pk_remove(): правила сняты, ipsets destroyed, `ufw allow`
+        восстановлен, state enabled=false — финальное состояние
+        согласовано (state.json ⇔ firewall).
+
     Шаги:
       1. Валидация state.
       2. _pk_remove() — очистка всех старых правил + восстановление UFW
          (для старого набора портов).
       3. Создаём ipset xray_knocked (IPv4) — идемпотентно через `-exist`.
       4. Создаём ipset xray_knocked6 (IPv6, family inet6) — идемпотентно.
-      5. Для каждого порта:
+      5. ПРОБА правил (_pk_probe_rules) в песочнице ДО снятия UFW:
+         отказ → отмена установки (UFW не трогали, state не включён).
+      6. Для каждого порта:
          a. ufw delete allow <port>/tcp (Bug 3 fix)
          b. iptables-правила IPv4 (3 INSERT + 3 APPEND) — skip clients_wl_v4
             если ipset не существует; идемпотентно через -C check.
          c. ip6tables-правила IPv6 (2 INSERT + 3 APPEND) — skip
             xray_manual_ban6 если ipset не существует; идемпотентно через -C.
-      6. Сохраняем state (enabled=True, installed_at=сейчас).
-      7. _pk_persist() для survive reboot.
+      7. Ошибка применения правил после 6a → полный откат (_pk_remove,
+         UFW-allow восстановлен, state enabled=false), установка провалена.
+      8. Сохраняем state (enabled=True, installed_at=сейчас).
+      9. _pk_persist() для survive reboot.
     """
     errors = _pk_validate(state)
     if errors:
@@ -571,19 +663,49 @@ def _pk_install(state: dict) -> bool:
     r = _run(ipset_cmd_v6, capture=True)
     if r.returncode != 0:
         _err(f"ipset create (IPv6) failed: {(r.stderr or '').strip()[:120]}")
+        # транзакционность: IPv4-set уже создан шагом выше — сносим за собой
+        _run(["ipset", "flush", _PK_KNOCKED_SET], quiet=True)
+        _run(["ipset", "destroy", _PK_KNOCKED_SET], quiet=True)
         return False
     _log("INFO", f"ipset {_PK_KNOCKED_SET_V6} ready (family inet6, "
                  f"timeout={state['whitelist_ttl_sec']}s)")
 
-    # 4. Bug 3 fix: для каждого порта удаляем UFW-правило allow <port>/tcp.
+    # 4. ПРОБА применимости правил ДО снятия UFW (инцидент 02.12.2026,
+    #    причина B): iptables -m recent / -j SET / --match-set могут не
+    #    применяться на этом ядре/бэкенде (iptables-nft без xt_recent и
+    #    т.п.). Раньше это выяснялось ПОСЛЕ снятия ufw allow → порт
+    #    закрыт для всех. Отказ пробы → отмена установки, UFW НЕ трогаем,
+    #    state НЕ включаем, ipset'ы за собой сносим.
+    probe_ok, probe_err = _pk_probe_rules(state)
+    if not probe_ok:
+        _err(f"Port knocking: правила НЕ применимы на этой системе "
+             f"({probe_err}). Установка отменена ДО снятия UFW — порт "
+             f"остаётся открытым как был, state не включён "
+             f"(инцидент 02.12.2026, причина B).")
+        for set_name in (_PK_KNOCKED_SET, _PK_KNOCKED_SET_V6):
+            _run(["ipset", "flush", set_name], quiet=True)
+            _run(["ipset", "destroy", set_name], quiet=True)
+        return False
+
+    # 5. Bug 3 fix: для каждого порта удаляем UFW-правило allow <port>/tcp.
     #    ufw delete removes BOTH IPv4 and IPv6 rules for that port.
     #    Затем устанавливаем knocking-правила (IPv4 + IPv6).
+    #    ТРАНЗАКЦИОННОСТЬ: падение применения правил ПОСЛЕ 5a → полный
+    #    откат после цикла (шаг 6 ниже) — порт не остаётся закрытым.
     installed_rules = 0
+    failed_specs: list[str] = []
     for port in state["ports"]:
-        # 4a. Delete UFW allow rule for this port (Bug 3 fix)
-        _run(["ufw", "delete", "allow", f"{port}/tcp"], quiet=True)
+        # 5a. Delete UFW allow rule for this port (Bug 3 fix)
+        r_ufw = _run(["ufw", "delete", "allow", f"{port}/tcp"], quiet=True)
+        if r_ufw.returncode not in (0, 126):
+            # 126 = нет бинарника (ufw не установлен) — не наша забота.
+            # Иная ошибка (ufw жив, но правило не снялось) — knocking
+            # обходится через UFW-ACCEPT: логируем, не валит установку.
+            _log("WARN", f"ufw delete allow {port}/tcp "
+                         f"rc={r_ufw.returncode}: "
+                         f"{(r_ufw.stderr or '').strip()[:80]}")
 
-        # 4b. Install iptables (IPv4) rules — идемпотентно через -C
+        # 5b. Install iptables (IPv4) rules — идемпотентно через -C
         for rule in _pk_build_iptables_rules(port, state):
             # Skip xray_manual_ban rule if ipset doesn't exist on this server
             if _PK_MANUAL_BAN_SET in rule["spec"] and \
@@ -606,12 +728,15 @@ def _pk_install(state: dict) -> bool:
             if r.returncode != 0:
                 _err(f"iptables rule failed ({_cmd_str(cmd)}): "
                      f"{(r.stderr or '').strip()[:120]}")
-                # Не откатываем — частичная установка лучше чем ничего,
-                # пользователь увидит ошибку в логе и меню статуса
+                # ИНЦИДЕНТ 02.12.2026 (причина B): ufw для порта уже
+                # снят — «частичная установка» оставит порт закрытым для
+                # всех. Ошибку собираем, полный откат — после цикла.
+                failed_specs.append(f"{_cmd_str(cmd)}: "
+                                    f"{(r.stderr or '').strip()[:80]}")
                 continue
             installed_rules += 1
 
-        # 4c. Install ip6tables (IPv6) rules — идемпотентно через -C
+        # 5c. Install ip6tables (IPv6) rules — идемпотентно через -C
         for rule in _pk_build_ip6tables_rules(port, state):
             # Skip xray_manual_ban6 rule if ipset doesn't exist on this server
             if _PK_MANUAL_BAN_SET_V6 in rule["spec"] and \
@@ -629,15 +754,39 @@ def _pk_install(state: dict) -> bool:
             if r.returncode != 0:
                 _err(f"ip6tables rule failed ({_cmd_str(cmd)}): "
                      f"{(r.stderr or '').strip()[:120]}")
+                failed_specs.append(f"{_cmd_str(cmd)}: "
+                                    f"{(r.stderr or '').strip()[:80]}")
                 continue
             installed_rules += 1
 
-    # 5. Обновляем state
+    # 6. Транзакционный откат: падение применения правил ПОСЛЕ снятия UFW
+    #    → полный rollback (инцидент 02.12.2026, причина B). Порт не
+    #    может остаться закрытым для всех: ufw allow восстанавливается,
+    #    наши правила снимаются, state → enabled=false.
+    if failed_specs:
+        _err(f"Port knocking install FAILED после снятия UFW — полный "
+             f"откат ({len(failed_specs)} ошибок правил; первая: "
+             f"{failed_specs[0][:120]}). UFW-allow восстанавливается, "
+             f"state → enabled=false.")
+        # state на диск с enabled=True ДО отката — паттерн pk_follow_port:
+        # _pk_remove() читает state С ДИСКА и восстанавливает UFW-allow
+        # для портов из него (наши НОВЫЕ порты — ufw снят шагом 5a).
+        state["enabled"] = True
+        state["installed_at"] = ""
+        _pk_state_save(state)
+        _pk_remove()   # правила сняты, ipsets destroyed, UFW restored,
+                       # state сохранён с enabled=False
+        _tg_notify_event("port_knocking",
+            "<b>Port knocking</b> install FAILED — полный откат: "
+            "UFW-allow восстановлен, правила сняты (транзакционность)")
+        return False
+
+    # 7. Обновляем state
     state["enabled"] = True
     state["installed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _pk_state_save(state)
 
-    # 6. Persist для survive reboot
+    # 8. Persist для survive reboot
     _pk_persist()
 
     _success(f"Port knocking installed: ports={state['ports']}, "
