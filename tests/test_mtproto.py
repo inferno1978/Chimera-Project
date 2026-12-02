@@ -2240,5 +2240,41 @@ class TestWriteConfigMtplPort(unittest.TestCase):
         self.assertEqual(ex["metrics_port"], 0)
 
 
+class TestMekoPortMenuIntegration(unittest.TestCase):
+    """Порт MTPROTO_FIX_By_MEKO: пункты Z/M/K/O в меню Telemt + статус-строки."""
+
+    _SRC = None
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path as _P
+        cls._SRC = _P(_P(__file__).resolve().parent.parent,
+                      "chimera", "modules", "mtproto.py").read_text()
+
+    def test_menu_items_present(self):
+        for key, label in (
+            ("Z", "Zapret2-фикс v4"),
+            ("M", "PQ/SNI-чекер (маркер X25519MLKEM768)"),
+            ("K", "Caddy PQ-заглушка (SelfSteal без OpenSSL 3.5)"),
+            ("O", "GEOIP-обход SYN-лимита"),
+        ):
+            self.assertIn(f'_box_item("{key}"', self._SRC, f"нет пункта {key}")
+            self.assertIn(label, self._SRC, f"нет подписи {key}")
+
+    def test_dispatch_letters_present(self):
+        for ch in ('"z"', '"m"', '"k"', '"o"'):
+            self.assertIn(f'elif ch == {ch}', self._SRC)
+
+    def test_status_lines_wired(self):
+        for fn in ("zapret2_status_line", "caddy_pq_status_line",
+                   "geoip_status_line"):
+            self.assertIn(fn, self._SRC)
+
+    def test_modules_importable(self):
+        for mod in ("telemt_pq_check", "telemt_geoip_bypass",
+                     "telemt_caddy_pq", "telemt_zapret2"):
+            __import__(f"chimera.modules.{mod}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
