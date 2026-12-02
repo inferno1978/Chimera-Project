@@ -322,27 +322,63 @@ def _flatten(obj: object, prefix: str = "", depth: int = 0,
 
 def _show_generic(title: str, path: str) -> None:
     import os as _os
+    from chimera.modules.box_renderer import paginate
     _os.system("clear")
     rc, data = api_get(path)
-    _box_top(title)
-    _box_row()
     if rc == 2:
+        _box_top(title)
+        _box_row()
         _box_warn("REST API движка выключен ([server.api] enabled = false).")
         _box_info("Включить: меню Telemt → Panel включает API (порт 9091),")
         _box_info("или Эксперт-каталог → server.api → enabled = true.")
-    elif rc == 3:
+        _box_row()
+        _box_bot()
+        _pause()
+        return
+    if rc == 3:
+        _box_top(title)
+        _box_row()
         _box_err("Движок не отвечает или отдал ошибку.")
-    else:
-        rows = _flatten(data)
-        if not rows:
-            _box_info("Пусто.")
-        for k, v in rows[:28]:
+        _box_row()
+        _box_bot()
+        _pause()
+        return
+    rows = _flatten(data)
+    if not rows:
+        _box_top(title)
+        _box_row()
+        _box_info("Пусто.")
+        _box_row()
+        _box_bot()
+        _pause()
+        return
+    per_page = 28
+    page = 0
+    while True:
+        _os.system("clear")
+        start, end, total_pages = paginate(len(rows), page, per_page)
+        page = start // per_page
+        _box_top(title)
+        _box_row()
+        for k, v in rows[start:end]:
             _box_row(f"  {DIM}{k[:40]:<40}{NC} {BOLD}{v}{NC}")
-        if len(rows) > 28:
-            _box_row(f"  {DIM}… и ещё {len(rows) - 28} полей{NC}")
-    _box_row()
-    _box_bot()
-    _pause()
+        rest = len(rows) - end
+        if rest > 0:
+            _box_row(f"  {DIM}… и ещё {rest} полей (страница "
+                     f"{page + 1}/{total_pages}){NC}")
+        _box_row()
+        _box_bot()
+        if page + 1 >= total_pages:
+            _pause()
+            return
+        try:
+            ans = input(f"{CYAN}Enter — страница {page + 2}/{total_pages} / "
+                        f"Q — выход: {NC}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans == "q":
+            return
+        page += 1
 
 
 def _show_dcs() -> None:

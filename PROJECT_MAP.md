@@ -270,8 +270,19 @@
 | `telemt_syn_limiter.py` | SYN-лимитер телеметрии (защита от SYN-flood) |
 | `telemt_mss_selector.py` | Селектор MSS телеметрии |
 | `telemt_ios_fix.py` | iOS-фикс телеметрии |
+| `telemt_constants.py` | Маркеры апстрим-синка telemt-стека: TELEMT_MTPROXYL_SYNCED_TAG / TELEMT_MEKO_SYNCED_TAG (точка правды для upstream_telemt_sync.py) |
 
 > **v4.20.1 NEW** — Telemt nginx-fallback (свой домен + свой сайт): новые функции в `mtproto.py` — `OwnSiteConfig`, `_pick_local_nginx_port`, `_check_mask_backend_ready`, `_select_own_domain_submenu`, `_setup_own_site`. Параметры `mask_host`/`mask_port`/`tls_emulation` в `_write_config()`. Рефакторинг сигнатур в `nginx_setup.py` (`create_website`, `setup_nginx_final`) и `ssl_certbot.py` (`obtain_ssl_cert`) — опциональные `domain`/`port`/`socket_path` перекрывают `core.PARAM_*` без мутации глобального state. Тесты: `tests/test_telemt_nginx_fallback.py` (24 теста). См. CHANGELOG v4.20.1.
+
+**Синк с апстримами:** база портов — Liafanx/MTProxyL `v1.8.9` (эксперт-каталог,
+DC-watchdog, шейпинг, блок-лист, движок, Zapret2-механика) и
+Mekotofeuka/MTPROTO_FIX_By_MEKO `v2.2` (PQ/SNI-чекер, GEOIP-обход, Caddy PQ,
+Zapret2 v4-профили, SYN-пресеты). Порты НЕ-нативные (bash/python → Python в
+стиле Химеры) — git-merge невозможен, волны фиксов переносятся вручную по отчёту
+дев-скрипта `chimera/scripts/upstream_telemt_sync.py` (git ls-remote против
+маркеров в `telemt_constants.py`, секции CHANGELOG / subjects коммитов,
+классификация изменённых файлов по модулям-целям; коды: 0 — синкается, 1 — есть
+новые версии, 2 — ошибка). После переноса — бамп маркера.
 
 ---
 
