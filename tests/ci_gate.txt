@@ -1,3 +1,20 @@
+# v29: 494+149 = 643 (feat(telemt): порт MTProxyL → Химера одним заходом —
+# шесть НОВЫХ модулей tests: test_telemt_dc_watch (+16), test_telemt_engine
+# (+20), test_telemt_expert (+42), test_telemt_ipblock (+20),
+# test_telemt_runtime (+23), test_telemt_shaping (+17) — эксперерт-каталог
+# всех параметров движка (~190 ключей × 21 секция с валидаторами и
+# hot-reload-маркерами, оверрайды /etc/telemt/expert.conf + секционный
+# TOML-merge с бэкапом и SIGHUP), runtime-обзор REST API движка (DC-таблица
+# /v1/stats/dcs + гейты + соединения + сводки), DC-watchdog (покрытие
+# писателей, уведы об изменении вердикта, авторестарт-лестница с
+# охлаждением и удвоением паузы), свой бинарник движка (url+sha256, --version
+# smoke-test, откат через .prev, CPU/RAM-лимиты systemd drop-in), шейпинг
+# отдачи per-IPv4 (tc htb a11:, формулы manual/fixed/dynamic, exempt'ы,
+# tick-таймер и boot-restore), блок-лист IP (nftables inet-таблица, sets v4/v6
+# interval/auto-merge/counter, транзакция delete+create одним nft -f -);
+# + test_mtproto (+11: censorship-экстра _write_config — unknown_sni_action/
+# tls_domains/ad_tag/metrics_port+whitelist с extras-персистентностью
+# /var/lib/xray-installer/telemt-extras.json и гигиеной).
 # v28: 494 = 471 + 23 (feat(awg): kernel-relay — один туннель + userspace
 # UDP-релей, обход ДВУСТОРОННЕЙ блокировки 16к (кейс Виталия, FAQ
 # AWG_KERNEL_RELAY). Split-direction (п.8) при двустороннем кате бессилен:
@@ -545,13 +562,19 @@ tests.test_subscription_registry
 tests.test_subscription_uninstall
 tests.test_system_deps
 tests.test_system_doctor
+tests.test_telemt_dc_watch
 tests.test_telemt_download
+tests.test_telemt_engine
+tests.test_telemt_expert
 tests.test_telemt_fallback
 tests.test_telemt_ios_fix
+tests.test_telemt_ipblock
 tests.test_telemt_mirrors
 tests.test_telemt_mss_selector
 tests.test_telemt_nginx_fallback
 tests.test_telemt_panel
+tests.test_telemt_runtime
+tests.test_telemt_shaping
 tests.test_telemt_syn_limiter
 tests.test_test_runner
 tests.test_text_width

@@ -83,6 +83,10 @@ OPTIMIZER_CONF  = Path("/etc/sysctl.d/99-telemt-performance.conf")
 LIMITS_CONF     = Path("/etc/security/limits.d/99-telemt-limits.conf")
 CRON_FILE       = Path("/etc/cron.d/telemt-stats")
 LIMITS_FILE     = Path("/var/lib/xray-installer/telemt_limits.json")
+# Экстра censorship/metrics-настройки (порт MTProxyL): SNI-политика, доп.
+# FakeTLS-домены, ad_tag, metrics-порт — источник правды для _write_config,
+# переживают переустановку; редактируются меню [V] «Цензура и метрики».
+TELEMT_EXTRAS_FILE = Path("/var/lib/xray-installer/telemt-extras.json")
 
 # ── Бэкапы пользователей Telemt ──────────────────────────────────────────────
 # Директория для ежедневных бэкапов telemt.toml (создаётся автоматически).
@@ -1094,6 +1098,45 @@ def rename_user(old_name: str, new_name: str) -> bool:
         return False
 
 
+def _load_telemt_extras() -> dict:
+    """Цензура/метрики-экстра Telemt (порт фич MTProxyL): SNI-политика,
+    доп. FakeTLS-домены, ad_tag, metrics-порт. Переживают переустановку —
+    _write_config читает их отсюда, если параметр не передан явно."""
+    default = {"sni_action": "", "tls_domains": [], "ad_tag": "",
+               "metrics_port": 0, "metrics_whitelist": ""}
+    try:
+        raw = json.loads(TELEMT_EXTRAS_FILE.read_text())
+        if isinstance(raw, dict):
+            default.update({k: raw[k] for k in default if k in raw})
+    except Exception:
+        pass
+    # гигиена: sni_action из валидного множества, ad_tag — 32 hex или пусто,
+    # домены — список без пробелов, metrics_port 1..65535 или 0
+    if default["sni_action"] not in ("", "drop", "mask", "accept", "reject_handshake"):
+        default["sni_action"] = ""
+    if default["ad_tag"] and not re.fullmatch(r"[0-9a-fA-F]{32}", default["ad_tag"]):
+        default["ad_tag"] = ""
+    if not isinstance(default["tls_domains"], list):
+        default["tls_domains"] = []
+    default["tls_domains"] = [d for d in default["tls_domains"]
+                              if isinstance(d, str) and d and " " not in d and "/" not in d]
+    try:
+        p = int(default["metrics_port"])
+        default["metrics_port"] = p if 1 <= p <= 65535 else 0
+    except Exception:
+        default["metrics_port"] = 0
+    return default
+
+
+def _save_telemt_extras(extras: dict) -> None:
+    TELEMT_EXTRAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TELEMT_EXTRAS_FILE.write_text(json.dumps(extras, indent=2, ensure_ascii=False))
+    try:
+        TELEMT_EXTRAS_FILE.chmod(0o640)
+    except Exception:
+        pass
+
+
 def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
                   socks5_port: int = 0, fallback_cfg=None,
                   client_mss: str = "",
@@ -1101,7 +1144,12 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
                   client_mss_prefix: str = "",
                   mask_host: str = "",
                   mask_port: int = 0,
-                  tls_emulation: bool = False) -> None:
+                  tls_emulation: bool = False,
+                  sni_action: "str | None" = None,
+                  tls_domains: "list | None" = None,
+                  ad_tag: "str | None" = None,
+                  metrics_port: "int | None" = None,
+                  metrics_whitelist: "str | None" = None) -> None:
     """
     socks5_port > 0  →  upstream через локальный SOCKS5 (xray), иначе direct.
     fallback_cfg     →  FallbackConfig (из telemt_fallback); None = не писать секцию.
@@ -1134,6 +1182,20 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
                         fake_cert_len=2048). Требует, чтобы nginx уже слушал
                         mask_host:mask_port ДО старта Telemt — иначе "early eof"
                         (telemt/telemt issues #330, #713).
+    sni_action       →  censorship.unknown_sni_action: что делать с ЧУЖИМ SNI —
+                        drop | mask | accept | reject_handshake (порт --sni-policy
+                        MTProxyL). None → взять из telemt-extras.json; "" → не
+                        писать (поведение движка по умолчанию).
+    tls_domains      →  censorship.tls_domains: дополнительные FakeTLS-домены
+                        (список; старые ссылки после смены основного домена).
+                        None → extras; [] → не писать.
+    ad_tag           →  general.ad_tag: рекламная метка от @MTProxyBot
+                        (32 hex). None → extras; "" → не писать.
+    metrics_port     →  server.metrics_port + server.metrics_whitelist:
+                        Prometheus-endpoint движка (localhost по умолчанию).
+                        None → extras; 0 → не писать.
+    metrics_whitelist→  CIDR-строка через запятую ("127.0.0.1/32,::1/128");
+                        пусто при metrics_port → дефолт движка (localhost).
 
     ВАЖНО: mask_host и mask_unix_sock взаимоисключающи по спецификации Telemt.
     В этой итерации поддерживается только TCP mask_host (см. CHANGELOG —
@@ -1143,6 +1205,19 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
     # на случай если _write_config() вызывается при (пере)установке
     # и перезапишет существующих юзеров. Если в текущем конфиге есть
     # юзеры, которых нет в переданном списке — MERGE, не теряем.
+    # ── Extras (порт MTProxyL): не передано явно → из telemt-extras.json ─────
+    _ex = _load_telemt_extras()
+    if sni_action is None:
+        sni_action = _ex["sni_action"]
+    if tls_domains is None:
+        tls_domains = _ex["tls_domains"]
+    if ad_tag is None:
+        ad_tag = _ex["ad_tag"]
+    if metrics_port is None:
+        metrics_port = _ex["metrics_port"]
+    if metrics_whitelist is None:
+        metrics_whitelist = _ex["metrics_whitelist"]
+
     _backup_telemt_users("write_config")
     if CONFIG_FILE.exists():
         existing_users = _load_users()
@@ -1174,6 +1249,11 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
         "# Telemt v3.x — generated by Chimera Project",
         "", "[general]", "prefer_ipv6 = false", "fast_mode = true",
         f"use_middle_proxy = {str(use_middle_proxy).lower()}",
+    ]
+    # general.ad_tag — рекламная метка @MTProxyBot (порт MTProxyL): hot-reload ✔
+    if ad_tag:
+        lines += [f'ad_tag = "{ad_tag}"']
+    lines += [
         "", "[network]",
         f"ipv4 = {str(ipv4).lower()}",
         f"ipv6 = {str(ipv6).lower()}",
@@ -1182,6 +1262,13 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
         "", "[general.links]", f"show = [{arr}]",
         "", "[server]", f"port = {port}", "",
     ]
+    # server.metrics_port (+ metrics_whitelist) — Prometheus-endpoint движка
+    # (порт --metrics-port MTProxyL): localhost-only по умолчанию движка.
+    if metrics_port:
+        lines += [f"metrics_port = {metrics_port}"]
+        if metrics_whitelist:
+            _wl = ", ".join(f'"{x.strip()}"' for x in metrics_whitelist.split(",") if x.strip())
+            lines += [f"metrics_whitelist = [{_wl}]"]
     if ipv4: lines += ['[[server.listeners]]', 'ip = "0.0.0.0"', ""]
     if ipv6: lines += ['[[server.listeners]]', 'ip = "::"', ""]
     # ── Censorship-секция: два режима ────────────────────────────────────────
@@ -1235,6 +1322,17 @@ def _write_config(port, ipv4, ipv6, tls_domain, users, use_middle_proxy,
             # на 3.5.18+, обновление бинарника через меню Telemt → «Обновить».
             if client_mss_prefix:
                 lines.insert(_port_idx + 3, f'client_mss_prefix = "{client_mss_prefix}"')
+    # ── Censorship-экстра (порт MTProxyL) ──────────────────────────────────────
+    # unknown_sni_action — что делает движок с ЧУЖИМ SNI (reject_handshake /
+    # mask / drop / accept; порт --sni-policy). Свой домен и вход без SNI
+    # политика не затрагивает.
+    if sni_action:
+        censorship_lines.append(f'unknown_sni_action = "{sni_action}"')
+    # tls_domains — дополнительные FakeTLS-домены: старые ee-ссылки продолжают
+    # работать после смены основного домена (порт MTProxyL).
+    if tls_domains:
+        _td = ", ".join(f'"{d}"' for d in tls_domains)
+        censorship_lines.append(f'tls_domains = [{_td}]')
     lines += censorship_lines
     lines += [
         "", "[access]", "replay_check_len = 65536", "ignore_time_skew = false",
@@ -4247,6 +4345,151 @@ def _menu_xray_integration() -> None:
 
         elif ch in ("q", ""):
             break
+def _menu_censorship() -> None:
+    """[V] Цензура и метрики (порт MTProxyL): SNI-политика, доп. FakeTLS-домены,
+    ad_tag, metrics-порт. Правит telemt-extras.json + переносит ключи в
+    telemt.toml построчным merge (юзеры и прочее не трогаются), с бэкапом и
+    SIGHUP/рестартом. Регенеративный источник — _write_config (читает extras)."""
+    import os as _os
+    while True:
+        _os.system("clear")
+        ex = _load_telemt_extras()
+        _banner()
+        _box_top("ЦЕНЗУРА И МЕТРИКИ  •  TELEMT (порт MTProxyL)")
+        _box_row()
+        sni = ex["sni_action"] or "— дефолт движка"
+        _box_kv("SNI-политика:", sni)
+        _box_row(f"  {DIM}(чужой SNI: drop | mask | accept | reject_handshake){NC}")
+        _box_row()
+        tds = ", ".join(ex["tls_domains"]) or "— только основной"
+        _box_kv("Доп. домены:", tds)
+        adt = ex["ad_tag"] or "— нет"
+        _box_kv("ad_tag:", adt)
+        mport = str(ex["metrics_port"]) if ex["metrics_port"] else "выкл"
+        _box_kv("Метрики:", mport)
+        if ex["metrics_whitelist"]:
+            _box_kv("Whitelist:", ex["metrics_whitelist"])
+        _box_row()
+        _box_info("Применяется немедленно (merge с бэкапом telemt.toml);")
+        _box_info("hot-reload ключи — SIGHUP, metrics_* — предложим рестарт.")
+        _box_row()
+        _box_sep()
+        _box_item("1", "🎯  SNI-политика чужих SNI")
+        _box_item("2", "🌐  Дополнительные FakeTLS-домены")
+        _box_item("3", "🏷️   ad_tag (рекламная метка @MTProxyBot)")
+        _box_item("4", "📈  metrics-порт (Prometheus) + whitelist")
+        _box_item("0", "← Назад в меню Telemt")
+        _box_bot(); print()
+        try:
+            ch = proto_ask(f"{CYAN}Выбор: {NC}", c=True).strip().lower()
+        except _Cancelled:
+            return
+        if ch == "0":
+            return
+        if ch == "1":
+            _os.system("clear")
+            _box_top("SNI-ПОЛИТИКА  •  ЧУЖОЙ SNI")
+            _box_row()
+            _box_info("Что делает движок, когда клиент прислал НЕ наш FakeTLS-домен:")
+            _box_row()
+            for k, v, d in (
+                ("1", "reject_handshake", "TLS-отказ unrecognized_name — как веб-сервер без такого сайта (дефолт MTProxyL)"),
+                ("2", "mask", "перенаправить на mask-бэкенд — за ним свои сайты с другими доменами"),
+                ("3", "drop", "молча закрыть соединение (дефолт каталога telemt)"),
+                ("4", "accept", "пропустить как есть"),
+                ("0", "", "не писать ключ — дефолт движка"),
+            ):
+                star = f"  {GREEN}★{NC}" if v == "reject_handshake" else ""
+                _box_item(k, f"{v or '— дефолт движка'}{star}")
+                _box_row(f"      {DIM}{d}{NC}")
+            _box_bot(); print()
+            sel = {"1": "reject_handshake", "2": "mask", "3": "drop", "4": "accept"}
+            c = proto_ask(f"{CYAN}Выбор [0-4]: {NC}", c=True).strip()
+            if c in sel or c == "0":
+                ex["sni_action"] = sel.get(c, "")
+                _censorship_reapply(ex)
+        elif ch == "2":
+            raw = proto_ask(f"{CYAN}Домены через запятую (Enter — очистить): {NC}", c=True).strip()
+            ex["tls_domains"] = [d.strip() for d in raw.split(",")
+                                  if d.strip() and " " not in d.strip() and "/" not in d.strip()]
+            _censorship_reapply(ex)
+        elif ch == "3":
+            raw = proto_ask(f"{CYAN}ad_tag (32 hex от @MTProxyBot, Enter — убрать): {NC}", c=True).strip()
+            if raw and not re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+                _warn("ad_tag должен быть 32 hex-символа."); _pause(); continue
+            ex["ad_tag"] = raw.lower()
+            _censorship_reapply(ex)
+        elif ch == "4":
+            raw = proto_ask(f"{CYAN}Порт 1..65535 (Enter/0 — выключить): {NC}", c=True).strip()
+            port = 0
+            if raw and re.fullmatch(r"\d+", raw) and 1 <= int(raw) <= 65535:
+                port = int(raw)
+            ex["metrics_port"] = port
+            wl = ""
+            if port:
+                wl = proto_ask(f"{CYAN}Whitelist CIDR через запятую (Enter = 127.0.0.1/32,::1/128): {NC}",
+                               c=True).strip()
+            ex["metrics_whitelist"] = wl
+            _censorship_reapply(ex)
+
+
+def _censorship_reapply(extras: dict) -> None:
+    """Записать extras + перенести ключи в telemt.toml (секционный merge с
+    бэкапом; используется та же машина, что у эксперт-каталога)."""
+    _save_telemt_extras(extras)
+    if not CONFIG_FILE.exists():
+        _warn("telemt.toml нет — ключи попадут в конфиг при установке (extras сохранены).")
+        _pause()
+        return
+    from chimera.modules.telemt_expert import _merge_key_into_lines
+    from datetime import datetime as _dt
+
+    plan: list[tuple[str, str, str]] = []  # (section, key, TOML-литерал)
+    if extras["sni_action"]:
+        plan.append(("censorship", "unknown_sni_action", f'"{extras["sni_action"]}"'))
+    if extras["tls_domains"]:
+        plan.append(("censorship", "tls_domains",
+                     "[" + ", ".join(f'"{d}"' for d in extras["tls_domains"]) + "]"))
+    if extras["ad_tag"]:
+        plan.append(("general", "ad_tag", f'"{extras["ad_tag"]}"'))
+    if extras["metrics_port"]:
+        plan.append(("server", "metrics_port", str(extras["metrics_port"])))
+        if extras["metrics_whitelist"]:
+            _wl = ", ".join(f'"{x.strip()}"' for x in extras["metrics_whitelist"].split(",") if x.strip())
+            plan.append(("server", "metrics_whitelist", f"[{_wl}]"))
+
+    _bck = CONFIG_FILE.with_name(CONFIG_FILE.name + ".backup-" + _dt.now().strftime("%Y%m%d-%H%M%S"))
+    _bck.write_text(CONFIG_FILE.read_text())
+    try:
+        _bck.chmod(0o640)
+    except Exception:
+        pass
+    merged = CONFIG_FILE.read_text().splitlines()
+    for section, key, toml_val in plan:
+        merged = _merge_key_into_lines(merged, section, key, toml_val)
+    tmp = CONFIG_FILE.with_suffix(".toml.tmp")
+    tmp.write_text("\n".join(merged) + "\n")
+    try:
+        tmp.chmod(0o640)
+    except Exception:
+        pass
+    tmp.replace(CONFIG_FILE)
+    os.utime(CONFIG_FILE)  # touch mtime → SIGHUP-хотрелоад движка видит изменение
+
+    _ok(f"telemt.toml обновлён ({len(plan)} ключ(ей), бэкап {_bck.name}).")
+    needs_restart = any(s == "server" for s, _, _ in plan)
+    if needs_restart:
+        _info("metrics_* не имеет hot-reload — нужен перезапуск движка.")
+        ans = proto_ask(f"{CYAN}Перезапустить telemt сейчас? [y/N]: {NC}", default="N", c=True)
+        if ans.strip().lower() in ("y", "yes", "д", "да"):
+            _run(["systemctl", "restart", SERVICE_NAME])
+            _ok("Движок перезапущен.")
+    else:
+        _run(["systemctl", "kill", "-s", "HUP", SERVICE_NAME])
+        _info("SIGHUP отправлен (все ключи hot-reload).")
+    _pause()
+
+
 def mtproto_menu() -> None:
     """
     Точка входа из _core.py → главное меню VLESS Ultimate → пункт 6.
@@ -4301,6 +4544,39 @@ def mtproto_menu() -> None:
         # Статус Telegram → WARP одной строкой
         _box_kv("TG→WARP:", _telemt_warp_status_line())
 
+        # ── Порт MTProxyL: статус новых подсистем одной строкой ─────────────
+        if CONFIG_FILE.exists():
+            try:
+                from chimera.modules.telemt_engine import engine_status_line
+                _box_kv("Движок:", engine_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_runtime import runtime_status_line
+                _box_kv("DC-API:", runtime_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_dc_watch import dc_watch_status_line
+                _box_kv("DC-watch:", dc_watch_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_shaping import shaping_status_line
+                _box_kv("Шейпинг:", shaping_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_ipblock import ipblock_status_line
+                _box_kv("Блок-лист:", ipblock_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_expert import expert_status_line
+                _box_kv("Эксперт:", expert_status_line())
+            except Exception:
+                pass
+
         _box_row(); _box_sep()
         _box_item("1", "🚀  Установить / переустановить")
         _box_item("2", "👥  Управление пользователями")
@@ -4318,6 +4594,14 @@ def mtproto_menu() -> None:
         _box_item("N", "🌐  Обновить подсети Telegram (RIPE NCC)")
         _box_item("W", "🌀  Telegram через WARP (для RU-серверов)")
         _box_item("P", "🖥️   Telemt Panel (веб-интерфейс)")
+        _box_sep()
+        _box_item("E", "🧪   Эксперт-каталог telemt (все параметры движка)")
+        _box_item("R", "📡  Runtime-обзор (DC · гейты · соединения)")
+        _box_item("D", "🚨  DC-watchdog (доступность DC + авторестарт)")
+        _box_item("A", "⚙️   Движок: своя сборка · откат · CPU/RAM")
+        _box_item("B", "🚥  Шейпинг отдачи per-IPv4 (tc htb)")
+        _box_item("C", "⛔  Блок-лист IP (nftables)")
+        _box_item("V", "🎭  Цензура: SNI-политика · домены · ad_tag · метрики")
         _box_item("8", f"{RED}🗑️   Полное удаление{NC}")
         _box_sep()
         _box_item("Q", "← Назад в главное меню VLESS")
@@ -4626,6 +4910,87 @@ def mtproto_menu() -> None:
                 pass
             except Exception as _pe:
                 _err(f"Ошибка меню Telemt Panel: {_pe}"); _pause()
+
+        # ── Порт MTProxyL: новые подсистемы Telemt ─────────────────────────
+        elif ch == "e":
+            try:
+                from chimera.modules.telemt_expert import expert_menu
+                expert_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _ee:
+                _err(f"Модуль telemt_expert не найден: {_ee}"); _pause()
+            except Exception as _ee:
+                _err(f"Ошибка эксперт-каталога: {_ee}"); _pause()
+
+        elif ch == "r":
+            try:
+                from chimera.modules.telemt_runtime import runtime_menu
+                runtime_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _re_:
+                _err(f"Модуль telemt_runtime не найден: {_re_}"); _pause()
+            except Exception as _re_:
+                _err(f"Ошибка runtime-обзора: {_re_}"); _pause()
+
+        elif ch == "d":
+            if not CONFIG_FILE.exists():
+                _warn("Telemt не установлен."); _pause(); continue
+            try:
+                from chimera.modules.telemt_dc_watch import do_manage_dc_watch
+                do_manage_dc_watch()
+            except _Cancelled:
+                pass
+            except ImportError as _de:
+                _err(f"Модуль telemt_dc_watch не найден: {_de}"); _pause()
+            except Exception as _de:
+                _err(f"Ошибка DC-watchdog: {_de}"); _pause()
+
+        elif ch == "a":
+            try:
+                from chimera.modules.telemt_engine import engine_menu
+                engine_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _ae:
+                _err(f"Модуль telemt_engine не найден: {_ae}"); _pause()
+            except Exception as _ae:
+                _err(f"Ошибка меню движка: {_ae}"); _pause()
+
+        elif ch == "b":
+            if not CONFIG_FILE.exists():
+                _warn("Telemt не установлен."); _pause(); continue
+            try:
+                from chimera.modules.telemt_shaping import shaping_menu
+                shaping_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _be:
+                _err(f"Модуль telemt_shaping не найден: {_be}"); _pause()
+            except Exception as _be:
+                _err(f"Ошибка меню шейпинга: {_be}"); _pause()
+
+        elif ch == "c":
+            try:
+                from chimera.modules.telemt_ipblock import ipblock_menu
+                ipblock_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _ce:
+                _err(f"Модуль telemt_ipblock не найден: {_ce}"); _pause()
+            except Exception as _ce:
+                _err(f"Ошибка блок-листа: {_ce}"); _pause()
+
+        elif ch == "v":
+            if not CONFIG_FILE.exists():
+                _warn("Telemt не установлен."); _pause(); continue
+            try:
+                _menu_censorship()
+            except _Cancelled:
+                pass
+            except Exception as _ve:
+                _err(f"Ошибка меню цензуры: {_ve}"); _pause()
 
         elif ch in ("q", ""):
             break
