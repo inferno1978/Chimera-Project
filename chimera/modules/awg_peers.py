@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .awg_constants import (
@@ -25,7 +25,7 @@ from .awg_constants import (
 )
 from .awg_state import (
     awgs_state_load, awgs_state_save, awgs_state_peer_add, awgs_state_peer_remove,
-    awgs_state_peer_find, awgs_state_peer_update,
+    awgs_state_peer_find, awgs_state_peer_update, awgs_state_peer_rename,
     awgs_state_next_ip, awgs_state_next_ipv6,
     awgs_state_get_params, awgs_state_get_server_pubkey,
     awgs_state_get_port, awgs_state_get_endpoint,
@@ -35,6 +35,7 @@ from .awg_standalone import awgs_generate_keys, awgs_generate_preshared_key, awg
 from .awg_qr import awgs_qr_export_peer
 from .awg_expires import (
     awgs_expires_parse, awgs_expires_compute_iso, awgs_expires_humanize,
+    awgs_expires_remaining,
 )
 
 
@@ -178,6 +179,13 @@ def awg_peer_add(
         warn(f"Имя '{name}' невалидно (1-32 символа, [a-zA-Z0-9_-], не с цифры)")
         return False
 
+    # Порт bivlked v6.5.0: приложение AmneziaWG на Android берёт имя туннеля
+    # из ИМЕНИ ФАЙЛА и файл длиннее 15 символов не импортирует. Само имя
+    # принимается (до 32) — предупреждение, не отказ.
+    if len(name) > 15:
+        warn(f"Имя '{name}' длиннее 15 символов — AmneziaWG (Android) может "
+             f"не импортировать файл конфига по имени туннеля")
+
     if awgs_state_peer_find(name):
         warn(f"Пир '{name}' уже существует")
         return False
@@ -304,8 +312,23 @@ def awg_peer_remove(
             warn(f"Не удалось удалить пира из state")
             return False
 
-    # Удаляем файлы клиента
-    for ext in (".conf", ".vpnuri", "_qr.png"):
+    # ГАРД гонки (порт bivlked v6.5.0): между снятием пира из state и
+    # удалением ФАЙЛОВ конкурентный add/rename (REST API, крон) мог отдать
+    # то же имя новому пиру — его файлы НЕ трогаем, пира из state уже нет.
+    # Сверка через свежую загрузку state (awgs_state_peer_find читает диск).
+    if awgs_state_peer_find(name):
+        core.log_to_file(
+            "WARN",
+            f"awg_peer_remove: имя '{name}' занято новым пиром до удаления "
+            f"файлов — файлы оставлены на месте")
+        success(f"Пир '{name}' удалён (файлы оставлены: имя занято новым пиром)")
+        return True
+
+    # Удаляем файлы клиента. _qr_conf.png добавлен портом v6.6.0-волны:
+    # экспорт создаёт четыре артефакта (.conf/.vpnuri/_qr.png/_qr_conf.png),
+    # а удалялись три — осиротевший _qr_conf.png хранил отозванные ключи
+    # (тот же класс утечки, что закрывал порт bivlked v6.3.6 в awg_qr.py).
+    for ext in (".conf", ".vpnuri", "_qr.png", "_qr_conf.png"):
         p = AWGS_KEYS_DIR / f"{name}{ext}"
         p.unlink(missing_ok=True)
 
@@ -315,6 +338,203 @@ def awg_peer_remove(
         awg_peer_rebuild_conf(apply=True)
 
     success(f"Пир '{name}' удалён")
+    return True
+
+
+# ── RENAME (порт bivlked v6.5.0: без новых ключей) ──────────────────────────
+
+def awg_peer_rename(old: str, new: str, apply: bool = True) -> bool:
+    """
+    Переименовывает пира БЕЗ смены ключей и IP — соединение не прерывается,
+    клиентский конфиг/QR на устройстве остаются рабочими.
+
+    Порт bivlked v6.5.0: имя пира живёт только на сервере (state + имена
+    файлов экспорта), публичный ключ/IP не меняются — переносить нечего,
+    кроме имени. Это переворачивает прежний контракт rename_user_full
+    (remove+add с новыми ключами и повторным импортом конфига).
+
+    Файлы экспорта (4 артефакта awgs_qr_export_peer) переезжают под новое
+    имя. Сбой на середине откатывает файлы и state под старое имя
+    (зеркало апстрима: «маркер пишется последним, сбой возвращает всё
+    назад»). Пир с новым именем не должен существовать; осиротевшие
+    файлы нового имени — отказ (как upstream: «называет эти файлы»).
+    """
+    core = _core_module()
+    info = core.info
+    success = core.success
+    warn = core.warn
+
+    if not _validate_peer_name(old) or not _validate_peer_name(new):
+        warn(f"Имена '{old}'/'{new}' невалидны (1-32 симв, [a-zA-Z0-9_-], "
+             f"не с цифры)")
+        return False
+    if old == new:
+        warn(f"Новое имя совпадает со старым: '{old}'")
+        return False
+
+    peer = awgs_state_peer_find(old)
+    if not peer:
+        warn(f"Пир '{old}' не найден")
+        return False
+    if awgs_state_peer_find(new):
+        warn(f"Пир '{new}' уже существует")
+        return False
+
+    # Порт bivlked v6.5.0: AmneziaWG (Android) не импортирует конфиг,
+    # чьё имя файла длиннее 15 символов — предупреждение, не отказ.
+    if len(new) > 15:
+        warn(f"Имя '{new}' длиннее 15 символов — AmneziaWG (Android) может "
+             f"не импортировать файл конфига по имени туннеля")
+
+    # Осиротевшие файлы нового имени — чужие/остаток прежнего пира:
+    # после переноса они легли бы впритык к новому комплекту.
+    _orphan = [ext for ext in (".conf", ".vpnuri", "_qr.png", "_qr_conf.png")
+               if (AWGS_KEYS_DIR / f"{new}{ext}").exists()]
+    if _orphan:
+        _orphan_names = ", ".join(f"{new}{e}" for e in _orphan)
+        warn(f"Файлы имени '{new}' уже есть без пира "
+             f"({_orphan_names}) — уберите их и повторите")
+        return False
+
+    # 1. Файлы экспорта: старое имя → новое (собираем перенос для отката)
+    moved: list = []
+    for ext in (".conf", ".vpnuri", "_qr.png", "_qr_conf.png"):
+        src = AWGS_KEYS_DIR / f"{old}{ext}"
+        if src.exists():
+            dst = AWGS_KEYS_DIR / f"{new}{ext}"
+            try:
+                src.replace(dst)
+                moved.append((src, dst))
+            except OSError as e:
+                _awgs_peer_rename_rollback(moved, old)
+                warn(f"Не удалось перенести {src.name}: {e} — откат, "
+                     f"ничего не изменено")
+                return False
+
+    # 2. State: имя пира (ключи/IP/срок/owner — как были). Хелпер сам
+    #    отказывает, если имя new занято конкурентным add между нашими
+    #    проверкой и записью.
+    if not awgs_state_peer_rename(old, new):
+        _awgs_peer_rename_rollback(moved, old)
+        warn("Не удалось переименовать пира в state (имя занято?) — "
+             "откат, ничего не изменено")
+        return False
+
+    # 3. Перестройка awg0.conf + syncconf: содержимое [Peer] не меняется
+    #    (ключи/IP прежние) — обновляется только имя-комментарий секции.
+    if apply:
+        info("Применение изменений (syncconf)...")
+        if not awg_peer_rebuild_conf(apply=True):
+            # Откат: state под старое имя, файлы назад
+            awgs_state_peer_rename(new, old)
+            _awgs_peer_rename_rollback(moved, old)
+            warn(f"syncconf не удался — откат, пир '{old}' не переименован")
+            return False
+
+    success(f"Пир '{old}' переименован в '{new}' (ключи и соединение "
+            f"сохранены — конфиг клиента НЕ нужно переимпортировать)")
+    return True
+
+
+def _awgs_peer_rename_rollback(moved: list, old: str) -> None:
+    """Откат переноса файлов rename: всё, что успели перенести — назад."""
+    for src, dst in moved:
+        try:
+            dst.replace(src)
+        except OSError:
+            core = _core_module()
+            core.log_to_file(
+                "ERROR", f"rename rollback: {dst} → {src} не удался — "
+                f"файл остался под новым именем")
+
+
+# ── EXPIRY (порт bivlked v6.4.0: set/extend/clear без новых ключей) ─────────
+
+def awg_peer_expiry(name: str, action: str = "show",
+                    duration: str = "") -> bool:
+    """
+    Срок действия существующего пира: set/extend/clear (порт bivlked
+    v6.4.0). Ключи, peer и .conf не трогаются — раньше продлить можно было
+    только remove+add с новыми ключами и повторным импортом конфига.
+
+      • set <срок>     — срок от текущего момента
+      • extend <срок>  — прибавить к текущему (истёкший, но не удалённый
+                         кроном — от текущего момента; нет срока — отказ
+                         с подсказкой set)
+      • clear          — бессрочный
+      • show (дефолт)  — показать текущий
+    """
+    core = _core_module()
+    info = core.info
+    success = core.success
+    warn = core.warn
+
+    action = (action or "show").strip().lower()
+    if action not in ("show", "set", "extend", "clear"):
+        warn(f"Неизвестное действие expiry: '{action}' "
+             f"(ожидается: set, extend или clear; без действия — показать)")
+        return False
+    if action in ("show", "clear") and duration:
+        warn(f"expiry {action} не принимает срок, получено: '{duration}'")
+        return False
+    if action in ("set", "extend") and not duration:
+        warn(f"Укажите срок: expiry {name} {action} 30d "
+             f"(форматы 1h, 12h, 1d, 7d, 30d, 4w)")
+        return False
+
+    peer = awgs_state_peer_find(name)
+    if not peer:
+        warn(f"Пир '{name}' не найден")
+        return False
+
+    current = peer.get("expires_at", "")
+
+    if action == "show":
+        if not current:
+            info(f"Пир '{name}': бессрочный")
+        else:
+            info(f"Пир '{name}': срок до {current} "
+                 f"({awgs_expires_humanize(current)})")
+        return True
+
+    if action == "clear":
+        if not awgs_state_peer_update(name, expires_at=""):
+            warn("Не удалось сохранить срок в state")
+            return False
+        success(f"Пир '{name}': срок снят (бессрочный)")
+        return True
+
+    # set / extend — нужен валидный duration
+    delta = awgs_expires_parse(duration)
+    if delta is None:
+        warn(f"Невалидный срок '{duration}'. Примеры: 1h, 12h, 7d, 30d, 4w "
+             f"(число 1..999999)")
+        return False
+
+    if action == "extend":
+        if not current:
+            warn(f"У пира '{name}' нет срока, продлевать нечего: задайте его "
+                 f"через expiry {name} set {duration}")
+            return False
+        # Истёкший, но ещё не удалённый кроном продлевается от текущего
+        # момента, а не от прошедшей даты (порт семантики v6.4.0).
+        base = awgs_expires_remaining(current)
+        if base is None or base <= timedelta(0):
+            new_iso = awgs_expires_compute_iso(delta)
+        else:
+            new_iso = (datetime.now(timezone.utc)
+                       + base + delta).isoformat()
+    else:  # set
+        new_iso = awgs_expires_compute_iso(delta)
+
+    if not awgs_state_peer_update(name, expires_at=new_iso):
+        warn("Не удалось сохранить срок в state")
+        return False
+    # Метка в state — крон awgs_expires_check сверяет её ещё раз перед
+    # удалением (гвард гонки в awg_expires.py): продление в секунду
+    # срабатывания крона не теряется.
+    success(f"Пир '{name}': срок {'продлён до' if action == 'extend' else 'задан'} "
+            f"{new_iso} ({awgs_expires_humanize(new_iso)})")
     return True
 
 
@@ -332,8 +552,9 @@ def awg_peer_remove(
 #      no-op. Иначе генерируем имя пира из email (sanitized), создаём peer
 #      с owner_email = user.email.
 #    remove_user_full(user): находим peer по owner_email, удаляем.
-#    rename_user_full: remove + add (ключи меняются — AWG не поддерживает
-#      rename in-place).
+#    rename_user_full: переименование пира in-place БЕЗ смены ключей
+#      (порт bivlked v6.5.0) — конфиг клиента остаётся рабочим;
+#      fallback на remove+add только при отказе in-place.
 # ══════════════════════════════════════════════════════════════════════════════
 def _peer_name_from_email(email: str) -> str:
     """Генерирует имя пира из email: alice@x.com → alice.
@@ -453,12 +674,42 @@ def remove_user(name: str) -> bool:
 
 
 def rename_user_full(old_user: dict, new_user: dict) -> bool:
-    """Rename = remove + add (AWG не поддерживает rename in-place —
-    ключи пересоздаются, клиент получает новый .conf)."""
+    """Переименование юзера → переименование его AWG-пира БЕЗ смены ключей
+    (порт bivlked v6.5.0 в волну v6.6.0).
+
+    Прежний контракт «remove + add» пересоздавал ключи — клиент обязан
+    был переимпортировать .conf/QR. In-place rename оставляет клиентский
+    конфиг рабочим: переезжает только имя (state + файлы экспорта).
+    Пира с новым именем нет → fallback на ensure (создание нового).
+    """
     try:
-        ok1 = remove_user_full(old_user)
-        ok2 = ensure_user_full(new_user)
-        return ok1 and ok2
+        from chimera.modules.awg_state import (
+            awgs_state_is_installed, awgs_state_find_peer_by_owner,
+        )
+        if not awgs_state_is_installed():
+            return True  # AWG не установлен — пропускаем
+        old_email = (old_user.get("email") or "").strip()
+        new_email = (new_user.get("email") or "").strip()
+        if not old_email or not new_email:
+            return False
+        peer = awgs_state_find_peer_by_owner(old_email)
+        if not peer:
+            # не было пира — создать под новое имя (прежняя семантика)
+            return ensure_user_full(new_user)
+        new_name = _peer_name_from_email(new_email)
+        if not new_name:
+            return False
+        if new_name == peer.get("name"):
+            # имя пира уже соответствует — только перевязать owner_email
+            return awgs_state_peer_update(peer["name"], owner_email=new_email)
+        if awgs_state_peer_find(new_name):
+            # имя занято чужим пиром — перевязать owner_email (имя оставляем)
+            return awgs_state_peer_update(peer["name"], owner_email=new_email)
+        ok = awg_peer_rename(peer["name"], new_name, apply=True)
+        if not ok:
+            return False
+        # перевязка владельца (peer уже под новым именем)
+        return awgs_state_peer_update(new_name, owner_email=new_email)
     except Exception:
         return False
 
@@ -904,6 +1155,8 @@ def do_manage_awg_peers() -> None:
         _box_item("4", f"Статистика трафика")
         _box_item("5", f"Изменить параметр (dns/expires)")
         _box_item("6", f"Показать QR-код клиента")
+        _box_item("7", f"Переименовать (без смены ключей)")
+        _box_item("8", f"Срок действия: продлить/задать/снять")
         _box_item("M", f"Mieru-обёртка (клиент AWG через mieru)")
         _box_item("Q", f"Назад")
         _box_bottom()
@@ -975,8 +1228,73 @@ def do_manage_awg_peers() -> None:
             except ImportError as _e:
                 warn(f"Модуль AWG×Mieru addon не найден: {_e}")
             input(f"{BLUE}Нажмите Enter...{NC}")
+        elif ch == "7":
+            print()
+            _box_top("ПЕРЕИМЕНОВАНИЕ КЛИЕНТА (БЕЗ СМЕНЫ КЛЮЧЕЙ)")
+            _box_row()
+            _box_row(f"  {core.DIM}Ключи и IP сохраняются — соединение не прерывается,{NC}")
+            _box_row(f"  {core.DIM}конфиг/QR на устройстве клиента остаются рабочими.{NC}")
+            _box_row(f"  {core.DIM}Переезжают только имя в state и файлы экспорта.{NC}")
+            _box_bottom()
+            old = core._box_ask("Текущее имя клиента")
+            if old:
+                new = core._box_ask("Новое имя (1-32, [a-zA-Z0-9_-])")
+                if new:
+                    awg_peer_rename(old, new)
+            input(f"{BLUE}Нажмите Enter...{NC}")
+        elif ch == "8":
+            _awgs_peers_menu_expiry()
+            input(f"{BLUE}Нажмите Enter...{NC}")
         elif ch in ("q", ""):
             break
+
+
+def _awgs_peers_menu_expiry() -> None:
+    """Подменю срока действия пира (порт bivlked v6.4.0: set/extend/clear)."""
+    core = _core_module()
+    _box_top = core._box_top
+    _box_row = core._box_row
+    _box_item = core._box_item
+    _box_bottom = core._box_bottom
+    warn = core.warn
+    CYAN, NC, DIM = core.CYAN, core.NC, core.DIM
+
+    print()
+    name = core._box_ask("Имя клиента")
+    if not name:
+        return
+    # Текущий срок — сразу в карточку выбора действия
+    peer = awgs_state_peer_find(name)
+    if not peer:
+        warn(f"Пир '{name}' не найден")
+        return
+    _cur = peer.get("expires_at", "")
+    _cur_h = (awgs_expires_humanize(_cur) if _cur else "бессрочно")
+
+    print()
+    _box_top(f"СРОК ДЕЙСТВИЯ: {name}")
+    _box_row()
+    _box_row(f"  Текущий: {_cur_h}{f'  ({_cur})' if _cur else ''}")
+    _box_row()
+    _box_item("1", f"Задать срок заново (от текущего момента)")
+    _box_item("2", f"Продлить текущий (прибавить к нему)")
+    _box_item("3", f"Снять срок (бессрочный)")
+    _box_bottom()
+    ch = input(f"{CYAN}Действие [1/3, Enter=показать]:{NC} ").strip()
+
+    if ch in ("", "0"):
+        awg_peer_expiry(name, "show")
+        return
+    if ch == "3":
+        awg_peer_expiry(name, "clear")
+        return
+    if ch not in ("1", "2"):
+        warn("Введите 1, 2 или 3")
+        return
+    duration = core._box_ask("Срок (1h/12h/7d/30d/4w, число 1..999999)")
+    if not duration:
+        return
+    awg_peer_expiry(name, "set" if ch == "1" else "extend", duration)
 
 
 def _awgs_peers_menu_add() -> None:

@@ -125,6 +125,73 @@ def awgs_qr_build_client_conf(peer: dict, server_state: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ── ACL-маска каталога (порт bivlked v6.4.1, #437) ──────────────────────────
+
+def awgs_qr_acl_mask_restore(path: Path, need_x: bool = False) -> bool:
+    """Возвращает маску ACL файла/каталога, обнулённую chmod'ом.
+
+    Порт awg_mktemp_client/awg_client_dir_ensure из bivlked v6.4.1:
+    если админ выдал отдельному пользователю (например, боту, читающему
+    экспорт) доступ к /root/awg/keys через default ACL, то chmod 0600
+    на созданном файле ПЕРЕСЧИТЫВАЕТ маску ACL в '---' — именованная
+    запись пользователя остаётся, но перестаёт действовать. Файл при
+    этом носит маркер '+' в ls -l. Лечение: вернуть группе-классу
+    права из default-маски РОДИТЕЛЬСКОГО каталога (r/w для файлов;
+    +x для каталогов) — как дало бы чистое наследование.
+
+    Без ACL (нет '+') — no-op: файл остаётся 600, как раньше.
+    Нет getfacl / маска не читается — no-op (fail-closed: лучше НЕ
+    дать доступ, чем дать его в обход ACL каталога — зеркало
+    апстрима). Ключи сервера сюда не подаются — те всегда 600
+    (upstream: «Ключи остаются 600 в любом случае»).
+
+    Возвращает True, если маска восстановлена (или не требовалась).
+    """
+    core = _core_module()
+    try:
+        parent = path.parent
+        # Маркер ACL: 11-й символ режима из 'ls -ld' ('+' = расширенные
+        # записи). Как в апстриме: '[[ "$(ls -ld)" =~ ^.{10}\+ ]]'.
+        r = core._run(["ls", "-ld", str(path)], capture=True,
+                      check=False, quiet=True)
+        mode_field = (r.stdout or "").split()
+        if not mode_field or len(mode_field[0]) < 11 \
+                or mode_field[0][10] != "+":
+            return True  # ACL нет — восстанавливать нечего
+        # Default-маска каталога: строки вида 'mask::rw-' / 'mask::rwx'
+        g = core._run(["getfacl", "-cdp", str(parent)], capture=True,
+                      check=False, quiet=True)
+        mask = ""
+        for line in (g.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("mask::"):
+                mask = line[len("mask::"):]
+                break
+        if not mask or mask == "---":
+            return True  # нечитаемая/пустая маска — не расшариваем вслепую
+        perm = ""
+        if len(mask) > 0 and mask[0] == "r":
+            perm += "r"
+        if len(mask) > 1 and mask[1] == "w":
+            perm += "w"
+        if need_x and len(mask) > 2 and mask[2] == "x":
+            perm += "x"
+        if not perm:
+            return True
+        rc = core._run(["chmod", f"g={perm}", str(path)], capture=True,
+                       check=False, quiet=True)
+        if rc.returncode != 0:
+            core.log_to_file(
+                "WARNING",
+                f"ACL-маска для {path} не восстановлена (chmod g={perm}): "
+                f"{(rc.stderr or '').strip()[:200]}")
+            return False
+        return True
+    except Exception as e:
+        core.log_to_file("WARNING", f"awgs_qr_acl_mask_restore({path}): {e}")
+        return False
+
+
 # ── Сохранение клиентского конфига в файл ───────────────────────────────────
 
 def awgs_qr_save_client_conf(peer: dict, server_state: dict) -> Optional[Path]:
@@ -136,6 +203,9 @@ def awgs_qr_save_client_conf(peer: dict, server_state: dict) -> Optional[Path]:
         # 0o700 чтобы другие локальные юзеры не могли читать содержимое.
         try:
             AWGS_KEYS_DIR.chmod(0o700)
+            # порт bivlked v6.4.1: chmod 0700 на каталоге с default-ACL
+            # обнуляет маску — вернуть из default-маски родителя (+x)
+            awgs_qr_acl_mask_restore(AWGS_KEYS_DIR, need_x=True)
         except Exception as e:
             # Тихий провал chmod на директории с секретами недопустим —
             # логируем WARNING, чтобы админ заметил в /var/log/chimera.log.
@@ -145,6 +215,8 @@ def awgs_qr_save_client_conf(peer: dict, server_state: dict) -> Optional[Path]:
         content = awgs_qr_build_client_conf(peer, server_state)
         path.write_text(content)
         path.chmod(0o600)
+        # порт bivlked v6.4.1: доступ бота-читателя (default ACL каталога)
+        awgs_qr_acl_mask_restore(path)
         return path
     except Exception as e:
         core = _core_module()
@@ -321,6 +393,8 @@ def awgs_qr_save_png(content: str, path: Path) -> bool:
         # другими юзерами), но отдавать 500 на QR-запрос тоже неправильно
         # (QR валиден). Админ должен заметить в логе и починить права.
         core.log_to_file("WARNING", f"chmod 0o600 failed for PNG {path}: {e}")
+    # порт bivlked v6.4.1: доступ бота-читателя (default ACL каталога)
+    awgs_qr_acl_mask_restore(path)
     return True
 
 
@@ -366,6 +440,8 @@ def awgs_qr_export_peer(peer: dict, show_terminal: bool = True) -> dict:
     try:
         AWGS_KEYS_DIR.mkdir(parents=True, exist_ok=True)
         AWGS_KEYS_DIR.chmod(0o700)
+        # порт bivlked v6.4.1: маска default-ACL каталога при chmod 0700
+        awgs_qr_acl_mask_restore(AWGS_KEYS_DIR, need_x=True)
     except Exception as e:
         # Тихий провал chmod на директории с секретами недопустим —
         # логируем WARNING. Продолжаем работу: файлы всё равно запишутся,
@@ -437,6 +513,8 @@ def awgs_qr_export_peer(peer: dict, show_terminal: bool = True) -> dict:
         uri_path = AWGS_KEYS_DIR / f"{name}.vpnuri"
         uri_path.write_text(vpn_uri + "\n")
         uri_path.chmod(0o600)
+        # порт bivlked v6.4.1: доступ бота-читателя (default ACL каталога)
+        awgs_qr_acl_mask_restore(uri_path)
     except OSError as e:
         # .vpnuri содержит приватный ключ + PSK — тихий провал записи
         # недопустим, логируем WARNING; в возвращаемом dict — None

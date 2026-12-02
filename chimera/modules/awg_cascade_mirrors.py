@@ -53,7 +53,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from chimera.modules.awg_constants import (
-    AWGS_RU_ZONE_URL, AWGS_RU_ZONE_FALLBACK_GH,
+    AWGS_RU_ZONE_URL, AWGS_RU_ZONE_FALLBACK_GH, AWGS_RU_ZONE_URL_IPVERSE,
 )
 from chimera.modules.github_mirrors import GITHUB_PROXY_HOSTS
 
@@ -64,13 +64,14 @@ from chimera.modules.github_mirrors import GITHUB_PROXY_HOSTS
 def get_ru_zone_mirrors() -> list[str]:
     """Упорядоченный список URL для скачивания ru.zone.
 
-    Порядок:
+    Порядок (порт bivlked v6.3.11 — ipverse вторым источником):
       1. Прямой ipdeny.com (primary — обновляется ежедневно)
-      2. GitHub raw bivlked/amneziawg-installer@v6.2.2/cascade/ru.zone
+      2. ipverse/country-ip-blocks (данные региональных регистраторов;
+         живой список, когда ipdeny недоступен)
+         + 3 GitHub-прокси поверх него (РФ-доступность)
+      3. GitHub raw bivlked/amneziawg-installer@v6.2.2/cascade/ru.zone
          (fallback — статический снимок, тег согласован с апстримом)
-      3. 3 GitHub-прокси (ghproxy.net, gh-proxy.com, gh.llkk.cc) оборачивают
-         GitHub raw URL (для РФ где raw.githubusercontent.com
-         заблокирован)
+         + 3 GitHub-прокси поверх него
 
     Возвращает:
       Упорядоченный список URL.
@@ -81,11 +82,22 @@ def get_ru_zone_mirrors() -> list[str]:
     if AWGS_RU_ZONE_URL:
         urls.append(AWGS_RU_ZONE_URL)
 
-    # 2. Fallback — GitHub raw
+    # 2. Второй источник — ipverse (порт bivlked v6.3.11): ЖИВОЙ список
+    #    (обновляется), поэтому стоит ДО статического снимка. + прокси.
+    if AWGS_RU_ZONE_URL_IPVERSE:
+        urls.append(AWGS_RU_ZONE_URL_IPVERSE)
+        for proxy_host in GITHUB_PROXY_HOSTS:
+            if not proxy_host:
+                continue
+            urls.append(
+                f"https://{proxy_host}/{AWGS_RU_ZONE_URL_IPVERSE}"
+            )
+
+    # 3. Fallback — GitHub raw (снимок)
     if AWGS_RU_ZONE_FALLBACK_GH:
         urls.append(AWGS_RU_ZONE_FALLBACK_GH)
 
-        # 3. GitHub-прокси для raw URL
+        # GitHub-прокси для raw URL
         # raw.githubusercontent.com/bivlked/amneziawg-installer/v6.2.2/cascade/ru.zone
         # Прокси оборачивают полный https://raw.githubusercontent.com/... URL
         for proxy_host in GITHUB_PROXY_HOSTS:
@@ -98,7 +110,7 @@ def get_ru_zone_mirrors() -> list[str]:
     return urls
 
 
-# Количество зеркал — 1 ipdeny + 1 raw + 3 прокси = 5.
+# Количество зеркал — 1 ipdeny + 1 ipverse + 3 прокси + 1 raw + 3 прокси = 9.
 RU_ZONE_MIRRORS_COUNT: int = len(get_ru_zone_mirrors())
 
 

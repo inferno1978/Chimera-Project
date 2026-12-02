@@ -77,6 +77,14 @@ FILE_TARGETS: list = [
     ("manage_amneziawg.sh", "port",
      "chimera/modules/awg_{peers,diagnose,uninstall,backup}.py"),
     ("CHANGELOG", "info", "источник синк-отчёта (сами секции ниже)"),
+    # EN-локализация скриптов апстрима (появились в волне v6.3.10-v6.6.0):
+    # у Химеры свой русский TUI — переводить нечего, порта нет.
+    ("awg_common_en.sh", "ignore", "EN-локализация апстрима — не переносить"),
+    ("install_amneziawg_en.sh", "ignore", "EN-локализация апстрима — не переносить"),
+    ("manage_amneziawg_en.sh", "ignore", "EN-локализация апстрима — не переносить"),
+    ("CHANGELOG.en", "info", "EN-ченджлог (справочно; секции — из CHANGELOG.md)"),
+    # CI-веркфлоу апстрима (GitHub Actions) — к порту отношения не имеют.
+    (".github/", "ignore", "CI-веркфлоу апстрима — не переносить"),
     ("docs/", "ignore", "—"),
     ("signing/", "ignore", "—"),
     ("tests/", "ignore", "—"),
@@ -145,14 +153,24 @@ def extract_changelog_sections(text: str, versions: list) -> dict:
     """Из CHANGELOG.md апстрима — секции '## [X.Y.Z] …' до следующей '## ['.
 
     Возвращает {version: section_text}. Версии не из списка — мимо.
+
+    ФИКС v6.6.0-волны (дефект, всплывший живым прогоном): теги апстрима
+    С префиксом 'v' ('v6.6.0' — как их отдаёт git ls-remote), а заголовки
+    секций ченджлога — БЕЗ него ('## [6.6.0]'). Прямое сравнение ключей
+    'v6.6.0' != '6.6.0' давало пустой отчёт «секция CHANGELOG не найдена»
+    по всем версиям волны. Сравнение — после нормализации: снятие
+    ведущего 'v' с обеих сторон; ключи возвращаемого словаря — в том
+    виде, в каком версии переданы на вход (v-префикс сохраняется,
+    как ждёт render_report).
     """
     sections: dict = {}
+    want = {v.strip().lstrip("v"): v for v in versions if v}
     # '^## [' с многострочным захватом до следующего заголовка '## ['
     for m in re.finditer(r"^## \[([^\]]+)\][^\n]*\n(.*?)(?=^## \[|\Z)",
                          text, re.M | re.S):
-        ver = m.group(1).strip()
-        if ver in versions:
-            sections[ver] = m.group(2).strip()
+        ver_key = m.group(1).strip().lstrip("v")
+        if ver_key in want:
+            sections[want[ver_key]] = m.group(2).strip()
     return sections
 
 

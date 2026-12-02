@@ -66,6 +66,37 @@ AWGS_RU_ZONE_FALLBACK_FILE: Path = AWGS_CASCADE_DIR / "ru.zone.fallback"
 AWGS_ROUTING_SCRIPT:  Path = AWGS_CASCADE_DIR / "awg-routing.sh"
 AWGS_IPSET_NAME:      str  = "awg_ru_networks"
 
+# Второй источник ru.zone — ipverse/country-ip-blocks (порт bivlked
+# v6.3.11): данные региональных регистраторов, берётся, когда ipdeny.com
+# недоступен; ДО статического GitHub-снимка в цепочке зеркал.
+AWGS_RU_ZONE_URL_IPVERSE: str = (
+    "https://raw.githubusercontent.com/ipverse/country-ip-blocks/"
+    "master/country/ru/ipv4-aggregated.txt"
+)
+
+# EXTRA_FOREIGN_NETS (порт bivlked v6.6.0, #440): адреса/сети, которые
+# надо вести через зарубежный выход ВОПРЕКИ российскому списку — пара к
+# прямому плечу: кэши YouTube/Google стоят в сетях российских операторов,
+# по адресу это Россия → без этого списка идут напрямую с entry. Отдельный
+# ipset + mark-правило; список в state (ключ ниже), применяется только в
+# однотуннельном каскаде (в LB-режиме пункт меню предупреждает).
+AWGS_EXTRA_FOREIGN_SET:    str  = "awg_extra_foreign"
+AWGS_EXTRA_FOREIGN_KEY:    str  = "cascade_extra_foreign"
+
+# ── block-ru (порт bivlked v6.3.10–v6.3.13, D#418) ─────────────────────────
+# «manage block-ru»: клиентам VPN закрывается выход на российские IPv4.
+# REJECT первым правилом FORWARD (-i awg0), список РФ-сетей в ipset
+# (источники ipdeny → ipverse → снимок; гварды волны v6.3.11-v6.3.13:
+# /8-гард, Docker-aware статус, таймаут apt). Пути зеркалят апстрим
+# (админская мышечная память), файлы — в /root/awg/.
+AWGS_BLOCK_RU_SET:    str  = "awg_block_ru"
+AWGS_BLOCK_RU_ZONE:   Path = AWGS_AWG_DIR / "block-ru.zone"
+AWGS_BLOCK_RU_EXTRA:  Path = AWGS_AWG_DIR / "block-ru.extra"
+AWGS_BLOCK_RU_LOCK:   Path = AWGS_AWG_DIR / ".block-ru.lock"
+AWGS_BLOCK_RU_UNIT:   Path = Path("/etc/systemd/system/awg-block-ru.service")
+AWGS_BLOCK_RU_CRON:   Path = Path("/etc/cron.d/awg-block-ru")
+AWGS_BLOCK_RU_SCRIPT: Path = Path("/usr/local/sbin/awg-block-ru.sh")
+
 # Cron-файлы
 AWGS_CRON_EXPIRES:    Path = Path("/etc/cron.d/awg-standalone-expires")
 AWGS_CRON_RU_UPDATE:  Path = Path("/etc/cron.d/awg-cascade-ru-update")
@@ -369,12 +400,15 @@ AWGS_RU_ZONE_FALLBACK_GH: str = (
 # ── Синк с апстримом bivlked/amneziawg-installer ────────────────────────────
 # Тег апстрима, ДО КОТОРОГО включительно перенесены изменения в AWG-стек
 # Химеры (генератор обфускации, PPA-логика, dpkg-опции, QR-экспорт,
-# ListenPort-парсинг и т.д.). Единая точка правды для дев-скрипта
+# ListenPort-парсинг, а волной до v6.6.0 ещё: block-ru, rename/expiry
+# без смены ключей, ACL-маска, EXTRA_FOREIGN_NETS, ipverse-источник,
+# Secure-Boot-хинт, гонки remove/cron, uninstall-гард бэкапа).
+# Единая точка правды для дев-скрипта
 # chimera/scripts/upstream_awg_sync.py: он сравнивает этот тег с тегами
 # апстрима (git ls-remote) и репортит, что появилось нового и в какие
 # модули Химеры это стоит переносить. После КАЖДОГО порта волны — бампить
 # сюда последний перенесённый тег.
-AWGS_UPSTREAM_SYNCED_TAG: str = "v6.3.9"
+AWGS_UPSTREAM_SYNCED_TAG: str = "v6.6.0"
 
 # ── Имена спец-пиров ────────────────────────────────────────────────────────
 AWGS_CASCADE_ENTRY_PEER: str = "cascade_entry"   # пир на AWG0 для подключения к AWG1
