@@ -682,7 +682,8 @@ class TestFmtAndRows(unittest.TestCase):
         acc = {TAG_A: {"up": 100, "down": 900},
                TAG_B: {"up": 10, "down": 10}}
         rows = _tw_distribution_rows(acc, {TAG_A: "RU1", TAG_B: "RU2"})
-        self.assertEqual(rows[0], "• <code>RU1</code> — 1000 Б (98%)")
+        # лидер окна (RU1, 98%) помечен ★ — кейс 02.12.2026
+        self.assertEqual(rows[0], "★ <code>RU1</code> — 1000 Б (98%)")
         self.assertEqual(rows[1], "• <code>RU2</code> — 20 Б (2%)")
 
     def test_rows_percent_only(self):
@@ -690,7 +691,7 @@ class TestFmtAndRows(unittest.TestCase):
         acc = {TAG_A: {"up": 75, "down": 0}, TAG_B: {"up": 25, "down": 0}}
         rows = _tw_distribution_rows(acc, {}, include_percent=True,
                                      include_bytes=False)
-        self.assertEqual(rows[0], "• <code>chain-exit-1</code> — 75%")
+        self.assertEqual(rows[0], "★ <code>chain-exit-1</code> — 75%")
 
     def test_rows_zero_total(self):
         from chimera.modules.exit_traffic_watcher import _tw_distribution_rows
@@ -861,6 +862,110 @@ class TestTagNames(unittest.TestCase):
     def test_empty(self):
         from chimera.modules.exit_traffic_watcher import _tw_tag_names
         self.assertEqual(_tw_tag_names([], {}), ({}, {}))
+
+
+class TestActiveNodeLine(unittest.TestCase):
+    """Активная нода «раз и навсегда» (кейс 02.12.2026): _tw_leader /
+    _tw_active_line — лидер окна без порогов доминирования (при
+    равномерном roundRobin доминанта не возникает, а «кто сейчас в
+    работе» обязан быть виден), пометка ★ лидера в строках."""
+
+    def test_leader_found(self):
+        from chimera.modules.exit_traffic_watcher import _tw_leader
+        lead = _tw_leader({TAG_A: {"up": 700, "down": 100},
+                           TAG_B: {"up": 10, "down": 10}})
+        self.assertEqual(lead["tag"], TAG_A)
+        self.assertEqual(lead["bytes"], 800)
+        self.assertEqual(lead["total"], 820)
+        self.assertAlmostEqual(lead["share"], 100.0 * 800 / 820)
+
+    def test_leader_no_threshold(self):
+        """В отличие от _tw_dominant: доля 53% < 60% — лидер ЕСТЬ"""
+        from chimera.modules.exit_traffic_watcher import (
+            _tw_leader, _tw_dominant)
+        acc = {TAG_A: {"up": 380, "down": 0},
+               TAG_B: {"up": 330, "down": 0},
+               "chain-exit-3": {"up": 290, "down": 0}}
+        lead = _tw_leader(acc)
+        self.assertEqual(lead["tag"], TAG_A)   # 53% < 60%: dominant=None
+        self.assertIsNone(_tw_dominant(acc, 60, 1))
+
+    def test_leader_empty(self):
+        from chimera.modules.exit_traffic_watcher import _tw_leader
+        self.assertIsNone(_tw_leader({}))
+        self.assertIsNone(_tw_leader({TAG_A: {"up": 0, "down": 0}}))
+
+    def test_active_line_dominant(self):
+        """Доля ≥ 50% — «активная» честно, жирная метка."""
+        from chimera.modules.exit_traffic_watcher import _tw_active_line
+        acc = {TAG_A: {"up": 700, "down": 100},
+               TAG_B: {"up": 10, "down": 10}}
+        line = _tw_active_line(acc, {TAG_A: "RU1", TAG_B: "RU2"})
+        self.assertEqual(
+            line, "Активная нода: <b><code>RU1</code></b> (98% окна)")
+
+    def test_active_line_spread_round_robin(self):
+        """Доля < 50% при нескольких нодах — лидер + честная пометка
+        «распределён по N нодам» (roundRobin делит соединения);
+        доля ≥ 50% — доминантная ветка без пометки."""
+        from chimera.modules.exit_traffic_watcher import _tw_active_line
+        acc3 = {TAG_A: {"up": 380, "down": 0},
+                TAG_B: {"up": 330, "down": 0},
+                "chain-exit-3": {"up": 290, "down": 0}}
+        line3 = _tw_active_line(acc3, {TAG_A: "RU1", TAG_B: "RU2",
+                                       "chain-exit-3": "RU3"})
+        self.assertEqual(
+            line3, "Активная нода: <code>RU1</code> "
+                   "(38% окна, распределён по 3 нодам)")
+        acc2 = {TAG_A: {"up": 510, "down": 0},
+                TAG_B: {"up": 490, "down": 0}}
+        line2 = _tw_active_line(acc2, {TAG_A: "RU1", TAG_B: "RU2"})
+        self.assertEqual(
+            line2, "Активная нода: <b><code>RU1</code></b> (51% окна)")
+
+    def test_active_line_conn_metric(self):
+        from chimera.modules.exit_traffic_watcher import _tw_active_line
+        acc = {TAG_A: {"up": 90, "down": 0}, TAG_B: {"up": 10, "down": 0}}
+        line = _tw_active_line(acc, {TAG_A: "RU1", TAG_B: "RU2"},
+                               metric="conn")
+        self.assertIn("(90% соединений)", line)
+
+    def test_active_line_empty(self):
+        from chimera.modules.exit_traffic_watcher import _tw_active_line
+        self.assertEqual(_tw_active_line({}, {}), "")
+
+    def test_dominant_change_text_first_fixation(self):
+        """ПУСТОЙ old_name — первая фиксация: без «Переключения»,
+        заголовок и доминирование на месте (кейс 02.12.2026)."""
+        from chimera.modules.exit_traffic_watcher import (
+            _tw_dominant_change_text)
+        txt = _tw_dominant_change_text("RoundRobin", "", "RU1", 72.4,
+                                       720 * MB, 1000 * MB)
+        lines = txt.split("\n")
+        self.assertEqual(len(lines), 2)          # нет строки переключения
+        self.assertEqual(
+            lines[0], "RoundRobin: активная нода <b><code>RU1</code></b>")
+        self.assertIn("72% окна", lines[1])
+        self.assertNotIn("Переключение ноды", txt)
+
+    def test_snapshot_text_leads_with_active_line(self):
+        """Первая строка дайджеста — «Активная нода» (до стратегии),
+        лидер в списке помечен ★."""
+        from chimera.modules.exit_traffic_watcher import _tw_snapshot_text
+        acc = {TAG_A: {"up": 900, "down": 100},
+               TAG_B: {"up": 10, "down": 10}}
+        text = _tw_snapshot_text(acc, {TAG_A: "RU1", TAG_B: "RU2"},
+                                 "roundRobin", "окно", [])
+        first = text.split("\n")[0]
+        self.assertTrue(first.startswith("Активная нода:"))
+        self.assertIn("RU1", first)
+        self.assertIn("★ <code>RU1</code>", text)
+        self.assertIn("• <code>RU2</code>", text)
+
+    def test_snapshot_text_empty_window_no_line(self):
+        from chimera.modules.exit_traffic_watcher import _tw_snapshot_text
+        text = _tw_snapshot_text({}, {}, "roundRobin", "окно", [])
+        self.assertFalse(text.split("\n")[0].startswith("Активная нода:"))
 
 
 class TestCfgIO(unittest.TestCase):
@@ -1041,17 +1146,25 @@ class TestRunOnce(unittest.TestCase):
         self.assertEqual(res["events"], [])
 
     def test_full_cycle_dominant_and_snapshot(self):
-        """Прогон 1 — база; прогон 2 — трафик на A (доминирование, без
-        события: прошлой доминирующей нет); прогон 3 — трафик переехал
-        на B → traffic_dominant_change; прогон 4 (окно дайджеста истекло)
-        → traffic_snapshot и накопитель сброшен."""
+        """Прогон 1 — база; прогон 2 — трафик на A (доминирование,
+        ПЕРВАЯ фиксация — событие-объявление БЕЗ «Переключения ноды»:
+        кейс 02.12.2026, прежде активная нода могла существовать
+        неделями, ни разу не всплыв событием); прогон 3 — трафик
+        переехал на B → traffic_dominant_change «A → B»; прогон 4
+        (окно дайджеста истекло) → traffic_snapshot, накопитель
+        сброшен, доминанта СОХРАНЕНА (больше не сбрасывается с
+        окном); прогон 5 (новое окно после дайджеста) — трафик на A
+        → смена «B → A» алертится И ПОСЛЕ границы окна (прежний
+        сброс доминанты глотал первую доминанту нового окна молча —
+        смена ноды сразу после дайджеста терялась)."""
+        import time as _t
         import chimera.modules.exit_traffic_watcher as tw
         cfg = {"enabled": True, "snapshot_hours": 12,
                "dominant_min_share_pct": 60, "dominant_min_mb": 1,
                "min_gap_min": 0, "starve_hours": 0}
         self._cfg.write_text(json.dumps(cfg), encoding="utf-8")
 
-        # Прогон 1: базовые счётчики
+        # Прогон 1: базовые счётчики (200 Б < порога МБ — молчим)
         with self._patch_all(stats=self._stats(100, 100, 0, 0)):
             res = tw.run_once()
         self.assertEqual(res["events"], [])
@@ -1061,45 +1174,52 @@ class TestRunOnce(unittest.TestCase):
         # Прогон 2 должен считать дельты БЕЗ дайджеста — имитируем, что
         # дайджест уже отправлялся недавно (первый дайджест после базовой
         # линии уходит сразу; здесь проверяем именно детект доминирования)
-        import time as _t
         st_now = json.loads(self._cfg.read_text())
         st_now["__state__"]["last_snapshot_ts"] = _t.time()
         self._cfg.write_text(json.dumps(st_now), encoding="utf-8")
 
-        # Прогон 2: 10 МБ через A → доминирование A (без события)
+        # Прогон 2: 10 МБ через A → доминирование A → объявление
+        LBL_A = "node-a.example.com"
         with self._patch_all(stats=self._stats(100 + 5 * MB, 100 + 5 * MB,
                                                0, 0)):
             res = tw.run_once()
-        self.assertEqual(res["events"], [])
-        self.assertEqual(res["dominant"]["tag"], TAG_A)
+        self.assertEqual(res["events"], ["traffic_dominant_change"])
+        det = next(d for ev, d, _ in self._details
+                   if ev == "traffic_dominant_change")
+        self.assertIn(
+            f"RoundRobin: активная нода <b><code>{LBL_A}</code></b>", det)
+        self.assertNotIn("Переключение ноды", det)   # первая фиксация
+        self.assertIn("Доминирование: 100%", det)
+        st = json.loads(self._cfg.read_text())["__state__"]
+        self.assertEqual(st["dominant_tag"], TAG_A)
 
         # Прогон 3: трафик переехал на B (16 МБ против 10 МБ A в окне —
         # доля 61% ≥ порога) → смена доминирующей: человекочитаемый
         # заголовок «Режим: активная нода B» + «Переключение ноды: A → B».
         # Метки нод — node_identity-вид: без алиаса домен без дефолтного
         # порта (:443 опускается; IP в тестах не резолвится)
-        LBL_A = "node-a.example.com"
         LBL_B = "node-b.example.com"
         with self._patch_all(stats=self._stats(100 + 5 * MB, 100 + 5 * MB,
                                                9 * MB, 7 * MB)):
             res = tw.run_once()
         self.assertIn("traffic_dominant_change", res["events"])
-        det = next(d for ev, d, _ in self._details
-                   if ev == "traffic_dominant_change")
+        det = [d for ev, d, _ in self._details
+               if ev == "traffic_dominant_change"][-1]
         self.assertIn(
             f"RoundRobin: активная нода <b><code>{LBL_B}</code></b>", det)
         self.assertIn(
             f"Переключение ноды: <code>{LBL_A}</code> → "
             f"<b><code>{LBL_B}</code></b>", det)
-        extra = next(x for ev, _, x in self._details
-                     if ev == "traffic_dominant_change")
+        extra = [x for ev, _, x in self._details
+                 if ev == "traffic_dominant_change"][-1]
         self.assertEqual(extra["strategy"], "RoundRobin")
         self.assertEqual(extra["node_from"], LBL_A)
         self.assertEqual(extra["node_to"], LBL_B)
         st = json.loads(self._cfg.read_text())["__state__"]
         self.assertEqual(st["dominant_tag"], TAG_B)
 
-        # Прогон 4: окно дайджеста истекло → snapshot + сброс накопителя
+        # Прогон 4: окно дайджеста истекло → snapshot; накопитель
+        # сброшен, доминанта B СОХРАНЕНА (переживает границу окна)
         st_now = json.loads(self._cfg.read_text())
         st_now["__state__"]["last_snapshot_ts"] = 0
         self._cfg.write_text(json.dumps(st_now), encoding="utf-8")
@@ -1110,7 +1230,25 @@ class TestRunOnce(unittest.TestCase):
         self.assertIn("traffic_snapshot", res["events"])
         st = json.loads(self._cfg.read_text())["__state__"]
         self.assertEqual(st["acc"], {})          # окно закрыто
-        self.assertEqual(st["dominant_tag"], "")  # доминирование сброшено
+        self.assertEqual(st["dominant_tag"], TAG_B)  # доминанта жива
+
+        # Прогон 5 (новое окно после дайджеста): 20 МБ через A —
+        # доминанта уходит на A → смена B → A ОБЯЗАНА алертиться
+        # (регрессия сброса: прежде первая доминанта нового окна
+        # записывалась молча и переключение терялось)
+        with self._patch_all(
+                stats=self._stats(100 + 5 * MB + 10 + 10 * MB,
+                                  100 + 5 * MB + 10 + 10 * MB,
+                                  5 * MB + 10 + MB, 6 * MB + 10 + MB)):
+            res = tw.run_once()
+        self.assertIn("traffic_dominant_change", res["events"])
+        det = [d for ev, d, _ in self._details
+               if ev == "traffic_dominant_change"][-1]
+        self.assertIn(
+            f"Переключение ноды: <code>{LBL_B}</code> → "
+            f"<b><code>{LBL_A}</code></b>", det)
+        st = json.loads(self._cfg.read_text())["__state__"]
+        self.assertEqual(st["dominant_tag"], TAG_A)
 
     def test_starve_event(self):
         import chimera.modules.exit_traffic_watcher as tw
@@ -2207,10 +2345,16 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         self.assertIn("соед.", snap)
         # мёртвый awg:de с пометкой health
         self.assertIn("недоступна (health)", snap)
-        # окно закрыто: всё сброшено
+        # строка «Активная нода» — в КАЖДОЙ секции с трафиком
+        # (кейс 02.12.2026) + лидер в списке помечен ★
+        self.assertGreaterEqual(snap.count("Активная нода:"), 2)
+        self.assertIn("★", snap)
+        # окно закрыто: накопитель сброшен; доминанты СОХРАНЕНЫ
+        # (переживают границу окна — регрессия сброса 02.12.2026)
         st = json.loads(self._cfg.read_text())["__state__"]
         self.assertEqual(st["acc"], {})
-        self.assertEqual(st["dominant_tags"], {})
+        self.assertEqual(st["dominant_tags"],
+                         {"awg": "awg:pl1", "mieru": "mieru:de1"})
 
     def test_awg_dominant_change_event(self):
         """Смена AWG-доминанты → traffic_dominant_change с меткой
@@ -2228,9 +2372,17 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         link2 = {"awg1": {"rx": 0, "tx": 0}, "awg2": {"rx": 0, "tx": 0},
                  "awg3": {"rx": 2 * MB, "tx": 3 * MB}}
         with self._patch_all(stats=self._stats(1, 1, 1, 1), link=link2):
-            tw.run_once()
+            res = tw.run_once()
         st = json.loads(self._cfg.read_text())["__state__"]
         self.assertEqual(st["dominant_tags"].get("awg"), "awg:nl1")
+        # первая фиксация nl1 — событие-объявление без «Переключения»
+        # (кейс 02.12.2026)
+        self.assertIn("traffic_dominant_change", res["events"])
+        det_first = [d for ev, d, _ in self._details
+                     if ev == "traffic_dominant_change"][-1]
+        self.assertIn("активная нода <b><code>nl1 · 10.0.0.3:52831</code></b>",
+                      det_first)
+        self.assertNotIn("Переключение ноды", det_first)
         # прогон 3: трафик переезжает на pl1 → событие
         link3 = {"awg1": {"rx": 5 * MB, "tx": 6 * MB},
                  "awg2": {"rx": 0, "tx": 0},
@@ -2238,8 +2390,8 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         with self._patch_all(stats=self._stats(1, 1, 1, 1), link=link3):
             res = tw.run_once()
         self.assertIn("traffic_dominant_change", res["events"])
-        det = next(d for ev, d, _ in self._details
-                   if ev == "traffic_dominant_change")
+        det = [d for ev, d, _ in self._details
+               if ev == "traffic_dominant_change"][-1]
         # первая строка — НОВАЯ нода (формат уведы vless: «активная нода X»
         # где X — куда переехал трафик); метка — «имя · IP:порт»
         self.assertIn("AWG Smart: активная нода "
@@ -2266,7 +2418,10 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         # прогон 2: весь awg-трафик через awg1 (= активный de)
         with self._patch_all(stats=self._stats(1, 1, 1, 1),
                              link={"awg1": {"rx": 4 * MB, "tx": 2 * MB}}):
-            tw.run_once()
+            res = tw.run_once()
+        # первая фиксация awg-доминанты de — событие-объявление
+        # (кейс 02.12.2026: без «Переключения», доминанта новая)
+        self.assertIn("traffic_dominant_change", res["events"])
         st_w = json.loads(self._cfg.read_text())["__state__"]
         self.assertEqual(st_w["dominant_tags"].get("awg"), "awg:de")
         # фантомных счётчиков у неактивных exit-ов нет
@@ -2282,8 +2437,8 @@ class TestRunOnceMultiCascade(unittest.TestCase):
                              link={"awg1": {"rx": 3 * MB, "tx": 10 * MB}}):
             res = tw.run_once()
         self.assertIn("traffic_dominant_change", res["events"])
-        det = next(d for ev, d, _ in self._details
-                   if ev == "traffic_dominant_change")
+        det = [d for ev, d, _ in self._details
+               if ev == "traffic_dominant_change"][-1]
         self.assertIn("AWG Failover: активная нода "
                       "<b><code>nl1 · 10.0.0.3:52831</code></b>", det)
         self.assertIn("Переключение ноды: <code>de · 10.0.0.2:52831</code> → "
@@ -2315,12 +2470,15 @@ class TestRunOnceMultiCascade(unittest.TestCase):
                         probe_timeout_sec=2)
         bad = {"ok": False, "ms": None, "err": "timeout"}
         good = {"ok": True, "ms": 130, "err": ""}
-        # прогон 1: статус фиксируется молча
+        # прогон 1: статус фиксируется молчим (могла уйти первая
+        # фиксация доминанты — объявление кейса 02.12.2026, не фокус
+        # этого теста)
         with self._patch_all(stats=self._stats(1, 1, 1, 1),
                              naive_probe=bad):
             res = tw.run_once()
         self._bump_snapshot_ts()
-        self.assertEqual(res["events"], [])
+        self.assertNotIn("naive_upstream_down", res["events"])
+        self.assertNotIn("naive_upstream_up", res["events"])
         # прогон 2: down
         with self._patch_all(stats=self._stats(1, 1, 1, 1),
                              naive_probe=bad):
@@ -2455,10 +2613,13 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         import chimera.modules.exit_traffic_watcher as tw
         self._write_cfg(probe=True, probe_fails=2, cascades={
             "awg": {"traffic": True, "probe": True}})
-        # прогон 1: первая неудача — молчим (probe_fails=2)
+        # прогон 1: первая неудача — молчим (probe_fails=2); первая
+        # фиксация доминанты mieru (объявление, кейс 02.12.2026) —
+        # норма, фокус теста на probe-событиях
         with self._patch_all(stats=self._stats(1, 1, 1, 1)):
             res = tw.run_once()
-        self.assertEqual(res["events"], [])
+        self.assertNotIn("traffic_node_down", res["events"])
+        self.assertNotIn("traffic_node_up", res["events"])
         self._bump_snapshot_ts()
         # прогон 2: de мёртв (probes.de.alive=false в AWG_STATE_LB) —
         # вторая неудача подряд → traffic_node_down для awg:de

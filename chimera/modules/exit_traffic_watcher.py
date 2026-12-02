@@ -65,12 +65,39 @@ hysteria2_balancer/awg-transport watchdog, смена ноды уже алерт
 ими: awg_failover / H2-балансировщик; per-node байты для H2 собирает
 hysteria2_traffic в state.metrics). Дублировать их алерты — спам.
 
+Активная нода «раз и навсегда» (кейс 02.12.2026, репорт владельца со
+скрина дайджеста наблюдателя переключений): «не показывается, какая
+нода сейчас активна, в работе». Дыра была тройной: (а) дайджест
+ротации (exit_switch_watcher) не знал про трафик вовсе — только
+состав и латентности; (б) дайджест этого наблюдателя не имел явной
+строки «Активная нода», а при равномерном roundRobin доминанта не
+возникает (порог 60%) — лидера не было видно нигде: ни в событиях,
+ни в дайджестах, ни в меню; (в) сброс доминанты при закрытии окна
+дайджеста глотал первую доминанту нового окна молча — смена ноды
+сразу после дайджеста не алертилась. Закрыто одним проходом: строка
+«Активная нода» — первой строкой дайджеста этого наблюдателя И
+строкой в дайджесте наблюдателя переключений (тот читает состояние
+этого модуля — см. exit_switch_watcher._ew_traffic_view, только
+чтение JSON), лидер в списках помечен ★ и долей, доминанта не
+сбрасывается, первая фиксация — событием.
+
 События (ключи фильтра в telegram.json, иконки в tg_bot.tg_notify_event):
   • traffic_dominant_change — доминирующая нода (по объёму за окно
-    накопления) сменилась; заголовок человекочитаемый — «Режим:
+    накопления) сменилась ИЛИ зафиксировалась впервые после тишины
+    (иначе «активная нода» не объявлялась бы до первого переключения —
+    кейс 02.12.2026); заголовок человекочитаемый — «Режим:
     активная нода X. Переключение ноды: Y → X» (откуда/куда —
-    полностью); пороги настраиваются (доля %, мин. объём);
-  • traffic_snapshot        — периодический дайджест: распределение
+    полностью; первая фиксация — без строки переключения);
+    доминанта ПЕРЕЖИВАЕТ границу окна дайджеста (прежде сбрасывалась
+    при закрытии окна — первая доминанта нового окна записывалась
+    молча, и смена ноды сразу после дайджеста терялась); пороги
+    настраиваются (доля %, мин. объём);
+  • traffic_snapshot        — периодический дайджест: ПЕРВАЯ строка —
+    «Активная нода: X (NN%)» (лидер окна БЕЗ порога доминирования:
+    при равномерном roundRobin «активной ноды» как единственного
+    события не существует, но лидер по трафику виден всегда; доля
+    ниже 50% — честная пометка «распределён по N нодам»; строка
+    лидера в списке помечена ★), затем распределение
     трафика по нодам (байты + %), стратегия, опционально разбор
     по пользователям (кто через какую ноду — из access.log);
   • traffic_node_starved    — нода в selector балансировщика не несёт
@@ -442,6 +469,54 @@ def _tw_dominant(acc: dict, min_share_pct=60,
         return None
     return {"tag": best_tag, "bytes": best_val,
             "total": total, "share": share}
+
+
+def _tw_leader(acc: dict) -> dict | None:
+    """Лидер трафика окна — нода с максимумом объёма БЕЗ порогов
+    (в отличие от _tw_dominant — тот гейтит СОБЫТИЯ анти-шумом, а
+    «активная нода» как СОСТОЯНИЕ существует всегда, когда через
+    каскад был хоть какой-то трафик; кейс 02.12.2026: при равномерном
+    roundRobin доминанта не возникает — лидер остаётся единственным
+    честным ответом на «какая нода сейчас в работе»).
+    Возвращает {'tag', 'bytes', 'total', 'share'} или None (пустое
+    окно). Ничьи разрешаются порядком обхода (первый максимум —
+    детерминированно, как в _tw_dominant). Чистая функция."""
+    total = _tw_total(acc)
+    if total <= 0:
+        return None
+    best_tag, best_val = None, -1
+    for tag, v in (acc or {}).items():
+        s = _tw_bytes_of(v)
+        if s > best_val:
+            best_tag, best_val = tag, s
+    if not best_tag or best_val <= 0:
+        return None
+    return {"tag": best_tag, "bytes": best_val,
+            "total": total, "share": 100.0 * best_val / total}
+
+
+def _tw_active_line(acc: dict, names: dict, metric: str = "bytes",
+                    min_share_pct: float = 50.0) -> str:
+    """Строка «Активная нода: …» — первая строка дайджеста и строка
+    меню (кейс 02.12.2026). Лидер окна всегда показывается: доля ≥
+    min_share_pct — «активная» честно; ниже — лидер с пометкой о
+    распределении (roundRobin делит соединения — «активной ноды»
+    как единственного события нет, лидер по трафику виден всегда).
+    metric='conn' — доли соединений, не байт. Пустое окно → ''.
+    Чистая функция."""
+    lead = _tw_leader(acc)
+    if not lead:
+        return ""
+    name = (names or {}).get(lead["tag"]) or lead["tag"]
+    noun = "соединений" if str(metric) == "conn" else "окна"
+    if lead["share"] >= float(min_share_pct or 0):
+        return (f"Активная нода: <b><code>{name}</code></b> "
+                f"({lead['share']:.0f}% {noun})")
+    n_with = sum(1 for v in (acc or {}).values()
+                 if _tw_bytes_of(v) > 0)
+    spread = f", распределён по {n_with} нодам" if n_with > 1 else ""
+    return (f"Активная нода: <code>{name}</code> "
+            f"({lead['share']:.0f}% {noun}{spread})")
 
 
 def _tw_starve_update(zero_since: dict, deltas: dict, selector: list,
@@ -894,8 +969,12 @@ def _tw_distribution_rows(acc: dict, names: dict, include_percent=True,
     недоступна (health)» для нод, исключённых из ротации каскада).
     all_tags — состав каскада: ноды БЕЗ трафика за окно тоже видны
     («• имя — нет трафика»), состав каскада читается прямо из
-    дайджеста (запрос владельца 10.11.2026). Чистая функция."""
+    дайджеста (запрос владельца 10.11.2026). Лидер окна помечен ★
+    вместо «•» (кейс 02.12.2026: «какая нода сейчас активна» —
+    маркер в самом списке, не только в заголовке). Чистая
+    функция."""
     total = _tw_total(acc)
+    lead_tag = (_tw_leader(acc) or {}).get("tag") or ""
     rows: list[str] = []
     items = sorted((acc or {}).items(),
                    key=lambda kv: -_tw_bytes_of(kv[1]))
@@ -913,7 +992,8 @@ def _tw_distribution_rows(acc: dict, names: dict, include_percent=True,
             body = f" — {100.0 * s / total:.0f}%"
         if (dead_nodes or {}).get(tag):
             body += " · недоступна (health)"
-        rows.append(f"• <code>{name}</code>{body}")
+        bullet = "★ " if tag == lead_tag else "• "
+        rows.append(f"{bullet}<code>{name}</code>{body}")
         seen.add(tag)
     if all_tags is not None:
         empty_body = " — нет соединений" if metric == "conn" \
@@ -988,10 +1068,16 @@ def _tw_snapshot_text(acc: dict, names: dict, strategy: str,
                       include_percent=True, include_bytes=True,
                       metric="bytes", dead_nodes=None,
                       composition=None) -> str:
-    """Текст дайджеста распределения. composition — список тегов
+    """Текст дайджеста распределения. Первая строка — «Активная
+    нода: …» (кейс 02.12.2026: ответ на «какая нода сейчас активна»
+    должен читаться первым, до стратегии и списка; лидер без порога,
+    пустое окно — строка опускается). composition — список тегов
     состава каскада: ноды без трафика тоже показываются («нет
     трафика») — состав каскада виден целиком. Чистая функция."""
     lines = []
+    act = _tw_active_line(acc, names, metric)
+    if act:
+        lines.append(act)
     st = str(strategy or "").strip()
     lines.append(f"Стратегия: <b>{st or 'нет'}</b>")
     total_str = _tw_fmt_metric(metric, _tw_total(acc))
@@ -1040,15 +1126,20 @@ def _tw_dominant_change_text(strategy_label: str, old_name: str,
                              bytes_: int, total: int,
                              metric="bytes") -> str:
     """Текст уведы traffic_dominant_change: первая строка —
-    человекочитаемый заголовок («Режим: активная нода X»), вторая —
-    «Переключение ноды: Y → X» (откуда и куда — полностью), третья —
-    доля окна (при metric='conn' — доля соединений, объёмы в
-    соединениях). Чистая функция."""
-    return (f"{strategy_label}: активная нода "
-            f"<b><code>{new_name}</code></b>\n"
-            f"Переключение ноды: <code>{old_name}</code> → "
-            f"<b><code>{new_name}</code></b>\n"
-            f"Доминирование: {share_pct:.0f}% {_tw_metric_noun(metric)} "
+    человекочитаемый заголовок («Режим: активная нода X»); вторая —
+    «Переключение ноды: Y → X» (откуда и куда — полностью);
+    ПУСТОЙ old_name — первая фиксация после тишины/установки
+    (кейс 02.12.2026: без объявления доминанта могла существовать
+    неделями, так ни разу и не всплыв событием) — строка
+    переключения опускается; третья — доля окна (при metric='conn' —
+    доля соединений, объёмы в соединениях). Чистая функция."""
+    head = (f"{strategy_label}: активная нода "
+            f"<b><code>{new_name}</code></b>\n")
+    if str(old_name or "").strip():
+        head += (f"Переключение ноды: <code>{old_name}</code> → "
+                 f"<b><code>{new_name}</code></b>\n")
+    return (head
+            + f"Доминирование: {share_pct:.0f}% {_tw_metric_noun(metric)} "
             f"({_tw_fmt_metric(metric, bytes_)} "
             f"из {_tw_fmt_metric(metric, total)})")
 
@@ -2013,8 +2104,8 @@ def run_once(force: bool = False) -> dict:
         dom_k = _tw_dominant(_tw_cascade_acc(acc, prefix),
                              dom_share, min_total)
         prev_dom = dominant_tags.get(kind) or ""
-        if dom_k and prev_dom and dom_k["tag"] != prev_dom:
-            old_name = names.get(prev_dom) or prev_dom
+        if dom_k and dom_k["tag"] != prev_dom:
+            old_name = (names.get(prev_dom) or prev_dom) if prev_dom else ""
             new_name = names.get(dom_k["tag"]) or dom_k["tag"]
             if kind == "vless":
                 strat = _tw_strategy_label(_tw_live_balancer(),
@@ -2156,11 +2247,14 @@ def run_once(force: bool = False) -> dict:
                         f"Upstream: <code>{lbl}</code> — {nstat}")
                 text = "\n────────────\n".join(sections)
             _emit("traffic_snapshot", text)
-            # окно дайджеста закрыто: накопитель и доминирование сброшены
+            # окно дайджеста закрыто: накопитель сброшен. Доминанта
+            # СОХРАНЕНА (кейс 02.12.2026): прежде сброс при закрытии
+            # окна глотал первую доминанту нового окна молча — смена
+            # ноды, случившаяся сразу после дайджеста, не алертилась
+            # вовсе (последняя известная активная нода обязана
+            # переживать границу окна, сравнение — с ней).
             acc = {}
             prev["last_snapshot_ts"] = now
-            prev["dominant_tag"] = ""
-            prev["dominant_tags"] = {}
 
     # ── Сохраняем состояние (внутрь конфиг-файла, ключ __state__ —
     # эксплуатационные данные рядом с настройками, атомарно одним файлом)
@@ -2347,6 +2441,16 @@ def _tw_menu_status_block() -> tuple:
         rows.append(f"Naive-каскад: upstream {nd['key']} "
                     f"(проба TCP, без счётчиков)")
     dom_tag = state.get("dominant_tag") or ""
+    if not dom_tag:
+        # кейс 02.12.2026: при равномерном roundRobin доминанты нет —
+        # «активная нода» в меню деградировала до пустоты; лидер окна
+        # (накопитель дайджеста, при пустом — мгновенные счётчики)
+        # закрывает дыру без порогов
+        lead_src = vless_acc if vless_acc else \
+            {t: v for t, v in (stats or {}).items() if t in names}
+        lead = _tw_leader(lead_src)
+        if lead:
+            dom_tag = lead["tag"]
     dominant_name = names.get(dom_tag) or dom_tag if dom_tag else ""
     casc_info = {
         "vless": {"on": bool(chain_nodes) and bool(casc["vless"]["traffic"]),
@@ -2418,7 +2522,7 @@ def do_traffic_watcher_menu() -> None:
             _box_row(f"  Интервал:   {C['BOLD']}{interval} мин{C['NC']}")
         _box_row(f"  Стратегия:  {strategy}")
         _box_row(f"  Stats API:  {api_str}")
-        dom_str = (f"   (доминирует: {C['BOLD']}{dominant_name}{C['NC']})"
+        dom_str = (f"   (активная: {C['BOLD']}{dominant_name}{C['NC']})"
                    if dominant_name else "")
         _box_row(f"  Нод:        {C['BOLD']}{len(names)}{C['NC']}{dom_str}")
         _box_row(f"  Каскады:    {_casc_cell('vless', 'VLESS')} · "
