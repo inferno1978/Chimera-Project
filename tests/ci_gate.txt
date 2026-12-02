@@ -1,3 +1,11 @@
+# v30: +171 тест (порт MTPROTO_FIX_By_MEKO — четыре НОВЫХ модуля:
+# test_telemt_pq_check (+60), test_telemt_geoip_bypass (+30),
+# test_telemt_caddy_pq (+26), test_telemt_zapret2 (+51) + test_mtproto (+4:
+# интеграция Z/M/K/O). Полный прогон unittest: 353/356 модулей зелёные
+# (10889 тестов Ran); 2 преждесуществующих фейла НЕ из этого порта
+# (test_agh_aware olcrtc-резолвер и test_wave6_mirrors — воспроизведены на
+# чистом HEAD через git stash), test_telemt_geoip_bypass в batch-прогоне
+# словил OOM-килл среды — отдельно зелёный (rc=0, дважды проверено).
 # v29: 494+149 = 643 (feat(telemt): порт MTProxyL → Химера одним заходом —
 # шесть НОВЫХ модулей tests: test_telemt_dc_watch (+16), test_telemt_engine
 # (+20), test_telemt_expert (+42), test_telemt_ipblock (+20),
@@ -321,10 +329,10 @@ tests.test_awg_diagnose
 tests.test_awg_expires
 tests.test_awg_hw_tuning
 tests.test_awg_i2i5_mimicry
-tests.test_awg_kernel_relay
-tests.test_awg_link_probe
 tests.test_awg_install_fixes
 tests.test_awg_ipv6_dualstack
+tests.test_awg_kernel_relay
+tests.test_awg_link_probe
 tests.test_awg_net_common
 tests.test_awg_peers
 tests.test_awg_presets
@@ -333,12 +341,12 @@ tests.test_awg_protocol_31
 tests.test_awg_qr
 tests.test_awg_qr_31
 tests.test_awg_rest_api
+tests.test_awg_split_direction
 tests.test_awg_standalone
 tests.test_awg_standalone_31
 tests.test_awg_state
 tests.test_awg_state_race
 tests.test_awg_state_stub_guard
-tests.test_awg_split_direction
 tests.test_awg_transport
 tests.test_awg_transport_31
 tests.test_awg_ui_smoke
@@ -363,6 +371,7 @@ tests.test_cluster_ops
 tests.test_cold_boot_restore
 tests.test_config_backup
 tests.test_connection_audit
+tests.test_const_default_scan
 tests.test_core_dns_redirect_integration
 tests.test_core_dynamic_version
 tests.test_credential_rotation
@@ -389,7 +398,6 @@ tests.test_dpi_censor_check
 tests.test_dpi_detector
 tests.test_dpi_gate
 tests.test_dpi_response
-tests.test_mask_gate
 tests.test_emergency_repair_socket_wait
 tests.test_enable_dns_ipv6_script
 tests.test_entry_mirrors
@@ -462,6 +470,7 @@ tests.test_leak_guard
 tests.test_librechat
 tests.test_linkqr_lib
 tests.test_logrotate
+tests.test_mask_gate
 tests.test_mieru
 tests.test_mieru_cascade_b4qlog
 tests.test_mieru_cascade_health_timer
@@ -487,9 +496,9 @@ tests.test_network_bench
 tests.test_network_setup
 tests.test_nginx_cdn_masking_config
 tests.test_nginx_cleanup_stale_vhosts
+tests.test_nginx_hsts_menu
 tests.test_nginx_http2_menu
 tests.test_nginx_http2_syntax
-tests.test_nginx_hsts_menu
 tests.test_nginx_reality_reinstall
 tests.test_nginx_stub_hsts_upgrade
 tests.test_nginx_updater
@@ -508,6 +517,7 @@ tests.test_pq_vless
 tests.test_proto_common
 tests.test_proto_port_username_v424
 tests.test_py_compat
+tests.test_release_notes
 tests.test_resolv_conf_fix
 tests.test_resources
 tests.test_rest_api
@@ -530,10 +540,6 @@ tests.test_singbox_nginx
 tests.test_singbox_packages
 tests.test_singbox_sni_autoconfig
 tests.test_singbox_state
-tests.test_smartdns_firewall
-tests.test_smartdns_module
-tests.test_smartdns_port_registry
-tests.test_smartdns_stack
 tests.test_singbox_ufw
 tests.test_singbox_vless_ws_cdn
 tests.test_singbox_vless_ws_cdn_fix
@@ -541,6 +547,10 @@ tests.test_singbox_vless_ws_cdn_fix2
 tests.test_singbox_vless_ws_cdn_fix3
 tests.test_slipgate
 tests.test_smart_balancer
+tests.test_smartdns_firewall
+tests.test_smartdns_module
+tests.test_smartdns_port_registry
+tests.test_smartdns_stack
 tests.test_smoke_test
 tests.test_sni_dispatch_xray_patch
 tests.test_sni_hygiene
@@ -562,21 +572,26 @@ tests.test_subscription_registry
 tests.test_subscription_uninstall
 tests.test_system_deps
 tests.test_system_doctor
+tests.test_telemt_caddy_pq
 tests.test_telemt_dc_watch
 tests.test_telemt_download
 tests.test_telemt_engine
 tests.test_telemt_expert
 tests.test_telemt_fallback
+tests.test_telemt_geoip_bypass
 tests.test_telemt_ios_fix
 tests.test_telemt_ipblock
 tests.test_telemt_mirrors
 tests.test_telemt_mss_selector
 tests.test_telemt_nginx_fallback
 tests.test_telemt_panel
+tests.test_telemt_pq_check
 tests.test_telemt_runtime
 tests.test_telemt_shaping
 tests.test_telemt_syn_limiter
+tests.test_telemt_zapret2
 tests.test_test_runner
+tests.test_tests_index
 tests.test_text_width
 tests.test_tfo_settings
 tests.test_tg_bot
@@ -643,6 +658,3 @@ tests.test_xray_safe_restart
 tests.test_youtube_ip_pin
 tests.test_youtube_route
 tests.test_youtube_route_v5013
-tests.test_const_default_scan
-tests.test_release_notes
-tests.test_tests_index

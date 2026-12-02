@@ -4576,6 +4576,22 @@ def mtproto_menu() -> None:
                 _box_kv("Эксперт:", expert_status_line())
             except Exception:
                 pass
+            # ── Порт MEKO (MTPROTO_FIX_By_MEKO): статус подсистем ────────────────
+            try:
+                from chimera.modules.telemt_zapret2 import zapret2_status_line
+                _box_kv("Zapret2:", zapret2_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_caddy_pq import caddy_pq_status_line
+                _box_kv("Caddy-PQ:", caddy_pq_status_line())
+            except Exception:
+                pass
+            try:
+                from chimera.modules.telemt_geoip_bypass import geoip_status_line
+                _box_kv("GEOIP-обход:", geoip_status_line())
+            except Exception:
+                pass
 
         _box_row(); _box_sep()
         _box_item("1", "🚀  Установить / переустановить")
@@ -4602,6 +4618,11 @@ def mtproto_menu() -> None:
         _box_item("B", "🚥  Шейпинг отдачи per-IPv4 (tc htb)")
         _box_item("C", "⛔  Блок-лист IP (nftables)")
         _box_item("V", "🎭  Цензура: SNI-политика · домены · ad_tag · метрики")
+        _box_sep()
+        _box_item("Z", "🛡️   Zapret2-фикс v4 (nfqws2 · v1/v2/v3 · замена лимитеру)")
+        _box_item("M", "🔎  PQ/SNI-чекер (маркер X25519MLKEM768)")
+        _box_item("K", "🐝  Caddy PQ-заглушка (SelfSteal без OpenSSL 3.5)")
+        _box_item("O", "🌍  GEOIP-обход SYN-лимита (IP вне RU/CN/IR…)")
         _box_item("8", f"{RED}🗑️   Полное удаление{NC}")
         _box_sep()
         _box_item("Q", "← Назад в главное меню VLESS")
@@ -4991,6 +5012,50 @@ def mtproto_menu() -> None:
                 pass
             except Exception as _ve:
                 _err(f"Ошибка меню цензуры: {_ve}"); _pause()
+
+        elif ch == "z":
+            try:
+                from chimera.modules.telemt_zapret2 import zapret2_menu
+                zapret2_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _ze:
+                _err(f"Модуль telemt_zapret2 не найден: {_ze}"); _pause()
+            except Exception as _ze:
+                _err(f"Ошибка zapret2-фикса: {_ze}"); _pause()
+
+        elif ch == "m":
+            try:
+                from chimera.modules.telemt_pq_check import pq_check_menu
+                pq_check_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _me:
+                _err(f"Модуль telemt_pq_check не найден: {_me}"); _pause()
+            except Exception as _me:
+                _err(f"Ошибка PQ/SNI-чекера: {_me}"); _pause()
+
+        elif ch == "k":
+            try:
+                from chimera.modules.telemt_caddy_pq import caddy_pq_menu
+                caddy_pq_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _ke:
+                _err(f"Модуль telemt_caddy_pq не найден: {_ke}"); _pause()
+            except Exception as _ke:
+                _err(f"Ошибка Caddy PQ-заглушки: {_ke}"); _pause()
+
+        elif ch == "o":
+            try:
+                from chimera.modules.telemt_geoip_bypass import geoip_bypass_menu
+                geoip_bypass_menu()
+            except _Cancelled:
+                pass
+            except ImportError as _oe:
+                _err(f"Модуль telemt_geoip_bypass не найден: {_oe}"); _pause()
+            except Exception as _oe:
+                _err(f"Ошибка GEOIP-обхода: {_oe}"); _pause()
 
         elif ch in ("q", ""):
             break
