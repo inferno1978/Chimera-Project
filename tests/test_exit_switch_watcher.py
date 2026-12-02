@@ -61,6 +61,10 @@ ND_C = {"host": "node-c.example.com", "port": 8443, "via": "hop-x"}
 KEY_A = "node-a.example.com:443"
 KEY_B = "node-b.example.com:443"
 KEY_C = "node-c.example.com:8443"
+# outbound-теги Химеры (chain-exit-N ↔ chain_nodes[N-1]) — для
+# _ew_traffic_view (счётчики наблюдателя трафика)
+TAG_A = "chain-exit-1"
+TAG_B = "chain-exit-2"
 
 
 class TestMergeCfg(unittest.TestCase):
@@ -328,6 +332,35 @@ class TestSnapshotText(unittest.TestCase):
         self.assertIn(KEY_B, text)
         self.assertIn("120", text)          # латентность
         self.assertIn("карантин", text)
+        # без traffic — строка «Активная нода» не добавляется
+        # (обратная совместимость вызовов)
+        self.assertNotIn("Активная нода", text)
+
+    def test_traffic_active_line_and_marks(self):
+        """traffic (вид _ew_traffic_view) → строка «Активная нода»
+        после «В ротации», лидер в списке помечен «активная (NN%)»,
+        остальные ноды — долей (кейс 02.12.2026)."""
+        from chimera.modules.exit_switch_watcher import _ew_snapshot_text
+        eff = {
+            KEY_A: {"in_set": True, "reasons": []},
+            KEY_B: {"in_set": True, "reasons": []},
+        }
+        traffic = {
+            "tw_installed": True, "has_traffic": True,
+            "leader_key": KEY_A, "share_pct": 70,
+            "shares": {KEY_A: 70, KEY_B: 30}, "n_active": 2,
+            "last_key": "", "last_ago_min": None,
+            "source": "delta", "stats_error": False,
+        }
+        text = _ew_snapshot_text(eff, {"strategy": "roundRobin"},
+                                 {}, True, traffic=traffic)
+        lines = text.split("\n")
+        self.assertEqual(
+            lines[2],
+            f"Активная нода: <b><code>{KEY_A}</code></b> (70% трафика)")
+        self.assertIn(
+            f"✅ <code>{KEY_A}</code> · <b>активная (70%)</b>", text)
+        self.assertIn(f"✅ <code>{KEY_B}</code> · 30%", text)
 
     def test_metrics_can_be_disabled(self):
         from chimera.modules.exit_switch_watcher import _ew_snapshot_text
@@ -341,6 +374,161 @@ class TestSnapshotText(unittest.TestCase):
         text = _ew_snapshot_text({}, {"strategy": "roundRobin", "pinned": True},
                                  {}, True)
         self.assertIn("pinned", text)
+
+
+class TestTrafficView(unittest.TestCase):
+    """_ew_traffic_view — активная нода по данным наблюдателя трафика
+    (кейс 02.12.2026): дельта счётчиков TW с прошлого прогона этого
+    наблюдателя → лидер/доли; фолбэки acc / last_traffic_ts."""
+
+    CN = [ND_A, ND_B]
+
+    def test_tw_absent(self):
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        v = _ew_traffic_view(self.CN, {}, {}, 1000.0)
+        self.assertFalse(v["tw_installed"])
+        self.assertFalse(v["has_traffic"])
+        self.assertEqual(v["source"], "")
+
+    def test_delta_from_prev_counters(self):
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {TAG_A: {"up": 500, "down": 500},
+                           TAG_B: {"up": 100, "down": 0}}}
+        prev = {TAG_A: {"up": 100, "down": 100},
+                TAG_B: {"up": 100, "down": 0}}
+        v = _ew_traffic_view(self.CN, tw, prev, 1000.0)
+        self.assertTrue(v["has_traffic"])
+        self.assertEqual(v["source"], "delta")
+        self.assertEqual(v["leader_key"], KEY_A)   # 800 vs 0
+        self.assertEqual(v["share_pct"], 100)
+        self.assertEqual(v["shares"], {KEY_A: 100})
+
+    def test_delta_counter_reset_clamp(self):
+        """Рестарт xray (cur < prev) — дельта от cur, не отрицательная."""
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {TAG_A: {"up": 30, "down": 20}}}
+        prev = {TAG_A: {"up": 1000, "down": 1000}}
+        v = _ew_traffic_view(self.CN, tw, prev, 1000.0)
+        self.assertTrue(v["has_traffic"])
+        self.assertEqual(v["shares"], {KEY_A: 100})  # 50 Б после рестарта
+
+    def test_first_run_falls_back_to_acc(self):
+        """Нет базы дельты (первый прогон) — накопитель acc TW."""
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {TAG_A: {"up": 500, "down": 500}},
+              "acc": {TAG_A: {"up": 700, "down": 100},
+                      TAG_B: {"up": 200, "down": 0}}}
+        v = _ew_traffic_view(self.CN, tw, {}, 1000.0)
+        self.assertTrue(v["has_traffic"])
+        self.assertEqual(v["source"], "acc")
+        self.assertEqual(v["leader_key"], KEY_A)
+        self.assertEqual(v["shares"], {KEY_A: 80, KEY_B: 20})
+        self.assertEqual(v["n_active"], 2)
+
+    def test_empty_delta_falls_back_to_acc(self):
+        """Дельта есть, но нулевая (тихий интервал) — накопитель acc."""
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {TAG_A: {"up": 500, "down": 500}},
+              "acc": {TAG_B: {"up": 300, "down": 100}}}
+        prev = {TAG_A: {"up": 500, "down": 500}}
+        v = _ew_traffic_view(self.CN, tw, prev, 1000.0)
+        self.assertEqual(v["source"], "acc")
+        self.assertEqual(v["leader_key"], KEY_B)
+
+    def test_no_traffic_last_seen(self):
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        now = 1_000_000.0
+        tw = {"counters": {}, "acc": {},
+              "last_traffic_ts": {TAG_A: now - 7200, TAG_B: now - 60}}
+        v = _ew_traffic_view(self.CN, tw, {TAG_A: {"up": 0, "down": 0}},
+                             now)
+        self.assertFalse(v["has_traffic"])
+        self.assertEqual(v["last_key"], KEY_B)     # самая свежая
+        self.assertEqual(v["last_ago_min"], 1)
+
+    def test_stats_error_flag(self):
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {}, "acc": {},
+              "stats_fails_map": {"vless": 3}}
+        v = _ew_traffic_view(self.CN, tw, {}, 1000.0)
+        self.assertTrue(v["stats_error"])
+
+    def test_foreign_tags_ignored(self):
+        """Счётчики awg:/mieru: тегов не попадают в VLESS-вид."""
+        from chimera.modules.exit_switch_watcher import _ew_traffic_view
+        tw = {"counters": {"awg:pl1": {"up": 10 ** 9, "down": 0},
+                           "mieru:de1": {"up": 10 ** 9, "down": 0}}}
+        v = _ew_traffic_view(self.CN, tw, {}, 1000.0)
+        self.assertFalse(v["has_traffic"])
+        self.assertEqual(v["last_key"], "")
+
+
+class TestActiveLineEw(unittest.TestCase):
+    """_ew_active_line — все ветки строки «Активная нода»."""
+
+    def test_tw_absent_hint(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line({"tw_installed": False})
+        self.assertIn("Активная нода: нет данных", line)
+        self.assertIn("не установлен", line)
+
+    def test_stats_error(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line({"tw_installed": True, "stats_error": True})
+        self.assertIn("Stats API недоступен", line)
+
+    def test_no_traffic_plain(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line({"tw_installed": True, "has_traffic": False,
+                                "last_key": ""})
+        self.assertEqual(line, "Активная нода: трафика за окно не было")
+
+    def test_no_traffic_with_last_seen(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line(
+            {"tw_installed": True, "has_traffic": False,
+             "last_key": KEY_B, "last_ago_min": 30})
+        self.assertIn("трафика за окно не было", line)
+        self.assertIn(f"последний: {KEY_B}", line)
+        self.assertIn("30 мин назад", line)
+
+    def test_no_traffic_last_seen_hours(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line(
+            {"tw_installed": True, "has_traffic": False,
+             "last_key": KEY_B, "last_ago_min": 125})
+        self.assertIn("2 ч назад", line)
+
+    def test_traffic_dominant(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line(
+            {"tw_installed": True, "has_traffic": True,
+             "leader_key": KEY_A, "share_pct": 70,
+             "shares": {KEY_A: 70, KEY_B: 30}, "n_active": 2})
+        self.assertEqual(
+            line, f"Активная нода: <b><code>{KEY_A}</code></b> "
+                  f"(70% трафика)")
+
+    def test_traffic_spread(self):
+        """roundRobin: доля < 50% при нескольких нодах — пометка."""
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line(
+            {"tw_installed": True, "has_traffic": True,
+             "leader_key": KEY_A, "share_pct": 38,
+             "shares": {KEY_A: 38, KEY_B: 34, KEY_C: 28},
+             "n_active": 3})
+        self.assertEqual(
+            line, f"Активная нода: <b><code>{KEY_A}</code></b> "
+                  f"(38% трафика, распределён по 3 нодам)")
+
+    def test_labels_used(self):
+        from chimera.modules.exit_switch_watcher import _ew_active_line
+        line = _ew_active_line(
+            {"tw_installed": True, "has_traffic": True,
+             "leader_key": KEY_A, "share_pct": 100,
+             "shares": {KEY_A: 100}, "n_active": 1},
+            labels={KEY_A: "NL · node-a [1.2.3.4]"})
+        self.assertIn("NL · node-a [1.2.3.4]", line)
 
 
 class TestCfgIO(unittest.TestCase):
@@ -493,6 +681,123 @@ class TestRunOnceDisabled(unittest.TestCase):
         with patch.multiple(ew, EW_CFG_FILE=self._cfg):
             res = ew.run_once()
         self.assertEqual(res["events"], [])
+
+
+class TestRunOnceTrafficIntegration(unittest.TestCase):
+    """run_once + активная нода (кейс 02.12.2026): дайджест
+    переключений получает строку «Активная нода» из состояния
+    наблюдателя трафика (дельта счётчиков TW с прошлого прогона),
+    копия счётчиков сохраняется в __state__ для следующей дельты;
+    наблюдатель трафика не установлен — честная строка «нет данных»."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._cfg = self._tmpdir / "exit_switch_watcher.json"
+        self._state = self._tmpdir / "state.json"
+        self._sb = self._tmpdir / "smart_balancer.json"
+        self._hm = self._tmpdir / "node-health-state.json"
+        self._tw = self._tmpdir / "exit_traffic_watcher.json"
+        self._xray = self._tmpdir / "config.json"
+        self._events: list[str] = []
+        self._details: list[tuple] = []
+        self._state.write_text(json.dumps(
+            {"chain_nodes": [ND_A, ND_B]}), encoding="utf-8")
+        self._xray.write_text(json.dumps(
+            {"routing": {"balancers": [{
+                "tag": "chain-balancer",
+                "selector": [TAG_A, TAG_B],
+                "strategy": {"type": "roundRobin"}}]}}),
+            encoding="utf-8")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patch(self, tw_content: dict | None):
+        import chimera.modules.exit_switch_watcher as ew
+
+        def fake_notify(event, detail, cfg):
+            self._events.append(event)
+            self._details.append((event, detail))
+            return True
+
+        if tw_content is not None:
+            self._tw.write_text(json.dumps(tw_content), encoding="utf-8")
+        return patch.multiple(
+            ew, EW_CFG_FILE=self._cfg, STATE_FILE=self._state,
+            SB_STATE_FILE=self._sb, HM_STATE_FILE=self._hm,
+            TW_STATE_FILE=self._tw, XRAY_CFG_CANDIDATES=(self._xray,),
+            _notify_event=fake_notify,
+            _ew_labels=lambda nodes: {KEY_A: KEY_A, KEY_B: KEY_B},
+            _ew_log=lambda *a, **kw: None)
+
+    def test_snapshot_with_active_node_line(self):
+        """TW жив: дайджест — строка «Активная нода» + пометка лидера
+        в списке; tw_counters записан в __state__ (база дельты)."""
+        import chimera.modules.exit_switch_watcher as ew
+        tw = {"__state__": {
+            "counters": {TAG_A: {"up": 900, "down": 700},
+                         TAG_B: {"up": 100, "down": 0}},
+            "acc": {}, "last_traffic_ts": {}}}
+        # прошлый прогон этого наблюдателя видел меньшие счётчики
+        # → дельта вся на A
+        prev_ew = {"__state__": {
+            "tw_counters": {TAG_A: {"up": 100, "down": 100},
+                            TAG_B: {"up": 100, "down": 0}}}}
+        self._cfg.write_text(json.dumps(prev_ew), encoding="utf-8")
+        with self._patch(tw):
+            res = ew.run_once(force=True)
+        self.assertIn("exit_snapshot", res["events"])
+        det = next(d for ev, d in self._details if ev == "exit_snapshot")
+        self.assertIn(
+            f"Активная нода: <b><code>{KEY_A}</code></b> (100% трафика)",
+            det)
+        self.assertIn(f"активная (100%)", det)
+        # копия счётчиков сохранена для дельты следующего прогона
+        st = json.loads(self._cfg.read_text())["__state__"]
+        self.assertEqual(st["tw_counters"][TAG_A]["up"], 900)
+
+    def test_snapshot_tw_absent_hint(self):
+        """TW не установлен — честная строка «нет данных» (дыра видна,
+        не молчит: молчаливая дыра и была причиной кейса 02.12.2026)."""
+        import chimera.modules.exit_switch_watcher as ew
+        with self._patch(None):
+            res = ew.run_once(force=True)
+        self.assertIn("exit_snapshot", res["events"])
+        det = next(d for ev, d in self._details if ev == "exit_snapshot")
+        self.assertIn("Активная нода: нет данных", det)
+        self.assertIn("не установлен", det)
+
+    def test_second_run_delta_from_stored_counters(self):
+        """Прогон 2: дельта от СВОЕЙ сохранённой копии счётчиков —
+        активная нода меняется на B при росте только её счётчиков."""
+        import time as _t
+        import chimera.modules.exit_switch_watcher as ew
+        tw = {"__state__": {
+            "counters": {TAG_A: {"up": 900, "down": 700},
+                         TAG_B: {"up": 100, "down": 0}}}}
+        with self._patch(tw):
+            ew.run_once(force=True)      # прогон 1: база — счётчики
+            # скопированы, дельты нет
+        # TW счётчики выросли ТОЛЬКО на B
+        tw["__state__"]["counters"][TAG_B] = {"up": 600, "down": 400}
+        self._tw.write_text(json.dumps(tw), encoding="utf-8")
+        # открываем окно дайджеста, сохраняя копию счётчиков прогона 1
+        st_now = json.loads(self._cfg.read_text())
+        st_now["__state__"]["last_snapshot_ts"] = 0
+        self._cfg.write_text(json.dumps(st_now), encoding="utf-8")
+        with self._patch(None):  # TW-файл уже на диске
+            res = ew.run_once(force=True)
+        self.assertIn("exit_snapshot", res["events"])
+        # последний дайджест (первый — «база» без трафика)
+        det = [d for ev, d in self._details if ev == "exit_snapshot"][-1]
+        self.assertIn(
+            f"Активная нода: <b><code>{KEY_B}</code></b> (100% трафика)",
+            det)
+        # и копия обновлена под следующий прогон
+        st = json.loads(self._cfg.read_text())["__state__"]
+        self.assertEqual(st["tw_counters"][TAG_B]["up"], 600)
 
 
 if __name__ == "__main__":

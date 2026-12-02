@@ -23,7 +23,16 @@ SmartBalancer — он патчил активную ноду и слал node_c
     (проверяется full-path зондом chain_relay, кейс №3: зонды честные
     REALITY, не бан-фуд);
   • exit_snapshot     — периодический дайджест: состав ротации, стратегия,
-    статусы нод, латентности из проб балансировщика.
+    статусы нод, латентности из проб балансировщика И СТРОКА
+    «Активная нода: …» — кто реально несёт трафик прямо сейчас
+    (кейс 02.12.2026, репорт владельца со скрина этого дайджеста:
+    «не показывается, какая нода сейчас активна, в работе» —
+    дайджест знал только состав и латентности; данные берутся из
+    состояния наблюдателя трафика exit_traffic_watcher — дельты его
+    счётчиков с прошлого прогона этого наблюдателя, накопитель при
+    пустой дельте; активная нода помечается в списке долей «★ … —
+    активная (NN%)»; наблюдатель трафика не установлен — честная
+    строка «нет данных», молчаливой дыры больше нет).
 
 Отправка идёт через tg_bot.tg_notify_event() — событие уважает фильтр
 из меню «Telegram-уведомления» (пункт «Включить/выключить отдельные
@@ -59,6 +68,11 @@ EW_CFG_FILE   = Path("/var/lib/xray-installer/exit_switch_watcher.json")
 EW_LOG_FILE   = Path("/var/log/xray-exit-switch-watcher.log")
 CRON_FILE     = Path("/etc/cron.d/xray-exit-watcher")
 CRON_SCRIPT   = Path("/usr/local/bin/xray-exit-watcher.sh")
+# Состояние наблюдателя трафика (exit_traffic_watcher: настройки +
+# __state__ с счётчиками/накопителем) — источник «активной ноды»
+# для дайджеста этого наблюдателя (кейс 02.12.2026; только чтение,
+# паттерн SB/HM-стейтов — кросс-модульная интеграция без импорта).
+TW_STATE_FILE = Path("/var/lib/xray-installer/exit_traffic_watcher.json")
 XRAY_CFG_CANDIDATES = (Path("/etc/xray/config.json"),
                        Path("/usr/local/etc/xray/config.json"))
 
@@ -277,9 +291,142 @@ def _ew_switch_kind(prev: dict, cur: dict) -> str:
     return ""
 
 
+def _ew_traffic_view(chain_nodes: list, tw_state: dict,
+                     prev_counters: dict, now_ts: float) -> dict:
+    """Активная нода VLESS-каскада по данным наблюдателя трафика
+    (exit_traffic_watcher; tw_state — его __state__, prev_counters —
+    копия его счётчиков с прошлого прогона ЭТОГО наблюдателя).
+    Дельта счётчиков chain-exit-N с прошлого прогона = «кто нёс
+    трафик прямо сейчас»; дельты нет (первый прогон) или она пуста —
+    накопитель acc TW (трафик с прошлого дайджеста TW, до 12 ч);
+    пусто и там — когда нода последний раз несла трафик
+    (last_traffic_ts). Теги маппятся на ноды по индексу
+    (chain-exit-(i+1) ↔ chain_nodes[i], паттерн _tw_tag_names).
+    Рестарт xray (cur < prev) — дельта от cur (паттерн _tw_deltas).
+    Возвращает {'tw_installed', 'has_traffic', 'leader_key',
+    'share_pct', 'shares', 'n_active', 'last_key', 'last_ago_min',
+    'source' ('delta'|'acc'|''), 'stats_error'} (stats_error —
+    Stats API падал ≥ 3 прогонов подряд по данным TW). Чистая
+    функция."""
+    out = {"tw_installed": bool(tw_state), "has_traffic": False,
+           "leader_key": "", "share_pct": 0, "shares": {},
+           "n_active": 0, "last_key": "", "last_ago_min": None,
+           "source": "", "stats_error": False}
+    if not tw_state:
+        return out
+    try:
+        fails = int((tw_state.get("stats_fails_map") or {}).get("vless")
+                    or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    out["stats_error"] = fails >= 3
+
+    key_of: dict = {}
+    for i, nd in enumerate(chain_nodes or []):
+        host = str((nd or {}).get("host") or "").strip()
+        if not host:
+            continue
+        port = int((nd or {}).get("port") or 443)
+        key_of[f"chain-exit-{i + 1}"] = f"{host}:{port}"
+
+    def _vol(tag: str, src: dict) -> int:
+        c = (src or {}).get(tag) or {}
+        return int(c.get("up") or 0) + int(c.get("down") or 0)
+
+    cur = tw_state.get("counters") or {}
+    vol: dict = {}
+    if prev_counters:
+        for tag, key in key_of.items():
+            c, p = (cur.get(tag) or {}), (prev_counters.get(tag) or {})
+            up = int(c.get("up") or 0) - int(p.get("up") or 0)
+            dn = int(c.get("down") or 0) - int(p.get("down") or 0)
+            if up < 0:
+                up = int(c.get("up") or 0)   # рестарт xray: cur < prev
+            if dn < 0:
+                dn = int(c.get("down") or 0)
+            if up + dn > 0:
+                vol[key] = up + dn
+        if vol:
+            out["source"] = "delta"
+    if not vol:
+        acc = tw_state.get("acc") or {}
+        for tag, key in key_of.items():
+            v = _vol(tag, acc)
+            if v > 0:
+                vol[key] = v
+        if vol:
+            out["source"] = "acc"
+    if not vol:
+        lt = tw_state.get("last_traffic_ts") or {}
+        best_key, best_ts = "", 0.0
+        for tag, ts in (lt or {}).items():
+            if tag not in key_of:
+                continue
+            try:
+                t = float(ts or 0)
+            except (TypeError, ValueError):
+                continue
+            if t > best_ts:
+                best_key, best_ts = key_of[tag], t
+        if best_key:
+            out["last_key"] = best_key
+            out["last_ago_min"] = int(max(0.0, now_ts - best_ts) // 60)
+        return out
+    total = sum(vol.values())
+    leader_key, best = "", -1
+    for key, v in vol.items():
+        if v > best:
+            leader_key, best = key, v
+    shares = {k: int(round(100.0 * v / total)) for k, v in vol.items()}
+    out.update({"has_traffic": True, "leader_key": leader_key,
+                "share_pct": shares.get(leader_key, 0), "shares": shares,
+                "n_active": len(shares)})
+    return out
+
+
+def _ew_active_line(traffic: dict, labels: dict | None = None) -> str:
+    """Строка «Активная нода: …» для дайджеста/меню наблюдателя
+    переключений (кейс 02.12.2026: дайджест ротации не отвечал на
+    «какая нода сейчас активна, в работе»). Режимы: наблюдатель
+    трафика не установлен/не прогонялся → честная подсказка (дыра
+    видна, а не молчит); Stats API упал ≥ 3 прогонов → «нет данных»;
+    трафика нет → когда он был последний раз; есть — лидер + доля
+    (доля < 50% при нескольких активных — честная пометка «распределён
+    по N нодам»: roundRobin выбирает outbound на каждое соединение).
+    Чистая функция."""
+    def _lbl(k: str) -> str:
+        return (labels or {}).get(k) or k
+    t = traffic or {}
+    if not t.get("tw_installed"):
+        return ("Активная нода: нет данных (наблюдатель трафика "
+                "не установлен или не прогонялся)")
+    if t.get("stats_error"):
+        return ("Активная нода: нет данных (Stats API недоступен — "
+                "см. уведы наблюдателя трафика)")
+    if not t.get("has_traffic"):
+        last = str(t.get("last_key") or "")
+        if not last:
+            return "Активная нода: трафика за окно не было"
+        ago = t.get("last_ago_min")
+        sfx = ""
+        if isinstance(ago, int) and ago >= 0:
+            sfx = (f", {ago} мин назад" if ago < 60
+                   else f", {ago // 60} ч назад")
+        return (f"Активная нода: трафика за окно не было "
+                f"(последний: {_lbl(last)}{sfx})")
+    share = int(t.get("share_pct") or 0)
+    n = int(t.get("n_active") or 0)
+    spread = f", распределён по {n} нодам" if n > 1 and share < 50 else ""
+    return (f"Активная нода: <b><code>{_lbl(t.get('leader_key') or '')}"
+            f"</code></b> ({share}% трафика{spread})")
+
+
 def _ew_snapshot_text(eff_set: dict, mode: dict, metrics: dict,
-                      include_metrics: bool, labels: dict | None = None) -> str:
-    """Текст дайджеста: состав ротации + статусы нод + латентности.
+                      include_metrics: bool, labels: dict | None = None,
+                      traffic: dict | None = None) -> str:
+    """Текст дайджеста: состав ротации + статусы нод + латентности +
+    строка «Активная нода» (traffic — вид _ew_traffic_view; None —
+    строка и доли не показываются: обратная совместимость вызовов).
     labels — {host:port → человекочитаемая метка ноды}
     («NL · node-nl.example.com [IP]»; node_identity) — без карты метка
     деградирует до голого host:port. Чистая функция."""
@@ -291,13 +438,22 @@ def _ew_snapshot_text(eff_set: dict, mode: dict, metrics: dict,
                  + (" (pinned)" if mode.get("pinned") else ""))
     in_set = [k for k, v in (eff_set or {}).items() if v.get("in_set")]
     lines.append(f"В ротации: <b>{len(in_set)}</b> из {len(eff_set or {})}")
+    if traffic is not None:
+        lines.append(_ew_active_line(traffic, labels))
     for k, v in sorted((eff_set or {}).items()):
         if v.get("in_set"):
             m = (metrics or {}).get(k) or {}
             lat = ""
             if include_metrics and m.get("lat_ms"):
                 lat = f" — {m['lat_ms']:.0f} мс"
-            lines.append(f"  ✅ <code>{_lbl(k)}</code>{lat}")
+            mark = ""
+            if traffic is not None and traffic.get("has_traffic"):
+                if k == traffic.get("leader_key"):
+                    mark = (f" · <b>активная "
+                            f"({traffic.get('share_pct')}%)</b>")
+                elif k in (traffic.get("shares") or {}):
+                    mark = f" · {traffic['shares'][k]}%"
+            lines.append(f"  ✅ <code>{_lbl(k)}</code>{lat}{mark}")
     excl = [(k, v) for k, v in sorted((eff_set or {}).items())
             if not v.get("in_set")]
     if excl:
@@ -533,14 +689,24 @@ def run_once(force: bool = False) -> dict:
 
     prev = _read_json(EW_CFG_FILE).get("__state__") or {}
     eff_set, mode, metrics = _ew_collect_snapshot()
+    chain_nodes = _load_state().get("chain_nodes") or []
     # Человекочитаемые метки нод («NL · домен [IP]») — единый вид
     # состава каскада во всех уведах наблюдателя
-    labels = _ew_labels(_load_state().get("chain_nodes") or [])
+    labels = _ew_labels(chain_nodes)
     events_sent: list[str] = []
 
     now = time.time()
     now_hhmm = time.strftime("%H:%M")
     quiet = _ew_quiet(now_hhmm, cfg.get("quiet_hours") or {})
+
+    # Активная нода по трафику (кейс 02.12.2026): дельта счётчиков
+    # наблюдателя трафика с прошлого прогона этого наблюдателя —
+    # «кто несёт трафик прямо сейчас»; идёт в дайджест и контекстом
+    # в уведу exit_switch. Копия счётчиков сохраняется в __state__
+    # для дельты следующего прогона.
+    tw_state = _read_json(TW_STATE_FILE).get("__state__") or {}
+    traffic = _ew_traffic_view(chain_nodes, tw_state,
+                               prev.get("tw_counters") or {}, now)
 
     def _emit(event: str, detail: str) -> None:
         """Отправка с учётом анти-спама (min_gap) и quiet-часов."""
@@ -595,7 +761,14 @@ def run_once(force: bool = False) -> dict:
                         ("включён" if mode.get("pinned") else "снят")),
                 "selector": "изменился состав selector балансировщика",
             }
-            _emit("exit_switch", labels_map.get(kind, kind))
+            # контекст: кто реально несёт трафик сейчас (кейс 02.12:
+            # режимное переключение без ответа «а через кого идёт
+            # трафик» — половина ответа)
+            _act = _ew_active_line(traffic, labels)
+            _detail = labels_map.get(kind, kind)
+            if _act and kind in ("active", "strategy", "pin"):
+                _detail += f"\n{_act}"
+            _emit("exit_switch", _detail)
 
     # 3) Смена exit-IP (опционально, активные full-path зонды)
     if cfg.get("probe_exits") and cfg.get("notify", {}).get("exit_ip_change", True):
@@ -612,7 +785,7 @@ def run_once(force: bool = False) -> dict:
         if now - last_snap >= snap_h * 3600 or force and not last_snap:
             text = _ew_snapshot_text(eff_set, mode, metrics,
                                      bool(cfg.get("include_metrics", True)),
-                                     labels)
+                                     labels, traffic)
             _emit("exit_snapshot", text)
             prev["last_snapshot_ts"] = now
 
@@ -627,6 +800,9 @@ def run_once(force: bool = False) -> dict:
         "last_snapshot_ts": prev.get("last_snapshot_ts") or 0,
         "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
         "exit_ips": prev.get("exit_ips") or {},
+        # копия счётчиков TW на момент прогона — база дельты
+        # «активная нода» следующего прогона (кейс 02.12.2026)
+        "tw_counters": tw_state.get("counters") or {},
     }
     try:
         EW_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -784,9 +960,20 @@ def do_exit_watcher_menu() -> None:
         interval = _installed_interval() if installed else cfg.get("interval_min",
                                                                    DEFAULT_INTERVAL)
         eff_set, mode, _metrics = _ew_collect_snapshot()
-        menu_labels = _ew_labels(_load_state().get("chain_nodes") or [])
+        _st = _load_state()
+        _chain = _st.get("chain_nodes") or []
+        menu_labels = _ew_labels(_chain)
         in_set = [k for k, v in eff_set.items() if v.get("in_set")]
         excl = [(k, v) for k, v in eff_set.items() if not v.get("in_set")]
+        # Активная нода по трафику (кейс 02.12.2026) — в шапке меню
+        # и пометками в списке; база дельты — счётчики TW из прошлого
+        # прогона этого наблюдателя (его __state__)
+        _tw = _read_json(TW_STATE_FILE).get("__state__") or {}
+        _prev_st = _read_json(EW_CFG_FILE).get("__state__") or {}
+        traffic = _ew_traffic_view(_chain, _tw,
+                                   _prev_st.get("tw_counters") or {},
+                                   time.time())
+        act_line = strip_html(_ew_active_line(traffic, menu_labels))
         status = f"{C['GREEN']}активен{C['NC']}" if installed else f"{C['YELLOW']}не активен{C['NC']}"
         if not cfg.get("enabled", True):
             status += f" {C['RED']}(выключен в настройках){C['NC']}"
@@ -804,10 +991,19 @@ def do_exit_watcher_menu() -> None:
             _box_row(f"  Интервал:   {C['BOLD']}{interval} мин{C['NC']}")
         _box_row(f"  Стратегия:  {strategy}   pinned: {pinned}")
         _box_row(f"  В ротации:  {C['GREEN']}{len(in_set)}{C['NC']} из {len(eff_set)}")
+        _box_row(f"  {C['BOLD']}{act_line}{C['NC']}")
         _box_sep()
         if eff_set:
             for k in in_set:
-                _box_row(f"  {C['GREEN']}✓{C['NC']} {menu_labels.get(k) or k}")
+                mark = ""
+                if traffic.get("has_traffic"):
+                    if k == traffic.get("leader_key"):
+                        mark = (f" {C['GREEN']}— активная "
+                                f"({traffic.get('share_pct')}%){C['NC']}")
+                    elif k in (traffic.get("shares") or {}):
+                        mark = f" {C['DIM']}— {traffic['shares'][k]}%{C['NC']}"
+                _box_row(f"  {C['GREEN']}✓{C['NC']} "
+                         f"{menu_labels.get(k) or k}{mark}")
             for k, v in excl:
                 why = ", ".join(v.get("reasons") or ["?"])
                 _box_row(f"  {C['DIM']}✗ {menu_labels.get(k) or k} — {why}{C['NC']}")
