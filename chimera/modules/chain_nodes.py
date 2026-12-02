@@ -15,6 +15,19 @@ Entry/Exit, prompt-функции, мульти-нодовая балансир�
   • _speed_test_node_latency, _speed_test_node_geo,
     _access_log_bytes_per_node, do_node_health_matrix
 
+ИНЦИДЕНТ 02.12.2026 (каскад RU(entry, xray:443 VLESS REALITY) →
+NL(exit, xyloss.online:9443), причина A — DNS): после миграции зоны
+xyloss.online кэши резолверов на entry отдавали старую A-запись — xray
+набирал мёртвый IP 179.253.167.209:9443 (i/o timeout). Прод-фикс был
+ручным пином «xyloss.online»: «87.58.201.236» в dns.hosts /etc/xray/
+config.json, но ЛЮБАЯ регенерация конфига генератором его стирала →
+падение повторялось. Теперь генераторы entry (single + multi) пинуют
+домены exit-нод сами: _collect_exit_dns_pins() резолвит IPv4 и вписывает
+«домен»: «IPv4» в dns.hosts генерируемого конфига (переживает
+регенерации). Отказ резолва → graceful skip + warn (генерация не
+валится); per-нодовое поле pin_ip: false — opt-out для DDNS-нод (их
+адрес живёт за DNS, пин вреден); дефолт (поля нет) = пиновать.
+
 Точки входа из _core.py:
     from chimera.modules.chain_nodes import (
         prompt_chain_params, _prompt_balancer_strategy, prompt_chain_params_multi,
@@ -742,6 +755,84 @@ def _min_client_ver_reader(core):
     return _read
 
 
+# =============================================================================
+#  DNS-пин exit-доменов в dns.hosts (инцидент 02.12.2026, причина A)
+# =============================================================================
+def _resolve_exit_dns_pin_ipv4(host: str, port: int,
+                               timeout: float = 5.0) -> Optional[str]:
+    """
+    IPv4 домена exit-ноды для DNS-пина в dns.hosts entry-конфига.
+
+    socket.getaddrinfo(host, port, AF_INET, SOCK_STREAM/IPPROTO_TCP)
+    обёрнут в worker-поток с таймаутом ~5с: зависший резолвер
+    (systemd-resolved в реинсталл-состоянии, чёрный DNS-ход) не должен
+    вешать генерацию конфига на минуты. Любая ошибка / таймаут → None —
+    graceful skip: домен остаётся на совести DNS, генерация не падает.
+    """
+    import concurrent.futures
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            infos = ex.submit(
+                socket.getaddrinfo, host, port,
+                family=socket.AF_INET, type=socket.SOCK_STREAM,
+                proto=socket.IPPROTO_TCP,
+            ).result(timeout=timeout)
+    except Exception:
+        return None
+    for info in (infos or []):
+        try:
+            ip = info[4][0]
+        except Exception:
+            continue
+        if ip:
+            return ip
+    return None
+
+
+def _collect_exit_dns_pins(nodes: list) -> dict:
+    """
+    DNS-пины «домен → IPv4» доменов exit-нод для dns.hosts entry-конфига.
+
+    Инцидент 02.12.2026 (каскад RU → NL, причина A): после миграции
+    DNS-зоны xyloss.online кэши резолверов отдавали старую A-запись —
+    xray на entry набирал мёртвый IP (i/o timeout). Прод-фикс — пин
+    домена в dns.hosts конфига entry, но при регенерации конфига
+    генератором пин стирался. Теперь генератор пинует сам:
+
+      • address — IP-литерал → пина нет (резолвить нечего);
+      • резолв не удался → graceful skip + warn (генерацию НЕ валить —
+        лучше домен на DNS, чем упавшая генерация конфига);
+      • per-нодовое поле pin_ip: false → эту ноду НЕ пиновать
+        (DDNS-ноды: адрес живёт за DNS, пин вреден); дефолт (поля
+        нет) = пиновать;
+      • state НЕ мутируется — только чтение нод.
+
+    Возвращает dict {домен: IPv4} (возможно пустой).
+    """
+    core = _core_module()
+    warn = core.warn
+    pins: dict = {}
+    for nd in (nodes or []):
+        if not isinstance(nd, dict):
+            continue
+        host = (nd.get("host") or "").strip()
+        if not host or not is_domain_address(host):
+            continue          # IP-литерал / пусто — резолвить нечего
+        if nd.get("pin_ip") is False:
+            continue          # явный opt-out (DDNS-нода)
+        try:
+            _port = int(nd.get("port") or 443)
+        except (TypeError, ValueError):
+            _port = 443
+        ip = _resolve_exit_dns_pin_ipv4(host, _port)
+        if ip:
+            pins[host] = ip
+        else:
+            warn(f"DNS-пин: {host} не резолвится — пин не ставится "
+                 f"(домен остаётся на DNS; инцидент 02.12.2026)")
+    return pins
+
+
 def generate_xray_config_chain_entry() -> None:
     """
     Режим B, Entry node (российский VPS):
@@ -880,6 +971,17 @@ def generate_xray_config_chain_entry() -> None:
         PARAM_DOMAIN_STRATEGY, IS_IPV6_AVAILABLE)
     query_strategy = _direct_strategy
 
+    # ── DNS-пин exit-домена в dns.hosts (инцидент 02.12.2026, причина A) ──
+    # Миграция DNS-зоны → кэши резолверов держали мёртвый IP; пин
+    # «домен»: «IPv4» в dns.hosts переживает регенерацию конфига
+    # (вместо ручного патча /etc/xray/config.json). Legacy single-node
+    # (CHAIN_EXIT_*) — per-нодового pin_ip нет, пинуем по умолчанию.
+    dns_pin_hosts = _collect_exit_dns_pins(
+        [{"host": CHAIN_EXIT_HOST, "port": CHAIN_EXIT_PORT}])
+    if dns_pin_hosts:
+        info("DNS-пин exit-домена в dns.hosts: "
+             + ", ".join(f"{h} → {ip}" for h, ip in dns_pin_hosts.items()))
+
     # ── BUGFIX: clients — из ЕДИНОГО источника юзеров ──────────
     #    Раньше сюда жёстко подставлялся PARAM_UUID из state.json. При
     #    регенерации конфига (AGH-финализация / «Пересоздать конфиг
@@ -989,6 +1091,9 @@ def generate_xray_config_chain_entry() -> None:
                 "dns.google":         "8.8.8.8",
                 "dns.cloudflare.com": "1.1.1.1",
                 "localhost":          "127.0.0.1",
+                # DNS-пин exit-домена (инцидент 02.12.2026): переживёт
+                # регенерацию конфига вместо ручного патча dns.hosts.
+                **dns_pin_hosts,
             },
             "disableCache":           False,
             "queryStrategy":          query_strategy,
@@ -2471,6 +2576,18 @@ def generate_xray_config_chain_entry_multi() -> None:
         info("Нативный IPv6 не обнаружен (туннельный не в счёт, кейс №10): "
              "диалы exit/хоп-доменов получают sockopt.domainStrategy=UseIPv4")
 
+    # ── DNS-пин exit-доменов в dns.hosts (инцидент 02.12.2026, причина A) ──
+    # После миграции DNS-зоны кэши резолверов отдавали старую A-запись —
+    # xray на entry набирал мёртвый IP (i/o timeout, каскад RU→NL).
+    # Пин «домен»: «IPv4» в dns.hosts генерируемого конфига переживает
+    # регенерации; pin_ip: false у ноды — opt-out для DDNS. Отказ резолва
+    # → graceful skip + warn (генерацию не валить). IP-литералы не
+    # пинуются (резолвить нечего).
+    dns_pin_hosts = _collect_exit_dns_pins(nodes)
+    if dns_pin_hosts:
+        info("DNS-пин exit-доменов в dns.hosts: "
+             + ", ".join(f"{h} → {ip}" for h, ip in dns_pin_hosts.items()))
+
     # ── Chain Relay (релейные хопы): exit-нода с via = «chain_nodes[i].via»
     #    соединяется к хопу через другой outbound (sockopt.dialerProxy).
     #    Без хопов / без via — конфиг байт-в-байт как раньше (совместимость).
@@ -2845,6 +2962,9 @@ def generate_xray_config_chain_entry_multi() -> None:
                 "dns.google":         "8.8.8.8",
                 "dns.cloudflare.com": "1.1.1.1",
                 "localhost":          "127.0.0.1",
+                # DNS-пины exit-доменов (инцидент 02.12.2026): переживут
+                # регенерацию конфига вместо ручного патча dns.hosts.
+                **dns_pin_hosts,
             },
             "disableCache":           False,
             "queryStrategy":          query_strategy,
