@@ -50,8 +50,8 @@ from typing import Optional
 def _colors() -> dict:
     if sys.stdout.isatty():
         return dict(
-            RED='\033', GREEN='\033', YELLOW='\033',
-            CYAN='\033', BOLD='\033', DIM='\033', WHITE='\033', NC='\033',
+            RED='\033[0;31m', GREEN='\033[0;32m', YELLOW='\033[0;33m',
+            CYAN='\033[0;36m', BOLD='\033[1m', DIM='\033[2m', WHITE='\033[1;37m', NC='\033[0m',
         )
     return {k: '' for k in ('RED', 'GREEN', 'YELLOW', 'CYAN', 'BOLD', 'DIM', 'WHITE', 'NC')}
 
@@ -230,10 +230,15 @@ def dc_verdict(summary: dict, threshold_pct: int,
 _BOX_W = 66
 
 
+def _wlen_top(s: str) -> int:
+    from chimera.modules.text_width import wlen
+    return wlen(s)
+
+
 def _box_top(title: str = "") -> None:
     print(f"{CYAN}╔{'═' * _BOX_W}╗{NC}")
     if title:
-        pad = _BOX_W - len(title)
+        pad = _BOX_W - _wlen_top(title)
         lpad = pad // 2
         rpad = pad - lpad
         print(f"{CYAN}║{NC}{' ' * lpad}{BOLD}{WHITE}{title}{NC}{' ' * rpad}{CYAN}║{NC}")
@@ -249,16 +254,14 @@ def _box_bot() -> None:
 
 
 def _box_row(text: str = "") -> None:
-    try:
-        from chimera.modules.text_width import wlen as _wlen, plain as _plain
-    except Exception:
-        _wlen, _plain = (lambda s: len(str(s)), lambda s: str(s))
-    w = _wlen(text)
-    if w > _BOX_W:
-        text = str(text)[: _BOX_W - 1] + "…"
-        w = _wlen(text)
-    pad = max(0, _BOX_W - w)
-    print(f"{CYAN}║{NC}{text}{chr(32) * pad}{CYAN}║{NC}")
+    """Строка в рамке (width 66). Длинные — ANSI-безопасный word-wrap
+    (box_renderer._box_row_fit) — инцидент 02.12.2026: прежняя срезка
+    str(text)[:_BOX_W-1] резала ANSI-коды посередине."""
+    from chimera.modules.box_renderer import _box_row_fit
+    from chimera.modules.text_width import wlen as _wlen2
+    for ln in _box_row_fit(text, _BOX_W):
+        pad = max(0, _BOX_W - _wlen2(ln))
+        print(f"{CYAN}║{NC}{ln}{chr(32) * pad}{CYAN}║{NC}")
 
 
 def _box_info(msg: str) -> None:

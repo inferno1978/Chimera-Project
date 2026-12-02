@@ -54,8 +54,8 @@ from pathlib import Path
 # ── Цвета ─────────────────────────────────────────────────────────────────────
 def _detect_colors() -> dict:
     if sys.stdout.isatty():
-        return dict(RED='\033', GREEN='\033', YELLOW='\033',
-                    CYAN='\033', BOLD='\033', DIM='\033', NC='\033')
+        return dict(RED='\033[0;31m', GREEN='\033[0;32m', YELLOW='\033[0;33m',
+                    CYAN='\033[0;36m', BOLD='\033[1m', DIM='\033[2m', NC='\033[0m')
     return {k: '' for k in ('RED', 'GREEN', 'YELLOW', 'CYAN', 'BOLD', 'DIM', 'NC')}
 
 _C = _detect_colors()
@@ -519,7 +519,7 @@ def dc_watch_status_line() -> str:
 def do_manage_dc_watch() -> None:
     """Интерактивное меню: Telemt → DC-watchdog. Рамки — box_renderer."""
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item, _box_item_exit,
         RED as _RED, GREEN as _GREEN, YELLOW as _YELLOW, CYAN as _CYAN,
         DIM as _DIM, NC as _NC,
     )
@@ -547,7 +547,7 @@ def do_manage_dc_watch() -> None:
         _box_row(f"  {_DIM}Порог покрытия:{_NC} {cfg['threshold_pct']}%"
                  f"  {_DIM}(0 = без предупреждений){_NC}")
         _box_row(f"  {_DIM}Замеров всего:{_NC}   {st.get('checked', 0)}")
-        if st.get("cov") != "":
+        if st.get("cov") not in (None, ""):
             _box_row(f"  {_DIM}Покрытие сейчас:{_NC} {st.get('cov')}%  "
                      f"{_DIM}(было: {st.get('last_cov', '—')}%){_NC}")
             _box_row(f"  {_DIM}Вердикт:{_NC}         {st.get('result', '—')}")
@@ -570,7 +570,7 @@ def do_manage_dc_watch() -> None:
         _box_item("4", "🗑️   Удалить watchdog")
         if not (active or enabled):
             _box_item("5", "🚀  Установить watchdog")
-        _box_back("Q", "← Назад в меню Telemt")
+        _box_item_exit("Q", "← Назад в меню Telemt")
         _box_bottom()
         print()
         try:
@@ -604,7 +604,7 @@ def do_manage_dc_watch() -> None:
 
 def _menu_settings(cfg: dict) -> None:
     from chimera.modules.box_renderer import (
-        _box_top, _box_sep, _box_bottom, _box_row, _box_back,
+        _box_top, _box_sep, _box_bottom, _box_row, _box_item_exit,
         CYAN as _CYAN, DIM as _DIM, NC as _NC,
     )
     from chimera.modules.proto_common import ProtoCancelled, proto_ask
@@ -635,7 +635,7 @@ def _menu_settings(cfg: dict) -> None:
         _box_row("  [1] Порог покрытия    [2] Интервал     [3] Авторестарт вкл/выкл")
         _box_row("  [4] Порог рестарта   [5] Подтверждение  [6] Охлаждение")
         _box_row("  [7] Потолок паузы    [8] Уведы tg/none  [0] Назад")
-        _box_back("Q", "← Сохранить и выйти")
+        _box_item_exit("Q", "← Сохранить и выйти")
         _box_bottom()
         print()
         try:
