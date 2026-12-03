@@ -590,33 +590,36 @@ class TestUpdaterIntegration(SchedTempBase):
         return fake_git
 
     def test_cron_tick_calls_notify_applied(self):
+        # 07.12+: cron_tick делегирует updater_heal.heal_and_update (вся
+        # git-логика — там, на реальном git в test_updater_heal.py); здесь
+        # — контракт: успех обновления → notify_applied(old, new, behind)
         calls = []
-        heads = ["aaa111", "bbb222", "ccc333"]   # origin/main, HEAD до, HEAD после
-        fake = self._fake_git(behind=3, head_seq=heads)
+        fake_report = {"result": "updated", "ok": True, "error": None,
+                       "old_head": "bbb222xxx", "new_head": "ccc333xxx",
+                       "behind": 3, "ahead": 0, "actions": []}
         with patch.object(updater, "find_repo_root",
                           return_value=self.repo), \
-             patch.object(updater, "_git", side_effect=fake), \
-             patch.object(updater, "_git_retry",
-                          side_effect=lambda a, r, **kw: fake(a, r)), \
+             patch("chimera.modules.updater_heal.heal_and_update",
+                   return_value=fake_report), \
              patch.object(us, "notify_applied",
                           side_effect=lambda o, n, c: calls.append((o, n, c))):
             rc = updater.cron_tick()
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
         old, new, cnt = calls[0]
-        self.assertEqual(old[:6], "bbb222")   # HEAD до pull
-        self.assertEqual(new[:6], "ccc333")   # HEAD после pull
+        self.assertEqual(old[:6], "bbb222")   # HEAD до обновления
+        self.assertEqual(new[:6], "ccc333")   # HEAD после
         self.assertEqual(cnt, 3)
 
     def test_cron_tick_pull_fail_no_notify(self):
         calls = []
-        fake = self._fake_git(behind=2, pull_rc=1,
-                              head_seq=["aaa111", "bbb222"])
+        fake_report = {"result": "failed", "ok": False, "error": "pull-failed",
+                       "old_head": "bbb222xxx", "new_head": "bbb222xxx",
+                       "behind": 2, "ahead": 0, "actions": []}
         with patch.object(updater, "find_repo_root",
                           return_value=self.repo), \
-             patch.object(updater, "_git", side_effect=fake), \
-             patch.object(updater, "_git_retry",
-                          side_effect=lambda a, r, **kw: fake(a, r)), \
+             patch("chimera.modules.updater_heal.heal_and_update",
+                   return_value=fake_report), \
              patch.object(us, "notify_applied",
                           side_effect=lambda o, n, c: calls.append((o, n, c))):
             rc = updater.cron_tick()

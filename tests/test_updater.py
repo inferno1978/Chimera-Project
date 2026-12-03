@@ -492,83 +492,74 @@ class TestManageCron(UpdaterTempBase):
 
 # ── 9. cron_tick ─────────────────────────────────────────────────────────────
 class TestCronTick(UpdaterTempBase):
+    """cron_tick 12.2026: делегирует heal_and_update (updater_heal.py).
 
-    _UNSET = object()
+    Прежние моки updater._git проверяли ВНУТРЕННЮЮ логику cron'а; теперь
+    вся git-логика (fetch/сравнение/пред-чеки/pull/pending_restart) живёт
+    в updater_heal.heal_and_update и покрыта РЕАЛЬНЫМ git в
+    tests/test_updater_heal.py (канон test_cron_subprocess_integration —
+    интеграция сильнее моков). Здесь — контракт делегирования: лог
+    действий, соответствие rc←result, ветка не-git.
+    """
 
-    def _run_tick(self, git_map=None, repo=_UNSET, branch="chimera-v5",
-                  behind=0, ahead=0, dirty=False, pull_rc=0,
-                  head_seq=None, fetch_rc=0):
-        """Обезьянка вокруг cron_tick: подменяем git-слой целиком."""
-        head_seq = head_seq or ["aaa111", "bbb222"]
-
-        def fake_git(args, r, timeout=updater.GIT_TIMEOUT):
-            a = list(args)
-            if a[0] == "fetch":
-                return _cp(fetch_rc, "", "403" if fetch_rc else "")
-            if a[0] == "rev-parse" and len(a) >= 3 and a[1] == "--abbrev-ref":
-                return _cp(0, branch + "\n") if branch else _cp(1)
-            if a[0] == "rev-parse":
-                return _cp(0, head_seq.pop(0) + "\n") if head_seq else _cp(1)
-            if a[0] == "rev-list":
-                # HEAD..origin → behind; origin..HEAD → ahead
-                return _cp(0, f"{behind if '..o' in ' '.join(a) or 'origin' in a[-1] and a[-2] == 'HEAD..origin/' + branch else ahead}\n")
-            if a[0] == "status":
-                return _cp(0, " M f.py\n" if dirty else "")
-            if a[0] == "pull":
-                return _cp(pull_rc, "", "" if pull_rc == 0 else "divergent")
-            return _cp(0, "")
-
-        with patch.object(updater, "find_repo_root",
-                          return_value=(self.repo if repo is self._UNSET else repo)), \
-             patch.object(updater, "_git", side_effect=fake_git), \
-             patch.object(updater, "_git_retry",
-                          side_effect=lambda a, r, **kw: fake_git(a, r)):
+    def _tick(self, report, repo=None):
+        with patch.object(updater, "find_repo_root", return_value=repo), \
+             patch("chimera.modules.updater_heal.heal_and_update",
+                   return_value=report) as m:
             rc = cron_tick()
-        return rc
+        return rc, m
 
     def test_skip_not_git(self):
-        self.assertEqual(self._run_tick(repo=None), 0)
+        rc, m = self._tick({"result": "failed"}, repo=None)
+        self.assertEqual(rc, 0)
+        m.assert_not_called()                # до heal даже не доходим
         self.assertIn("SKIP: не git", self.log_file.read_text(encoding="utf-8"))
 
-    def test_skip_detached(self):
-        self.assertEqual(self._run_tick(branch=None), 0)
-        self.assertIn("detached", self.log_file.read_text(encoding="utf-8"))
-
-    def test_skip_fetch_failed(self):
-        self.assertEqual(self._run_tick(fetch_rc=1), 0)
-        self.assertIn("fetch не удался", self.log_file.read_text(encoding="utf-8"))
-
-    def test_skip_ahead(self):
-        self.assertEqual(self._run_tick(behind=2, ahead=1), 0)
-        self.assertIn("опережает", self.log_file.read_text(encoding="utf-8"))
-
-    def test_skip_up_to_date(self):
-        self.assertEqual(self._run_tick(behind=0), 0)
-        self.assertIn("обновлений нет", self.log_file.read_text(encoding="utf-8"))
-
-    def test_skip_dirty(self):
-        self.assertEqual(self._run_tick(behind=2, dirty=True), 0)
-        self.assertIn("грязное", self.log_file.read_text(encoding="utf-8"))
-        # код не тронут: pending_restart не писался
-        self.assertFalse(_read_cache().get("pending_restart"))
-
-    def test_success_pull(self):
-        rc = self._run_tick(behind=1, ahead=0)
+    def test_updated_rc0_and_actions_logged(self):
+        rep = {"result": "updated", "ok": True, "error": None,
+               "actions": [{"level": "ok", "code": "update",
+                            "text": "код обновлён: aaa → bbb (+1)"}]}
+        rc, m = self._tick(rep, repo=self.repo)
         self.assertEqual(rc, 0)
+        m.assert_called_once_with(self.repo, unattended=True)
         log = self.log_file.read_text(encoding="utf-8")
-        self.assertIn("OK: обновлён", log)
-        cache = _read_cache()
-        self.assertTrue(cache.get("pending_restart"))
-        self.assertEqual(cache.get("behind"), 0)
-        self.assertEqual(cache.get("branch"), "chimera-v5")
+        self.assertIn("ok:update: код обновлён", log)
 
-    def test_pull_error_logged_and_rc1(self):
-        rc = self._run_tick(behind=1, pull_rc=1)
+    def test_up_to_date_rc0(self):
+        rc, _ = self._tick({"result": "up-to-date", "ok": True,
+                            "actions": [], "error": None}, repo=self.repo)
+        self.assertEqual(rc, 0)
+        self.assertIn("OK: up-to-date",
+                      self.log_file.read_text(encoding="utf-8"))
+
+    def test_healed_only_rc0(self):
+        rc, _ = self._tick({"result": "healed-only", "ok": True,
+                            "actions": [], "error": None}, repo=self.repo)
+        self.assertEqual(rc, 0)
+
+    def test_skipped_rc0_and_reason_logged(self):
+        rc, _ = self._tick({"result": "skipped", "ok": False,
+                            "error": "divergence", "actions": []},
+                           repo=self.repo)
+        self.assertEqual(rc, 0)
+        self.assertIn("SKIP: divergence",
+                      self.log_file.read_text(encoding="utf-8"))
+
+    def test_failed_rc1_and_error_logged(self):
+        rc, _ = self._tick({"result": "failed", "ok": False,
+                            "error": "fetch-auth", "actions": []},
+                           repo=self.repo)
         self.assertEqual(rc, 1)
         log = self.log_file.read_text(encoding="utf-8")
-        self.assertIn("ERROR: pull", log)
-        # код не поменялся → pending_restart не пишется
-        self.assertFalse(_read_cache().get("pending_restart"))
+        self.assertIn("ERROR: failed: fetch-auth", log)
+
+    def test_missing_heal_module_rc1(self):
+        with patch.object(updater, "find_repo_root", return_value=self.repo), \
+             patch.dict("sys.modules", {"chimera.modules.updater_heal": None}):
+            # None в sys.modules → ImportError при import
+            self.assertEqual(cron_tick(), 1)
+        self.assertIn("updater_heal недоступен",
+                      self.log_file.read_text(encoding="utf-8"))
 
 
 # ── 10. autocheck ────────────────────────────────────────────────────────────
@@ -842,28 +833,23 @@ class TestUpstreamAwareUpdateInfo(UpdaterTempBase):
 
 
 class TestCronUpstreamAware(UpdaterTempBase):
+    """Upstream-осознанность cron'а: ветка фетча = branch.<B>.merge.
 
-    def test_cron_pulls_upstream_branch(self):
-        calls = []
+    Прежний тест мокал updater._git; теперь фетч-логика (upstream → имя
+    ветки → фолбэк дефолтной → retrack) живёт в updater_heal и покрыта
+    реальным git (test_updater_heal.TestPipeline.
+    test_dead_upstream_fallback_and_retrack). Контракт здесь: heal
+    получает РЕПО (а не абстракцию) и вызывается ровно однократно —
+    вся upstream-логика гарантированно внутри него.
+    """
 
-        def fake_retry(args, repo, timeout=None, **kw):
-            calls.append(list(args))
-            return _cp(0)
-
+    def test_cron_delegates_repo_unattended(self):
+        rep = {"result": "updated", "ok": True, "actions": [], "error": None}
         with patch.object(updater, "find_repo_root", return_value=self.repo), \
-             patch.object(updater, "current_branch", return_value="chimera-v5"), \
-             patch.object(updater, "upstream_branch", return_value="main"), \
-             patch.object(updater, "_git_retry", side_effect=fake_retry), \
-             patch.object(updater, "_head",
-                          side_effect=["bbb222", "aaa111", "ccc333"]), \
-             patch.object(updater, "_count_between", side_effect=[1, 0]), \
-             patch.object(updater, "tree_state", return_value={"dirty": False}):
-            rc = cron_tick()
-        self.assertEqual(rc, 0)
-        self.assertIn(["fetch", "--quiet", "origin", "main"], calls)
-        self.assertIn(["pull", "--ff-only", "--quiet", "origin", "main"], calls)
-        self.assertIn("OK: обновлён", self.log_file.read_text(encoding="utf-8"))
-        self.assertEqual(_read_cache().get("remote_branch"), "main")
+             patch("chimera.modules.updater_heal.heal_and_update",
+                   return_value=rep) as m:
+            self.assertEqual(cron_tick(), 0)
+        m.assert_called_once_with(self.repo, unattended=True)
 
 
 if __name__ == "__main__":
