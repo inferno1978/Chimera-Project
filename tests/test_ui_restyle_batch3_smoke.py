@@ -244,6 +244,18 @@ class UpdaterSmokeBase(unittest.TestCase):
 
 
 class TestUpdateInteractiveUI(UpdaterSmokeBase):
+    # 12.2026: интерактивный пункт 1 по умолчанию идёт через АВТОЛЕЧЕНИЕ
+    # (updater_heal, mode=full). Прежние ручные диалоги сохранены как
+    # ветка mode=off — эти смоки пиннят ЕЁ; heal-ветка — свой смок ниже.
+
+    _HEAL_OFF = {"mode": "off"}
+
+    def _heal_off(self):
+        from chimera.modules import updater_heal
+        return patch("chimera.modules.updater_heal.get_config",
+                     return_value={**updater_heal.HEAL_DEFAULTS,
+                                   **self._HEAL_OFF})
+
     def test_up_to_date_boxed_eof_safe(self):
         self._patch_info(behind=0)
         out = _feed(self.upd.do_update_interactive, [])
@@ -267,7 +279,8 @@ class TestUpdateInteractiveUI(UpdaterSmokeBase):
 
     def test_confirm_y_pulls_and_result_box(self):
         info = self._patch_info(behind=2, new_commits=[("abc123def", "fix")])
-        with patch.object(self.upd, "_git_retry", return_value=_rc(0)) as pull, \
+        with self._heal_off(), \
+             patch.object(self.upd, "_git_retry", return_value=_rc(0)) as pull, \
              patch.object(self.upd, "tree_state",
                           return_value={"dirty": False, "entries": [],
                                         "untracked": []}), \
@@ -285,7 +298,8 @@ class TestUpdateInteractiveUI(UpdaterSmokeBase):
 
     def test_dirty_tree_stash_dialog_framed(self):
         self._patch_info(behind=1)
-        with patch.object(self.upd, "_git_retry", return_value=_rc(0)) as pull, \
+        with self._heal_off(), \
+             patch.object(self.upd, "_git_retry", return_value=_rc(0)) as pull, \
              patch.object(self.upd, "tree_state",
                           return_value={"dirty": True,
                                         "entries": ["M  chimera/x.py"],
@@ -304,7 +318,8 @@ class TestUpdateInteractiveUI(UpdaterSmokeBase):
 
     def test_dirty_dialog_eof_means_cancel(self):
         self._patch_info(behind=1)
-        with patch.object(self.upd, "_git_retry") as pull, \
+        with self._heal_off(), \
+             patch.object(self.upd, "_git_retry") as pull, \
              patch.object(self.upd, "tree_state",
                           return_value={"dirty": True,
                                         "entries": ["M  chimera/x.py"],
@@ -315,7 +330,8 @@ class TestUpdateInteractiveUI(UpdaterSmokeBase):
 
     def test_pull_error_framed(self):
         self._patch_info(behind=1)
-        with patch.object(self.upd, "_git_retry",
+        with self._heal_off(), \
+             patch.object(self.upd, "_git_retry",
                           return_value=_rc(1, err="fatal: Not possible to fast-forward")), \
              patch.object(self.upd, "tree_state",
                           return_value={"dirty": False, "entries": [],
@@ -324,6 +340,32 @@ class TestUpdateInteractiveUI(UpdaterSmokeBase):
         self.assertIn("ОШИБКА ОБНОВЛЕНИЯ", out)
         self.assertIn("fast-forward", out)
         self.assertIn("pull --ff-only", out)
+
+    def test_heal_mode_on_renders_heal_report(self):
+        # 12.2026: mode=full (default) — пункт 1 идёт через автолечение:
+        # нестандартное состояние (дивергенция) → предложение лечения,
+        # «y» → пайплайн heal_and_update → фирменный отчёт в рамках
+        self._patch_info(behind=1, ahead=1)
+        fake_report = {"ok": True, "result": "updated", "error": None,
+                       "updated": True, "old_head": "aaa111", "new_head": "bbb222",
+                       "behind": 1, "ahead": 1,
+                       "actions": [{"ts": 1, "level": "ok", "code": "divergence",
+                                    "text": "reset --hard origin/main"}]}
+        with patch.object(self.upd, "tree_state",
+                          return_value={"dirty": False, "entries": [],
+                                        "untracked": []}), \
+             patch("chimera.modules.updater_heal.heal_and_update",
+                   return_value=fake_report) as heal, \
+             patch.object(self.upd, "_current_version", return_value="9.9.9"), \
+             patch.object(self.upd, "_remember_session_head"), \
+             patch.object(self.upd, "_restart_tui"):
+            out = _feed(self.upd.do_update_interactive, ["y"])
+        heal.assert_called_once()
+        self.assertFalse(heal.call_args[1].get("unattended"))
+        self.assertIn("Ветки дивергентны", out)
+        self.assertIn("АВТООБНОВЛЕНИЕ + АВТОЛЕЧЕНИЕ", out)
+        self.assertIn("Итог: код обновлён", out)
+        self.assertIn("РЕЗУЛЬТАТ ОБНОВЛЕНИЯ", out)
 
 
 class TestManageUpdateUI(UpdaterSmokeBase):
