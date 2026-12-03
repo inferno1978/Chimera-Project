@@ -333,6 +333,10 @@ def tg_notify_event(event: str, detail: str = "") -> None:
         "bandwidth_daily":  "🗓️",   # bandwidth_monitor: дневной отчёт
         "diag_report": "🩺",   # diagnostics: ручной отчёт из меню
         "fw_guard": "🧯",   # fw_guard: восстановление firewall-правил
+        # авто-апдейтер Chimera (update_scheduler.py; фичареквест 05.12.2026:
+        # «проверять апдейты в течение дня и предлагать скачать свежий код»)
+        "chimera_update_offer":   "⬆️",   # найдено обновление — предложение
+        "chimera_update_applied": "✅",   # авто-обновление применено (cron)
     }
     icon = icons.get(event, "ℹ️")
     text = f"{icon} <b>[{header}]</b> {detail}\n<i>{ts}</i>"
@@ -2552,6 +2556,9 @@ def do_manage_telegram() -> None:
             "bandwidth_daily":  "Полоса канала: дневной отчёт",
             "diag_report": "Диагностический отчёт (из меню)",
             "fw_guard": "FW Guard: восстановление firewall-правил",
+            # авто-апдейтер Chimera (update_scheduler.py)
+            "chimera_update_offer":   "Chimera: найдено обновление (предложение)",
+            "chimera_update_applied": "Chimera: обновление применено (авто)",
         }
 
         print()
