@@ -113,6 +113,11 @@ TEST_CASES = [
     ("smartdns", "do_smartdns_menu", "меню SmartDNS-ноды"),
     ("smartdns", "update_availability", "сводка обновлений (no-arg)"),
     ("smartdns_firewall", "build_ufw_commands_cli", "CLI: построитель ufw (safe-обёртка)"),
+    # Авто-апдейтер Chimera (update_scheduler.py): меню безопасно —
+    # input='q' выходит, git-слой под моком; cron-файлы трогаются
+    # только явными действиями пунктов меню.
+    ("update_scheduler", "do_manage_schedule", "меню расписания обновлений"),
+    ("update_scheduler", "check_tick", "CLI: --check (fetch+кэш)"),
 ]
 
 # Патчи для системных операций
