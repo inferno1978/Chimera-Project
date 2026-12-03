@@ -1,7 +1,7 @@
 """
 chimera/modules/updater.py
 ─────────────────────────────────────────────────────────────────────────────
-Самообновление проекта Chimera (git pull --ff-only из origin).
+Самообновление проекта Chimera (git pull --ff-only из origin + автолечение).
 
 Зачем: версии выходят регулярно (интеграции, фиксы, новые протоколы), а
 обновиться можно было только руками — bootstrap.sh снаружи или
@@ -24,10 +24,13 @@ chimera/modules/updater.py
   • do_update_interactive() — пред-чеки (чистота дерева, ветка, ahead),
     список новых коммитов, подтверждение, `git pull --ff-only`,
     сравнение версий до/после, предложение перезапустить TUI (os.execv).
-  • Ночное автообновление: /etc/cron.d/chimera-auto-update — `python3
-    updater.py --cron`: только ff-only, только при чистом дереве,
-    ничего не рестартит (работающий TUI доедет на старом коде — это
-    безопасно), лог в /var/log/chimera-update.log, в кэш пишется
+  • Ночное автообновление: /etc/cron.d/chimera-auto-update —
+    `python3 updater.py --cron`: ff-only на чистом пути, а ЛЮБОЕ
+    «нестандартное» git-состояние (дивергенция/грязное дерево/detached/
+    зависший merge/устаревший lock/битые объекты) СНАЧАЛА автолечится
+    модулем updater_heal (матрица отказов — его докстринг), ничего не
+    рестартит (работающий TUI доедет на старом коде — это безопасно),
+    лог в /var/log/chimera-update.log, в кэш пишется
     pending_restart — главное меню покажет «перезапустите TUI».
     Время/дни — из настроек update_scheduler.py (ключ "schedule"
     в общем кэше; канон 04:30); после успешного применения — TG-отчёт
@@ -45,18 +48,24 @@ chimera/modules/updater.py
     при совпадении repo-пути и HEAD на диске и без ошибки последней
     проверки; фантомные данные зачищаются на старте TUI.
 
-Безопасность (зеркалит политику bootstrap.sh):
-  • НИКОГДА не делает reset --hard / force-push — только --ff-only.
-  • Локальные коммиты (ahead > 0) → отказ + инструкция руками.
-  • Грязное дерево → обновление только по явному выбору юзера:
-    [s] stash → pull → stash pop, либо [d] отбросить правки tracked-файлов
-    (git checkout -- .). Untracked-файлы не трогаем вовсе.
+Безопасность:
+  • Чистый путь — прежняя политика bootstrap.sh: ff-only, без reset.
+  • Нестандартные состояния — АВТОЛЕЧЕНИЕ updater_heal.py (Раздел 1 →
+    U → H): каждый деструктивный шаг ТОЛЬКО после бэкапа (ветка-бэкап
+    / stash / карантин / rescue-tar), лечение отключается (mode=off —
+    прежний ff-only с отказами), стратегии и удержания настраиваются.
   • Все git-вызовы с timeout; в фоновых режимах любые ошибки глотаются.
 
+Расписание: время/дни/интервалы проверок и TG-уведомления — настройка
+модуля update_scheduler.py (Раздел 1 → U → S; ключ "schedule" в этом же
+кэше); updater.py только делегирует (manage_cron → manage_apply_cron,
+check_tick → update_scheduler.check_tick).
+
 Автономность: состояние — собственный файл /var/lib/xray-installer/
-update_check.json (autocheck on/off, последнее сравнение, pending_restart);
-в state.json ядра ничего не пишем. В _core.py — только вызов меню,
-строка-подсказка и регистрация в TASKS планировщика.
+update_check.json (autocheck on/off, последнее сравнение, pending_restart,
+настройки лечения "heal"/события "heal_events" — тоже в нём); в state.json
+ядра ничего не пишем. В _core.py — только вызов меню, строка-подсказка и
+регистрация в TASKS планировщика.
 """
 from __future__ import annotations
 
@@ -111,9 +120,22 @@ _disk_head_known = False
 # ── Вспомогательные ──────────────────────────────────────────────────────────
 def _run(cmd: list, cwd: Optional[Path] = None, timeout: int = GIT_TIMEOUT,
          capture: bool = True, check: bool = False) -> subprocess.CompletedProcess:
-    """subprocess.run с timeout и человеческой обработкой таймаута."""
+    """subprocess.run с timeout и человеческой обработкой таймаута.
+
+    env-харднинг для unattended-путей (updater_heal._run — тот же канон):
+    GIT_TERMINAL_PROMPT=0 (не виснуть на запросе пароля из cron),
+    GIT_MERGE_AUTOEDIT=no (merge без $EDITOR), fallback git-ident
+    (stash/merge создают коммиты, а user.name бывает не настроен).
+    """
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_MERGE_AUTOEDIT", "no")
+    env.setdefault("GIT_AUTHOR_NAME", "chimera-updater")
+    env.setdefault("GIT_AUTHOR_EMAIL", "updater@chimera.local")
+    env.setdefault("GIT_COMMITTER_NAME", "chimera-updater")
+    env.setdefault("GIT_COMMITTER_EMAIL", "updater@chimera.local")
     kw: dict = {"cwd": str(cwd) if cwd else None, "check": check,
-                "timeout": timeout}
+                "timeout": timeout, "env": env}
     if capture:
         kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                   text=True, encoding="utf-8", errors="replace")
@@ -225,6 +247,21 @@ def _write_cache(data: dict) -> None:
         pass
 
 
+def _write_cache_merged(data: dict) -> None:
+    """Слияние поверх существующего кэша — НЕ затираем чужие ключи.
+
+    С 12.2026 в update_check.json живут не только поля сравнения, но и
+    настройки лечения ("heal"), события ("heal_events") и расписание
+    update_scheduler ("schedule" с apply_time/apply_days/interval_min):
+    update_info обязан обновлять СВОИ поля, не выпарывая соседние
+    (updater_heal._write_cache/update_scheduler пишут тем же
+    read-modify-write паттерном).
+    """
+    merged = _read_cache()
+    merged.update(data)
+    _write_cache(merged)
+
+
 def autocheck_enabled() -> bool:
     """Стартовая фоновая проверка обновлений (подсказка в главном меню)."""
     return bool(_read_cache().get("autocheck", True))
@@ -234,6 +271,7 @@ def set_autocheck(enabled: bool) -> None:
     cache = _read_cache()
     cache["autocheck"] = bool(enabled)
     _write_cache(cache)
+
 
 
 # ── Сравнение с origin ───────────────────────────────────────────────────────
@@ -366,21 +404,21 @@ def update_info(refresh: bool = False) -> dict:
     base["local"] = _head(repo)
     if branch is None:
         base["error"] = "detached-head"
-        _write_cache({**base, "fetched_at": now})
+        _write_cache_merged({**base, "fetched_at": now})
         return base
 
     fetch, fetch_branch = _fetch_origin_branch(repo, branch)
     if fetch.returncode != 0:
         base["error"] = "fetch-failed"
         base["fetch_err"] = ((fetch.stderr or "").strip()[:300] or None)
-        _write_cache({**base, "fetched_at": now})
+        _write_cache_merged({**base, "fetched_at": now})
         return base
 
     base["remote_branch"] = fetch_branch
     base["remote"] = _head(repo, f"origin/{fetch_branch}")
     if not base["remote"]:
         base["error"] = "no-remote-branch"
-        _write_cache({**base, "fetched_at": now})
+        _write_cache_merged({**base, "fetched_at": now})
         return base
 
     base["behind"] = _count_between(repo, "HEAD", f"origin/{fetch_branch}")
@@ -389,7 +427,7 @@ def update_info(refresh: bool = False) -> dict:
                            if base["behind"] else [])
     base["fetched_at"] = now
     base["cached"] = False
-    _write_cache({**base})
+    _write_cache_merged(base)
     return base
 
 
@@ -479,6 +517,16 @@ def update_hint_line() -> Optional[str]:
             and disk_head != _session_head:
         return (f"{YELLOW}🌙  Код обновлён ночью — перезапустите TUI"
                 f"{NC}  {DIM}(Раздел 1 → U → 1){NC}")
+    # Лечение недавно падало — внимание владельца (диагноз в U → D)
+    st = cache.get("heal_status")
+    if st == "failed":
+        try:
+            ts = int(cache.get("heal_status_ts", 0) or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts and int(time.time()) - ts < 24 * 3600:
+            return (f"{YELLOW}🔧  git-апдейтер требует внимания — Раздел 1"
+                    f" → U → D{NC}")
     return None
 
 
@@ -493,7 +541,10 @@ def _remember_session_head() -> None:
 
 def start_background_check() -> None:
     """Стартовая фоновая проверка (вызывается из main.py): daemon-тред
-    делает один fetch за сессию. Ошибки глотаются целиком — подсказка
+    делает один fetch за сессию. Периодические дневные проверки —
+    отдельный cron /etc/cron.d/chimera-update-check (update_scheduler,
+    Раздел 1 → U → S: тот же fetch+кэш + TG-предложение), тут только
+    стартовый такт сессии. Ошибки глотаются целиком — подсказка
     обновлений никогда не должна мешать запуску TUI.
 
     Веткам без сети (не-git установка / выключенная пользователем проверка)
@@ -613,6 +664,106 @@ def do_update_interactive() -> None:
     else:
         _box_row(f"  Ветка:     {CYAN}{branch}{NC}  {DIM}(origin){NC}")
 
+    # ── Режим автолечения: нестандартные git-состояния не отказ, а план ──────
+    heal_on = False
+    try:
+        from chimera.modules.updater_heal import (
+            get_config as _heal_cfg, heal_and_update as _heal_run,
+            render_report as _heal_render,
+        )
+        heal_on = _heal_cfg().get("mode", "off") != "off"
+    except Exception:
+        heal_on = False
+
+    if heal_on:
+        tree = tree_state(repo)
+        odd = (info.get("error") or ahead > 0 or tree["dirty"])
+        if odd:
+            _box_sep()
+            if info.get("error") == "detached-head":
+                _box_warn("git в состоянии detached HEAD.")
+            elif info.get("error") == "fetch-failed":
+                _box_warn("git fetch не удался (сеть/credentials):")
+                for line in ((info.get("fetch_err") or "").strip().splitlines())[:2]:
+                    _box_row(f"  {DIM}{line.strip()[:90]}{NC}")
+            elif info.get("error"):
+                _box_warn(f"Не удалось сравнить с origin: {info.get('error')}")
+            elif ahead > 0 and behind > 0:
+                _box_warn(f"Ветки дивергентны: {behind} новых на origin, "
+                          f"{ahead} локальных.")
+            elif ahead > 0:
+                _box_warn(f"Локальная ветка опережает origin/{remote_branch} "
+                          f"на {ahead} коммит(ов).")
+            elif tree["dirty"]:
+                _box_warn(f"Грязное дерево: {len(tree['entries'])} tracked-файл(ов) с правками.")
+            _box_info("Автолечение включено: все шаги — с бэкапами "
+                      "(ветка-бэкап / stash / карантин / rescue-tar).")
+            if not _upd_confirm("Вылечить git-состояние и обновить автоматически"):
+                _box_dim("Отмена — ничего не изменено. Диагноз без лечения: U → D")
+                _box_bottom()
+                _pause()
+                return
+        elif behind == 0:
+            _box_ok(f"У вас последняя версия (v{_current_version()}, {info.get('local')[:9]}).")
+            _box_bottom()
+            _pause()
+            return
+        else:
+            # ── Позади origin: показываем что приедет ────────────────────────
+            _box_sep()
+            _box_row(f"  {GREEN}Доступно обновление: {behind} коммит(ов){NC}")
+            _box_row()
+            commits = info.get("new_commits") or []
+            for sha, subject in commits[:15]:
+                subj = subject[:58] + ("…" if len(subject) > 58 else "")
+                _box_row(f"  {DIM}{(sha or '')[:9]:<9}{NC}  {subj}")
+            if len(commits) > 15:
+                _box_row(f"  {DIM}… и ещё {len(commits) - 15}{NC}")
+            if not commits:
+                _box_row(f"  {DIM}(список недоступен){NC}")
+            _box_bottom()
+            print()
+            remote_short = (info.get("remote") or "?")[:9]
+            if not _upd_confirm(f"Обновиться до {remote_short}"):
+                return
+
+        old_version = _current_version()
+        R = _heal_run(repo, unattended=False, ask=_heal_ask)
+        os.system("clear")
+        print()
+        _heal_render(R)
+        new_head = R.get("new_head") or _head(repo) or "?"
+        new_version = _current_version()
+        if R.get("updated"):
+            print()
+            _box_top("РЕЗУЛЬТАТ ОБНОВЛЕНИЯ")
+            _box_ok(f"Обновлено: {old_version} → {new_version}  @{new_head[:9]}")
+            if old_version != new_version:
+                _box_info(f"Версия проекта изменилась: v{old_version} → v{new_version}")
+            else:
+                _box_dim("Версия проекта не изменилась (правки без релиза)")
+            _box_bottom()
+        _remember_session_head()
+        update_info(refresh=True)
+        _pause()
+
+        # ── Предложение перезапустить TUI ────────────────────────────────────
+        if R.get("updated") and _upd_confirm("Перезапустить TUI сейчас (подхватит новый код)"):
+            _restart_tui(repo)
+        return
+
+    # ── mode=off: прежний ручной путь (ff-only + отказы) ─────────────────────
+    if info.get("error") == "detached-head":
+        _box_warn("git в состоянии detached HEAD — обновление только вручную.")
+        _box_bottom()
+        _pause()
+        return
+    if info.get("error"):
+        _box_warn(f"Не удалось сравнить с origin: {info.get('error')}")
+        _box_bottom()
+        _pause()
+        return
+
     if ahead > 0:
         _box_warn(f"Локальная ветка опережает origin/{remote_branch} на {ahead} коммит(ов) —")
         _box_warn("автообновление отключено (политика ff-only). Разберитесь")
@@ -623,6 +774,7 @@ def do_update_interactive() -> None:
             _box_warn("origin. Самое простое — переустановка свежим bootstrap.sh")
             _box_warn("(README → «CHIMERA SECURE INSTALL»); если локальные правки")
             _box_warn(f"не нужны: git reset --hard origin/{remote_branch}")
+            _box_info("Или включите автолечение: Раздел 1 → U → H (mode=full)")
         _box_bottom()
         _pause()
         return
@@ -701,6 +853,7 @@ def do_update_interactive() -> None:
         _box_row(f"  {YELLOW}{(pull.stderr or pull.stdout or '').strip()[:88]}{NC}")
         _box_info("Установка НЕ изменена. Разберитесь вручную:")
         _box_row(f"  {CYAN}git -C {repo} status && git -C {repo} pull --ff-only{NC}")
+        _box_info("Или включите автолечение: Раздел 1 → U → H (mode=full)")
         _box_bottom()
         if tree["dirty"] and choice == "s":  # вернуть stash при неудаче
             _git(["stash", "pop"], repo)
@@ -732,6 +885,20 @@ def do_update_interactive() -> None:
     # ── Предложение перезапустить TUI ────────────────────────────────────────
     if _upd_confirm("Перезапустить TUI сейчас (подхватит новый код)"):
         _restart_tui(repo)
+
+
+def _heal_ask(title: str, question: str, default_yes: bool = False) -> bool:
+    """Подтверждение шага лечения в интерактиве (mode=ask).
+
+    EOF/Ctrl+C = НЕТ (канон _upd_confirm: действия с последствиями под
+    пайпом обязаны отменяться, а не срабатывать по умолчанию).
+    """
+    try:
+        ans = input(f"{YELLOW}{title}{NC}\n  {question}\n  {CYAN}[y/N]:{NC} "
+                    ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("y", "yes", "д", "да")
 
 
 def _restart_tui(repo: Path) -> None:
@@ -792,63 +959,66 @@ def _log_cron(line: str) -> None:
 
 
 def cron_tick() -> int:
-    """Точка входа --cron: безопасное ночное обновление.
+    """Точка входа --cron: ночное обновление с автолечением.
 
-    Условия: git-установка, не detached, дерево чистое, behind>0, ahead=0.
-    Тянет --ff-only, пишет лог и pending_restart в кэш. Ничего не
-    перезапускает — TUI доедет на старом коде и покажет подсказку.
+    Чистый путь — прежние условия (git-установка, не detached, дерево
+    чистое, behind>0, ahead=0 → ff-only). Любое «нестандартное»
+    состояние (дивергенция/грязное/detached/зависший merge/lock/битые
+    объекты) лечится updater_heal.heal_and_update по настроенным
+    стратегиям (default: полный автопилот с бэкапами, «кожаный не
+    вмешивается»). Ничего не перезапускает — TUI доедет на старом коде
+    и покажет подсказку. Возвращает 0 — ок/нечего делать, 1 — не смогли.
     """
     repo = find_repo_root()
     if repo is None:
         _log_cron("SKIP: не git-установка")
         return 0
-    branch = current_branch(repo)
-    if branch is None:
-        _log_cron("SKIP: detached HEAD")
-        return 0
-    fetch, fetch_branch = _fetch_origin_branch(repo, branch)
-    if fetch.returncode != 0:
-        _log_cron(f"WARN: fetch не удался (rc={fetch.returncode}): "
-                  f"{(fetch.stderr or '').strip()[:150]}")
-        return 0
-    remote = _head(repo, f"origin/{fetch_branch}")
-    behind = _count_between(repo, "HEAD", f"origin/{fetch_branch}")
-    ahead = _count_between(repo, f"origin/{fetch_branch}", "HEAD")
-    if ahead > 0:
-        _log_cron(f"SKIP: локальная ветка опережает origin на {ahead}")
-        return 0
-    if behind == 0:
-        _log_cron("OK: обновлений нет")
-        return 0
-    if tree_state(repo)["dirty"]:
-        _log_cron(f"SKIP: грязное дерево, позади {behind} — обновление отложено")
-        return 0
-
-    old_head = _head(repo) or "?"
-    pull = _git_retry(["pull", "--ff-only", "--quiet", "origin", fetch_branch],
-                      repo, timeout=FETCH_TIMEOUT)
-    if pull.returncode != 0:
-        _log_cron(f"ERROR: pull --ff-only не удался (rc={pull.returncode}), "
-                  f"{(pull.stderr or '').strip()[:200]}")
-        return 1
-
-    new_head = _head(repo) or "?"
-    cache = _read_cache()
-    cache.update({"repo": str(repo), "branch": branch,
-                  "remote_branch": fetch_branch, "local": new_head,
-                  "remote": remote, "behind": 0, "ahead": 0, "fetched_at":
-                  int(time.time()), "pending_restart": True})
-    _write_cache(cache)
-    _log_cron(f"OK: обновлён {old_head[:9]} → {new_head[:9]} (+{behind})")
-    # TG-отчёт «обновление применено» (событие chimera_update_applied;
-    # выключается настройкой update_scheduler.schedule.notify_applied или
-    # в меню TG). Ошибки глотаются — отчёт не должен ломать cron.
     try:
-        from chimera.modules.update_scheduler import notify_applied
-        notify_applied(old_head, new_head, behind)
-    except Exception:
-        pass
-    return 0
+        from chimera.modules.updater_heal import heal_and_update
+    except ImportError as e:
+        _log_cron(f"ERROR: updater_heal недоступен ({e}) — обновление отменено")
+        return 1
+    rep = heal_and_update(repo, unattended=True)
+    for a in rep.get("actions", []):
+        _log_cron(f"{a.get('level', '?')}:{a.get('code', '?')}: "
+                  f"{a.get('text', '')[:180]}")
+    result = rep.get("result", "failed")
+    if result == "updated":
+        # TG-отчёт «обновление применено» (событие chimera_update_applied;
+        # выключается настройкой update_scheduler.schedule.notify_applied
+        # или в меню TG). Ошибки глотаются — отчёт не должен ломать cron.
+        try:
+            from chimera.modules.update_scheduler import notify_applied
+            notify_applied(rep.get("old_head") or "?",
+                           rep.get("new_head") or "?",
+                           int(rep.get("behind", 0) or 0))
+        except Exception:
+            pass
+        return 0
+    if result in ("up-to-date", "healed-only"):
+        _log_cron(f"OK: {result}")
+        return 0
+    if result == "skipped":
+        _log_cron(f"SKIP: {rep.get('error', 'skipped')}")
+        return 0
+    _log_cron(f"ERROR: {result}: {rep.get('error', '?')}")
+    return 1
+
+
+def check_tick() -> int:
+    """Точка входа --check (периодическая проверка, без применения).
+
+    Делегируется update_scheduler.check_tick (fetch + кэш + TG-предложение
+    «скачать свежий код» с анти-спамом волн; расписание и настройки —
+    Раздел 1 → U → S): updater.py остаётся единой cron-точкой входа,
+    вся логика проверок — в одном модуле.
+    """
+    try:
+        from chimera.modules.update_scheduler import check_tick as _us_check
+        return _us_check()
+    except ImportError:
+        _log_cron("CHECK SKIP: update_scheduler недоступен")
+        return 0
 
 
 # ── Меню (Раздел 1 → U) ──────────────────────────────────────────────────────
@@ -870,6 +1040,12 @@ def do_manage_update() -> None:
             check_txt = _us.check_summary()
         except Exception:
             pass
+        # Режим автолечения — из updater_heal (лениво, тот же канон)
+        try:
+            from chimera.modules.updater_heal import get_config as _hc
+            heal_mode = _hc().get("mode", "off")
+        except Exception:
+            heal_mode = "off"
         _box_top("⬆️  ОБНОВЛЕНИЕ CHIMERA (git)")
         _box_row()
         _box_row(f"  Установка: {CYAN}{repo if repo else 'без git (архив)'}{NC}")
@@ -877,21 +1053,27 @@ def do_manage_update() -> None:
         _box_row()
         _box_row(f"  🌙 Авто-применение: {sched_txt} — "
                  f"{(GREEN + 'вкл' + NC) if cron_on else (DIM + 'выкл' + NC)}"
-                 f"  {DIM}только ff-only, лог {LOG_FILE}{NC}")
+                 f"  {DIM}ff-only + автолечение, лог {LOG_FILE}{NC}")
         _box_row(f"  🔍 Дневные проверки ({check_txt}): "
                  f"{(GREEN + 'вкл' + NC) if check_on else (DIM + 'выкл' + NC)}"
                  f"  {DIM}fetch без pull + TG-предложение{NC}")
         _box_row(f"  Фоновая проверка при старте TUI: "
                  f"{(GREEN + 'вкл' + NC) if auto_on else (DIM + 'выкл' + NC)}"
                  f"  {DIM}строка-подсказка в главном меню{NC}")
+        _box_row(f"  🔧 Автолечение git: "
+                 f"{(GREEN + heal_mode + NC) if heal_mode != 'off' else (DIM + 'выкл' + NC)}"
+                 f"  {DIM}дивергенция/дерево/detached/… — сами, с бэкапами{NC}")
         _box_row()
         _box_sep()
-        _box_item("1", "🔍  Проверить и обновить сейчас (git fetch + pull --ff-only)")
+        _box_item("1", "🔍  Проверить и обновить сейчас (ff-only + автолечение)")
         _box_item("2", f"🌙  Авто-применение по расписанию: "
                        f"{'выключить' if cron_on else 'включить'}")
         _box_item("3", f"👁  Фоновая проверка при старте: "
                        f"{'выключить' if auto_on else 'включить'}")
         _box_item("S", "🗓️  Расписание: время, дни, интервал проверок, уведомления")
+        _box_item("H", "🔧  Автолечение: настройки (стратегии, бэкапы, уведомления)")
+        _box_item("D", "🩺  Git-доктор: диагноз без изменений")
+        _box_item("R", "🔧  Починить git сейчас (без обновления кода)")
         _box_item("L", "📜  Показать лог автообновлений")
         _box_sep()
         _box_back()
@@ -916,7 +1098,8 @@ def do_manage_update() -> None:
                     _ok("выключено") if manage_cron(False) else \
                         _err("не удалось снять cron-файл")
             else:
-                if _upd_confirm(f"Включить авто-применение ({sched_txt}, ff-only)"):
+                if _upd_confirm(f"Включить авто-применение ({sched_txt}, "
+                                f"ff-only + автолечение)"):
                     _ok(f"включено: {sched_txt} → {LOG_FILE}") if \
                         manage_cron(True) else _err("не удалось записать cron-файл")
             _pause()
@@ -933,6 +1116,17 @@ def do_manage_update() -> None:
                 time.sleep(2)
             except KeyboardInterrupt:
                 print()
+        elif ch == "h":
+            try:
+                from chimera.modules.updater_heal import settings_menu
+                settings_menu()
+            except ImportError as e:
+                _err(f"модуль автолечения недоступен: {e}")
+                _pause()
+        elif ch == "d":
+            _do_doctor()
+        elif ch == "r":
+            _do_heal_only()
         elif ch == "l":
             print()
             _box_top("ЛОГ АВТООБНОВЛЕНИЙ")
@@ -951,12 +1145,100 @@ def do_manage_update() -> None:
             time.sleep(1)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  АВТОНОМНЫЙ ЗАПУСК (cron --cron / диагностика --status)
-# ══════════════════════════════════════════════════════════════════════════════
+def _do_doctor() -> None:
+    """D: git-доктор — диагностика без изменений (канон updater_heal)."""
+    repo = find_repo_root()
+    os.system("clear")
+    print()
+    try:
+        from chimera.modules.updater_heal import doctor_lines, diagnose
+    except ImportError as e:
+        _box_top("🩺  GIT-ДОКТОР")
+        _box_warn(f"модуль автолечения недоступен: {e}")
+        _box_bottom()
+        _pause()
+        return
+    _box_top("🩺  GIT-ДОКТОР (без изменений)")
+    if repo is None:
+        _box_row(f"  {RED}не git-установка (нет .git){NC}")
+    else:
+        d = diagnose(repo)
+        _box_row(f"  Репозиторий: {CYAN}{repo}{NC}")
+        _box_row(f"  Ветка: {CYAN}{d['branch'] or 'detached'}{NC}"
+                 f"  {DIM}@ {(d['head'] or '?')[:9]}{NC}"
+                 f"  {DIM}upstream: {d['upstream'] or '—'}{NC}")
+        _box_row(f"  Свободно на диске: {d['disk_free_mb']} МБ")
+        _box_sep()
+        lines = doctor_lines(repo)
+        if not lines:
+            _box_ok("git-состояние здорово — лечить нечего")
+        else:
+            for line in lines:
+                for sub in line.split("\n"):
+                    _box_row(f"  {sub}")
+    _box_bottom()
+    _pause()
+
+
+def _do_heal_only() -> None:
+    """R: починить git без обновления (санитизация + выравнивание)."""
+    repo = find_repo_root()
+    os.system("clear")
+    print()
+    try:
+        from chimera.modules.updater_heal import heal_and_update, render_report
+    except ImportError as e:
+        _box_top("🔧  ПОЧИНКА GIT")
+        _box_warn(f"модуль автолечения недоступен: {e}")
+        _box_bottom()
+        _pause()
+        return
+    if repo is None:
+        _box_top("🔧  ПОЧИНКА GIT")
+        _box_row(f"  {RED}не git-установка (нет .git){NC}")
+        _box_bottom()
+        _pause()
+        return
+    if not _upd_confirm("Починить git-состояние сейчас (без обновления кода)"):
+        return
+    R = heal_and_update(repo, unattended=False, ask=_heal_ask, apply=False)
+    os.system("clear")
+    print()
+    render_report(R)
+    _remember_session_head()
+    _pause()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  АВТОНОМНЫЙ ЗАПУСК (cron: --cron/--check; диагностика: --status/--doctor;
+#  лечение/обновление руками/скриптами: --heal; без аргументов — меню)
+# ═════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     if "--cron" in sys.argv:
         sys.exit(cron_tick())
+    if "--check" in sys.argv:
+        sys.exit(check_tick())
+    if "--doctor" in sys.argv:
+        repo = find_repo_root()
+        from chimera.modules.updater_heal import doctor_lines, diagnose
+        if repo is None:
+            print("не git-установка (нет .git)")
+            sys.exit(0)
+        d = diagnose(repo)
+        print(f"repo: {repo}")
+        print(f"branch: {d['branch'] or 'detached'} @ {(d['head'] or '?')[:9]}")
+        for line in doctor_lines(repo):
+            print(line)
+        sys.exit(0 if not d["problems"] else 1)
+    if "--heal" in sys.argv:
+        repo = find_repo_root()
+        if repo is None:
+            print("не git-установка — лечить нечего")
+            sys.exit(0)
+        from chimera.modules.updater_heal import heal_and_update, render_report
+        R = heal_and_update(repo, unattended="--ask" not in sys.argv)
+        render_report(R)
+        sys.exit(0 if R.get("ok") else 1)
     if "--status" in sys.argv:
         info = update_info(refresh=False)
         print(json.dumps(info, ensure_ascii=False, indent=1))

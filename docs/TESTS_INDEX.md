@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **367** (гейт-манифест: **367**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **368** (гейт-манифест: **368**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -149,7 +149,7 @@
 | [`test_uninstall_dns_alive.py`](../tests/test_uninstall_dns_alive.py) | Regression-тесты инцидента (server-ru): ПОЛНОЕ удаление Chimera | ✓ |
 | [`test_uninstall_nginx_safety.py`](../tests/test_uninstall_nginx_safety.py) | Regression-тесты для критического бага в uninstall.py. | ✓ |
 
-## Ядро и TUI (16)
+## Ядро и TUI (17)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
 |---|---|---|
@@ -169,6 +169,7 @@
 | [`test_ui_restyle_batch2_smoke.py`](../tests/test_ui_restyle_batch2_smoke.py) | UI-smoke стилизации второй партии модулей (окт.2026, продолжение кейса | ✓ |
 | [`test_ui_restyle_batch3_smoke.py`](../tests/test_ui_restyle_batch3_smoke.py) | UI-smoke стилизации третьей партии модулей (окт.2026, продолжение кейса | ✓ |
 | [`test_updater.py`](../tests/test_updater.py) | Unit-тесты модуля самообновления Chimera (chimera/modules/updater.py). | ✓ |
+| [`test_updater_heal.py`](../tests/test_updater_heal.py) | Интеграционные тесты автолечения автоапдейтера Chimera | ✓ |
 
 ## WPP: веб-панели и REST API (15)
 

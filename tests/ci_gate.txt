@@ -697,6 +697,7 @@ tests.test_uninstall_dns_alive
 tests.test_uninstall_nginx_safety
 tests.test_update_scheduler
 tests.test_updater
+tests.test_updater_heal
 tests.test_upstream_awg_sync
 tests.test_upstream_updates
 tests.test_user_fp_manager

@@ -21,8 +21,9 @@
 | `system_deps.py` | Определение пакетного менеджера (apt/dnf) + `ensure_startup_dependencies` (загрузка всех системных пакетов) |
 | `tui.py` | TUI-виджеты без сторонних зависимостей — `tui_input/tui_confirm/tui_select/tui_progress/tui_form` |
 | `scheduler.py` | Cron-планировщик для меню |
-| `updater.py` | Самообновление проекта из TUI: git fetch/pull --ff-only из origin (Раздел 1 → U), ночное авто-применение (cron, расписание — из update_scheduler), фоновая проверка при старте, подсказка в меню |
+| `updater.py` | Самообновление проекта из TUI: git fetch/pull --ff-only из origin (Раздел 1 → U) + АВТОЛЕЧЕНИЕ через updater_heal (пункты H/D/R, hint «требует внимания»); ночное авто-применение (cron, расписание — из update_scheduler) с TG-отчётом после pull; дневные периодические проверки — update_scheduler; фоновая проверка при старте, подсказка в меню. ↴
 | `update_scheduler.py` | Авто-апдейтер: кастомное расписание авто-применения (время/дни, ключ "schedule" в update_check.json) + дневные периодические проверки /etc/cron.d/chimera-update-check (fetch без pull) + TG-предложения «скачать свежий код» (события chimera_update_offer/applied, анти-спам по волнам) + меню 1 → U → S (пресеты и ручной ввод) |
+| `updater_heal.py` | Автолечение git-состояния апдейтера (L1 санитизация: stale-lock/зависшие merge-rebase-cherry-revert-bisect; L2 выравнивание: stash/карантин/detached-rebranch/целевая-ветка/dead-upstream-retrack/tag-force; L3 дивергенция: backup-reset/rebase/merge + -X-политики; L4 reclone: rescue-tar → clone → подмена .git, untracked живы). ↴
 | `smoke_test.py` | Smoke-тест Xray после применения конфига |
 | `xray_safe_apply.py` | Безопасное применение конфига с автоматическим rollback при ошибке |
 
