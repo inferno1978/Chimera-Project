@@ -682,8 +682,9 @@ class TestFmtAndRows(unittest.TestCase):
         acc = {TAG_A: {"up": 100, "down": 900},
                TAG_B: {"up": 10, "down": 10}}
         rows = _tw_distribution_rows(acc, {TAG_A: "RU1", TAG_B: "RU2"})
-        # лидер окна (RU1, 98%) помечен ★ — кейс 02.12.2026
-        self.assertEqual(rows[0], "★ <code>RU1</code> — 1000 Б (98%)")
+        # лидер окна (RU1, 98%) помечен 👑 — кейс 02.12.2026;
+        # ★ → 👑 с 05.12.2026 (репорт «не бросается в глаза»)
+        self.assertEqual(rows[0], "👑 <code>RU1</code> — 1000 Б (98%)")
         self.assertEqual(rows[1], "• <code>RU2</code> — 20 Б (2%)")
 
     def test_rows_percent_only(self):
@@ -691,7 +692,7 @@ class TestFmtAndRows(unittest.TestCase):
         acc = {TAG_A: {"up": 75, "down": 0}, TAG_B: {"up": 25, "down": 0}}
         rows = _tw_distribution_rows(acc, {}, include_percent=True,
                                      include_bytes=False)
-        self.assertEqual(rows[0], "★ <code>chain-exit-1</code> — 75%")
+        self.assertEqual(rows[0], "👑 <code>chain-exit-1</code> — 75%")
 
     def test_rows_zero_total(self):
         from chimera.modules.exit_traffic_watcher import _tw_distribution_rows
@@ -868,7 +869,8 @@ class TestActiveNodeLine(unittest.TestCase):
     """Активная нода «раз и навсегда» (кейс 02.12.2026): _tw_leader /
     _tw_active_line — лидер окна без порогов доминирования (при
     равномерном roundRobin доминанта не возникает, а «кто сейчас в
-    работе» обязан быть виден), пометка ★ лидера в строках."""
+    работе» обязан быть виден), пометка лидера в строках 👑 (★ до
+    05.12.2026 — корона заметнее, репорт владельца)."""
 
     def test_leader_found(self):
         from chimera.modules.exit_traffic_watcher import _tw_leader
@@ -950,7 +952,7 @@ class TestActiveNodeLine(unittest.TestCase):
 
     def test_snapshot_text_leads_with_active_line(self):
         """Первая строка дайджеста — «Активная нода» (до стратегии),
-        лидер в списке помечен ★."""
+        лидер в списке помечен 👑."""
         from chimera.modules.exit_traffic_watcher import _tw_snapshot_text
         acc = {TAG_A: {"up": 900, "down": 100},
                TAG_B: {"up": 10, "down": 10}}
@@ -959,7 +961,7 @@ class TestActiveNodeLine(unittest.TestCase):
         first = text.split("\n")[0]
         self.assertTrue(first.startswith("Активная нода:"))
         self.assertIn("RU1", first)
-        self.assertIn("★ <code>RU1</code>", text)
+        self.assertIn("👑 <code>RU1</code>", text)
         self.assertIn("• <code>RU2</code>", text)
 
     def test_snapshot_text_empty_window_no_line(self):
@@ -2346,9 +2348,9 @@ class TestRunOnceMultiCascade(unittest.TestCase):
         # мёртвый awg:de с пометкой health
         self.assertIn("недоступна (health)", snap)
         # строка «Активная нода» — в КАЖДОЙ секции с трафиком
-        # (кейс 02.12.2026) + лидер в списке помечен ★
+        # (кейс 02.12.2026) + лидер в списке помечен 👑 (05.12.2026)
         self.assertGreaterEqual(snap.count("Активная нода:"), 2)
-        self.assertIn("★", snap)
+        self.assertIn("👑", snap)
         # окно закрыто: накопитель сброшен; доминанты СОХРАНЕНЫ
         # (переживают границу окна — регрессия сброса 02.12.2026)
         st = json.loads(self._cfg.read_text())["__state__"]
