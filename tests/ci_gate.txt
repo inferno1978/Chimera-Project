@@ -1,3 +1,22 @@
+# v35: +69 тестов (+1 модуль) — feat(updater): авто-апдейтер Chimera
+# с кастомным расписанием и дневными проверками (фичареквест 05.12:
+# «проверять апдейты в течение дня и предлагать скачать свежий код»).
+# НОВЫЙ модуль: test_update_scheduler (+69: настройки — ключ
+# "schedule" в update_check.json, мерж без потери чужих ключей;
+# parse_time/parse_days — пресеты, списки, диапазоны с переносом
+# недели («пт-вс»), 7≡0, полный набор → "*"; apply_cron_expr/
+# interval_cron_expr — генерация cron-выражений, «каждые 90 мин»
+# честно не поддерживается; manage_apply/check_cron + sync —
+# содержание файлов, перепись установленных, снятые не ставятся;
+# check_tick — SKIP/WARN/OK-ветки, анти-спам волн (та же волна — без
+# повторного уведомления, новая волна — новое предложение, behind=0
+# сбрасывает маркер), notify выключен — маркер всё равно пишется;
+# build_offer_detail — HTML-экранирование subject'ов + подсказка
+# «дождаться HH:MM» при включённом apply-cron; notify_applied —
+# событие + сброс маркера; интеграция с updater — manage_cron
+# делегирует расписание, cron_tick зовёт notify_applied только после
+# успешного pull). Смежные: test_updater 79 OK (регресс, делегирование
+# прозрачное); tests_index FRESH после регена.
 # v34: +21 тест (+1 модуль) — fix(telemt/mtproto): кейс 03.12.2026
 # «при настройке mtproto (telemt) сбрасываются настройки домена и впн
 # ломается, помогает только переустановка». НОВЫЙ модуль:
@@ -676,6 +695,7 @@ tests.test_ui_restyle_batch2_smoke
 tests.test_ui_restyle_batch3_smoke
 tests.test_uninstall_dns_alive
 tests.test_uninstall_nginx_safety
+tests.test_update_scheduler
 tests.test_updater
 tests.test_upstream_awg_sync
 tests.test_upstream_updates

@@ -24,11 +24,18 @@ chimera/modules/updater.py
   • do_update_interactive() — пред-чеки (чистота дерева, ветка, ahead),
     список новых коммитов, подтверждение, `git pull --ff-only`,
     сравнение версий до/после, предложение перезапустить TUI (os.execv).
-  • Ночное автообновление: /etc/cron.d/chimera-auto-update (04:30) —
-    `python3 updater.py --cron`: только ff-only, только при чистом дереве,
+  • Ночное автообновление: /etc/cron.d/chimera-auto-update — `python3
+    updater.py --cron`: только ff-only, только при чистом дереве,
     ничего не рестартит (работающий TUI доедет на старом коде — это
     безопасно), лог в /var/log/chimera-update.log, в кэш пишется
     pending_restart — главное меню покажет «перезапустите TUI».
+    Время/дни — из настроек update_scheduler.py (ключ "schedule"
+    в общем кэше; канон 04:30); после успешного применения — TG-отчёт
+    (событие chimera_update_applied, если включён в настройках).
+  • Дневные периодические проверки: /etc/cron.d/chimera-update-check —
+    `python3 update_scheduler.py --check` (git fetch без pull, свежий
+    кэш → подсказка меню + TG-предложение). Всё расписание и кастомизация —
+    в update_scheduler.py (Раздел 1 → U → S), тут только делегирование.
   • Стартовая фоновая проверка: main.py вызывает start_background_check()
     — daemon-тред делает один fetch за сессию; строка-подсказка в главном
     меню рисуется из кэша.
@@ -742,7 +749,7 @@ def _restart_tui(repo: Path) -> None:
 
 
 # ── Ночное автообновление (cron) ─────────────────────────────────────────────
-CRON_SCHEDULE = "30 4 * * *"
+CRON_SCHEDULE = "30 4 * * *"   # канон; пользовательское — update_scheduler
 
 
 def cron_enabled() -> bool:
@@ -750,7 +757,18 @@ def cron_enabled() -> bool:
 
 
 def manage_cron(enable: bool) -> bool:
-    """Установка/снятие ночного автообновления (паттерн warp._manage_cron)."""
+    """Установка/снятие автообновления (паттерн warp._manage_cron).
+
+    Расписание (время/дни) — из настроек update_scheduler (ключ
+    "schedule" общего кэша; кейс «обновление в 5 утра каждый день»,
+    фичареквест 05.12.2026): делегируем туда, при недоступности модуля —
+    канонический 30 4 * * * (старые установки без расписания).
+    """
+    try:
+        from chimera.modules.update_scheduler import manage_apply_cron
+        return manage_apply_cron(enable)
+    except ImportError:
+        pass
     try:
         if not enable:
             CRON_FILE.unlink(missing_ok=True)
@@ -822,6 +840,14 @@ def cron_tick() -> int:
                   int(time.time()), "pending_restart": True})
     _write_cache(cache)
     _log_cron(f"OK: обновлён {old_head[:9]} → {new_head[:9]} (+{behind})")
+    # TG-отчёт «обновление применено» (событие chimera_update_applied;
+    # выключается настройкой update_scheduler.schedule.notify_applied или
+    # в меню TG). Ошибки глотаются — отчёт не должен ломать cron.
+    try:
+        from chimera.modules.update_scheduler import notify_applied
+        notify_applied(old_head, new_head, behind)
+    except Exception:
+        pass
     return 0
 
 
@@ -834,24 +860,38 @@ def do_manage_update() -> None:
         cron_on = cron_enabled()
         auto_on = autocheck_enabled()
         repo = find_repo_root()
+        # Расписание и статус дневных проверок — из update_scheduler
+        # (лениво: меню живёт и без него — старые установки/архив).
+        sched_txt, check_on, check_txt = "04:30 ежедневно", False, "—"
+        try:
+            from chimera.modules import update_scheduler as _us
+            sched_txt = _us.schedule_summary().replace(" (ff-only)", "")
+            check_on = _us.check_cron_enabled()
+            check_txt = _us.check_summary()
+        except Exception:
+            pass
         _box_top("⬆️  ОБНОВЛЕНИЕ CHIMERA (git)")
         _box_row()
         _box_row(f"  Установка: {CYAN}{repo if repo else 'без git (архив)'}{NC}")
         _box_row(f"  Версия:    {CYAN}v{_current_version()}{NC}")
         _box_row()
-        _box_row(f"  Ночное автообновление (04:30): "
+        _box_row(f"  🌙 Авто-применение: {sched_txt} — "
                  f"{(GREEN + 'вкл' + NC) if cron_on else (DIM + 'выкл' + NC)}"
                  f"  {DIM}только ff-only, лог {LOG_FILE}{NC}")
+        _box_row(f"  🔍 Дневные проверки ({check_txt}): "
+                 f"{(GREEN + 'вкл' + NC) if check_on else (DIM + 'выкл' + NC)}"
+                 f"  {DIM}fetch без pull + TG-предложение{NC}")
         _box_row(f"  Фоновая проверка при старте TUI: "
                  f"{(GREEN + 'вкл' + NC) if auto_on else (DIM + 'выкл' + NC)}"
                  f"  {DIM}строка-подсказка в главном меню{NC}")
         _box_row()
         _box_sep()
         _box_item("1", "🔍  Проверить и обновить сейчас (git fetch + pull --ff-only)")
-        _box_item("2", f"🌙  Ночное автообновление: "
+        _box_item("2", f"🌙  Авто-применение по расписанию: "
                        f"{'выключить' if cron_on else 'включить'}")
         _box_item("3", f"👁  Фоновая проверка при старте: "
                        f"{'выключить' if auto_on else 'включить'}")
+        _box_item("S", "🗓️  Расписание: время, дни, интервал проверок, уведомления")
         _box_item("L", "📜  Показать лог автообновлений")
         _box_sep()
         _box_back()
@@ -872,18 +912,27 @@ def do_manage_update() -> None:
                 print()
         elif ch == "2":
             if cron_enabled():
-                if _upd_confirm("Выключить ночное автообновление"):
+                if _upd_confirm("Выключить авто-применение обновлений"):
                     _ok("выключено") if manage_cron(False) else \
                         _err("не удалось снять cron-файл")
             else:
-                if _upd_confirm("Включить ночное автообновление (04:30, ff-only)"):
-                    _ok(f"включено: {CRON_SCHEDULE} → {LOG_FILE}") if \
+                if _upd_confirm(f"Включить авто-применение ({sched_txt}, ff-only)"):
+                    _ok(f"включено: {sched_txt} → {LOG_FILE}") if \
                         manage_cron(True) else _err("не удалось записать cron-файл")
             _pause()
         elif ch == "3":
             set_autocheck(not autocheck_enabled())
             _info(f"фоновая проверка: {'вкл' if autocheck_enabled() else 'выкл'}")
             _pause()
+        elif ch == "s":
+            try:
+                from chimera.modules.update_scheduler import do_manage_schedule
+                do_manage_schedule()
+            except ImportError:
+                _warn("модуль расписания не найден (старая установка?)")
+                time.sleep(2)
+            except KeyboardInterrupt:
+                print()
         elif ch == "l":
             print()
             _box_top("ЛОГ АВТООБНОВЛЕНИЙ")

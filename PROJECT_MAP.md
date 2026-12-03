@@ -21,7 +21,8 @@
 | `system_deps.py` | Определение пакетного менеджера (apt/dnf) + `ensure_startup_dependencies` (загрузка всех системных пакетов) |
 | `tui.py` | TUI-виджеты без сторонних зависимостей — `tui_input/tui_confirm/tui_select/tui_progress/tui_form` |
 | `scheduler.py` | Cron-планировщик для меню |
-| `updater.py` | Самообновление проекта из TUI: git fetch/pull --ff-only из origin (Раздел 1 → U), ночное автообновление 04:30 (/etc/cron.d/chimera-auto-update), фоновая проверка при старте +. ↴
+| `updater.py` | Самообновление проекта из TUI: git fetch/pull --ff-only из origin (Раздел 1 → U), ночное авто-применение (cron, расписание — из update_scheduler), фоновая проверка при старте, подсказка в меню |
+| `update_scheduler.py` | Авто-апдейтер: кастомное расписание авто-применения (время/дни, ключ "schedule" в update_check.json) + дневные периодические проверки /etc/cron.d/chimera-update-check (fetch без pull) + TG-предложения «скачать свежий код» (события chimera_update_offer/applied, анти-спам по волнам) + меню 1 → U → S (пресеты и ручной ввод) |
 | `smoke_test.py` | Smoke-тест Xray после применения конфига |
 | `xray_safe_apply.py` | Безопасное применение конфига с автоматическим rollback при ошибке |
 

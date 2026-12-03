@@ -9409,6 +9409,29 @@ def _menu_diagnostics() -> None:
 # =============================================================================
 #  ПОДМЕНЮ: 5 — БЕЗОПАСНОСТЬ И АВТОМАТИЗАЦИЯ
 # logrotate — перенесено в chimera/modules/logrotate.py
+def _chimera_sched_text() -> str:
+    """Расписание авто-применения Chimera для планировщика задач.
+
+    Читается из настроек update_scheduler (ключ "schedule" в общем кэше
+    апдейтера): «05:00 по будням (ff-only)». Ошибка/старая установка —
+    канон «04:30 ежедневно (ff-only)».
+    """
+    try:
+        from chimera.modules.update_scheduler import schedule_summary
+        return schedule_summary()
+    except Exception:
+        return "04:30 ежедневно (ff-only)"
+
+
+def _chimera_check_text() -> str:
+    """Интервал периодических проверок обновлений Chimera (планировщик)."""
+    try:
+        from chimera.modules.update_scheduler import check_summary
+        return check_summary()
+    except Exception:
+        return "каждый час"
+
+
 def do_scheduler_menu() -> None:
     """
     Единый планировщик задач — все cron/systemd задачи в одном месте.
@@ -9664,11 +9687,21 @@ def do_scheduler_menu() -> None:
             "configure": do_manage_scheduled_backup,
         },
         {
-            "id":       "autoupdate",
+            "id":       "chimera-update",
             "emoji":    "⬆️",
             "label":    "Автообновление Chimera (git)",
-            "schedule": "ежедневно 04:30 (ff-only)",
+            "schedule": _chimera_sched_text(),
             "cron":     "/etc/cron.d/chimera-auto-update",
+            "unit":     None,
+            "log":      "/var/log/chimera-update.log",
+            "configure": do_manage_update,
+        },
+        {
+            "id":       "chimera-update-check",
+            "emoji":    "🔍",
+            "label":    "Проверка обновлений Chimera",
+            "schedule": _chimera_check_text(),
+            "cron":     "/etc/cron.d/chimera-update-check",
             "unit":     None,
             "log":      "/var/log/chimera-update.log",
             "configure": do_manage_update,
