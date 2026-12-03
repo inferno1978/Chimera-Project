@@ -338,8 +338,9 @@ class TestSnapshotText(unittest.TestCase):
 
     def test_traffic_active_line_and_marks(self):
         """traffic (вид _ew_traffic_view) → строка «Активная нода»
-        после «В ротации», лидер в списке помечен «активная (NN%)»,
-        остальные ноды — долей (кейс 02.12.2026)."""
+        после «В ротации», лидер в списке помечен 👑 и «активная
+        (NN%)», остальные — ✅ и долей (кейс 02.12.2026; маркер 👑 —
+        репорт 05.12.2026 «галочки не бросаются в глаза»)."""
         from chimera.modules.exit_switch_watcher import _ew_snapshot_text
         eff = {
             KEY_A: {"in_set": True, "reasons": []},
@@ -359,8 +360,11 @@ class TestSnapshotText(unittest.TestCase):
             lines[2],
             f"Активная нода: <b><code>{KEY_A}</code></b> (70% трафика)")
         self.assertIn(
-            f"✅ <code>{KEY_A}</code> · <b>активная (70%)</b>", text)
+            f"👑 <code>{KEY_A}</code> · <b>активная (70%)</b>", text)
         self.assertIn(f"✅ <code>{KEY_B}</code> · 30%", text)
+        # лидер НЕ носит галочку «жива в ротации» — маркеры
+        # обязаны различаться (репорт 05.12.2026)
+        self.assertNotIn(f"✅ <code>{KEY_A}</code>", text)
 
     def test_metrics_can_be_disabled(self):
         from chimera.modules.exit_switch_watcher import _ew_snapshot_text

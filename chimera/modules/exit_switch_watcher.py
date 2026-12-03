@@ -30,8 +30,10 @@ SmartBalancer — он патчил активную ноду и слал node_c
     дайджест знал только состав и латентности; данные берутся из
     состояния наблюдателя трафика exit_traffic_watcher — дельты его
     счётчиков с прошлого прогона этого наблюдателя, накопитель при
-    пустой дельте; активная нода помечается в списке долей «★ … —
-    активная (NN%)»; наблюдатель трафика не установлен — честная
+    пустой дельте; активная нода помечается в списке долей «👑 … —
+    активная (NN%)» — корона вместо галочки с 05.12.2026 (репорт
+    владельца: одинаковые ✅ у всех нод не выделяли активную);
+    наблюдатель трафика не установлен — честная
     строка «нет данных», молчаливой дыры больше нет).
 
 Отправка идёт через tg_bot.tg_notify_event() — событие уважает фильтр
@@ -427,6 +429,9 @@ def _ew_snapshot_text(eff_set: dict, mode: dict, metrics: dict,
     """Текст дайджеста: состав ротации + статусы нод + латентности +
     строка «Активная нода» (traffic — вид _ew_traffic_view; None —
     строка и доли не показываются: обратная совместимость вызовов).
+    Маркер строки лидера — 👑, прочие ноды — ✅ (репорт 05.12.2026:
+    одинаковые галочки у всех нод не информативны, активная
+    не бросается в глаза).
     labels — {host:port → человекочитаемая метка ноды}
     («NL · node-nl.example.com [IP]»; node_identity) — без карты метка
     деградирует до голого host:port. Чистая функция."""
@@ -447,13 +452,20 @@ def _ew_snapshot_text(eff_set: dict, mode: dict, metrics: dict,
             if include_metrics and m.get("lat_ms"):
                 lat = f" — {m['lat_ms']:.0f} мс"
             mark = ""
+            is_lead = (traffic is not None and traffic.get("has_traffic")
+                       and k == traffic.get("leader_key"))
             if traffic is not None and traffic.get("has_traffic"):
-                if k == traffic.get("leader_key"):
+                if is_lead:
                     mark = (f" · <b>активная "
                             f"({traffic.get('share_pct')}%)</b>")
                 elif k in (traffic.get("shares") or {}):
                     mark = f" · {traffic['shares'][k]}%"
-            lines.append(f"  ✅ <code>{_lbl(k)}</code>{lat}{mark}")
+            # 👑 — активная (лидер по трафику) нода, ✅ — живая
+            # в ротации: при одинаковых галочках у всех активная
+            # не выделялась (репорт владельца 05.12.2026 — «не
+            # бросается в глаза»); корона — контраст формы и цвета
+            bullet = "👑" if is_lead else "✅"
+            lines.append(f"  {bullet} <code>{_lbl(k)}</code>{lat}{mark}")
     excl = [(k, v) for k, v in sorted((eff_set or {}).items())
             if not v.get("in_set")]
     if excl:
