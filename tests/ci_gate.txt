@@ -1,3 +1,15 @@
+# v34: +21 тест (+1 модуль) — fix(telemt/mtproto): кейс 03.12.2026
+# «при настройке mtproto (telemt) сбрасываются настройки домена и впн
+# ломается, помогает только переустановка». НОВЫЙ модуль:
+# test_telemt_domain_preserve (+21, E: _get_mask_settings own-site/
+# donor/битый; D: _migrate_old_domain_to_tls_domains — смена домена
+# не убивает старые ee-ссылки; A: пункт «0 — сохранить текущий» —
+# дефолт Enter при переустановке поверх, preserved=True/отказ при
+# мёртвом nginx; B: пустой ввод домена — переспрос, НЕ молчаливый
+# ivi.ru; C: certbot-провал восстанавливает рабочий vhost байт-в-байт
+# вместо удаления). Смежные: test_mtproto + test_telemt_nginx_fallback
+# + test_telemt_pq_check + test_subscription + test_telemt_caddy_pq
+# — 385 passed; tests_index FRESH после регена.
 # v33: +107 тестов (+5 модулей) — fix(awg): синк-волна апстрима
 # bivlked/amneziawg-installer v6.3.10–v6.6.0 (AWGS_UPSTREAM_SYNCED_TAG
 # v6.3.9→v6.6.0). НОВЫЕ модули: test_awg_block_ru (+37, порт
@@ -620,6 +632,7 @@ tests.test_system_deps
 tests.test_system_doctor
 tests.test_telemt_caddy_pq
 tests.test_telemt_dc_watch
+tests.test_telemt_domain_preserve
 tests.test_telemt_download
 tests.test_telemt_engine
 tests.test_telemt_expert

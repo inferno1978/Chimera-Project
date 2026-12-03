@@ -277,6 +277,8 @@
 
 > **v4.20.1 NEW** — Telemt nginx-fallback (свой домен + свой сайт): новые функции в `mtproto.py` — `OwnSiteConfig`, `_pick_local_nginx_port`, `_check_mask_backend_ready`, `_select_own_domain_submenu`, `_setup_own_site`. Параметры `mask_host`/`mask_port`/`tls_emulation` в `_write_config()`. Рефакторинг сигнатур в `nginx_setup.py` (`create_website`, `setup_nginx_final`) и `ssl_certbot.py` (`obtain_ssl_cert`) — опциональные `domain`/`port`/`socket_path` перекрывают `core.PARAM_*` без мутации глобального state. Тесты: `tests/test_telemt_nginx_fallback.py` (24 теста). См. CHANGELOG v4.20.1.
 
+> **v34 NEW (кейс 03.12.2026)** — fix «настройка telemt сбрасывает настройки домена»: `mtproto.py` — `OwnSiteConfig.preserved` (сохранение текущей own-site установки при переустановке поверх, пункт «0» — дефолт Enter в `_select_domain(current_domain=…, current_mask_port=…)`), `_get_mask_settings` (чтение текущих mask-настроек из telemt.toml), `_migrate_old_domain_to_tls_domains` (смена домена → прежний в `censorship.tls_domains` — старые ee-ссылки живы), `_rollback_own_site` (снапшот vhost в `_setup_own_site`, восстановление байт-в-байт вместо удаления), `_select_own_domain_submenu` — переспрос вместо молчаливого ivi.ru. Тесты: `tests/test_telemt_domain_preserve.py` (21). См. CHANGELOG (05 Dec 2026).
+
 **Синк с апстримами:** база портов — Liafanx/MTProxyL `v1.8.9` (эксперт-каталог,
 DC-watchdog, шейпинг, блок-лист, движок, Zapret2-механика) и
 Mekotofeuka/MTPROTO_FIX_By_MEKO `v2.2` (PQ/SNI-чекер, GEOIP-обход, Caddy PQ,

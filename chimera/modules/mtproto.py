@@ -323,10 +323,17 @@ class OwnSiteConfig:
                  Всегда "127.0.0.1" в этой итерации (TCP на localhost).
     mask_port  — TCP-порт nginx на 127.0.0.1 (НЕ должен конфликтовать с
                  портом самого Telemt). Подбирается helper'ом _pick_local_nginx_port.
+    preserved  — True = конфиг получен СОХРАНЕНИЕМ текущей (уже работающей)
+                 own-site установки при (пере)установке, а не свежим
+                 certbot/nginx-флоу. Caller (и пост-инсталл-гард) не должен
+                 повторно прогонять certbot и НЕ должен удалять nginx-конфиг
+                 домена при деградации в donor-режим (кейс 03.12.2026:
+                 «при настройке telemt сбрасываются настройки домена»).
     """
     domain: str
     mask_host: str = "127.0.0.1"
     mask_port: int = 0
+    preserved: bool = False
 
 
 # Диапазон кандидатов для mask_port. Нижняя граница 8444 — чуть выше
@@ -782,10 +789,78 @@ def _telemt_unregister_port(port: "Optional[int]" = None) -> None:
     except Exception:
         pass
 
+def _migrate_old_domain_to_tls_domains(old_domain: str, new_domain: str) -> bool:
+    """ FIX (кейс 03.12.2026): смена основного tls_domain больше НЕ убивает
+    старые ee-ссылки — прежний домен автоматически попадает в
+    censorship.tls_domains (штатный механизм Telemt «старые ссылки после
+    смены основного домена»; _write_config читает его из telemt-extras.json).
+
+    Раньше домен менялся молча (перевыбор при переустановке) и ВСЕ ранее
+    выданные tg://proxy-ссылки умирали разом — «впн ломается, помогает
+    только переустановка». Дедуп: домен уже в списке/равен новому → no-op.
+
+    Возвращает True, если extras обновлены (домен добавлен).
+    """
+    if not old_domain or not new_domain or old_domain == new_domain:
+        return False
+    try:
+        _ex = _load_telemt_extras()
+        _tds = [d for d in _ex["tls_domains"]
+                if isinstance(d, str) and d and d != new_domain]
+        if old_domain in _tds:
+            return False
+        _tds.append(old_domain)
+        _ex["tls_domains"] = _tds
+        _save_telemt_extras(_ex)
+        return True
+    except Exception:
+        return False
+
+
 def _get_domain() -> str:
     if not CONFIG_FILE.exists(): return ""
     m = re.search(r'^tls_domain\s*=\s*"(.+?)"', CONFIG_FILE.read_text(), re.MULTILINE)
     return m.group(1) if m else ""
+
+def _get_mask_settings() -> "tuple[str, int, bool]":
+    """Текущие own-site настройки из telemt.toml [censorship]:
+    (mask_host, mask_port, tls_emulation).
+
+    Донор-режим пишется в конфиг как mask_port=443 БЕЗ mask_host и БЕЗ
+    tls_emulation (см. _write_config) — он детектируется как ("", 0, False).
+    Отсутствие/битый конфиг — тоже ("", 0, False).
+
+     FIX (кейс 03.12.2026, «настройка telemt сбрасывает настройки домена»):
+    источник правды для предложения «сохранить текущий домен» при
+    (пере)установке поверх — раньше собственный домен принудительно
+    перевыбирался интерактивом заново, и любой промах молча менял ee-часть
+    всех выданных tg://proxy-ссылок (VPN у живых клиентов умирал).
+    """
+    try:
+        if not CONFIG_FILE.exists():
+            return "", 0, False
+        text = CONFIG_FILE.read_text()
+    except Exception:
+        return "", 0, False
+    host = ""
+    m = re.search(r'^mask_host\s*=\s*"([^"]*)"', text, re.MULTILINE)
+    if m:
+        host = m.group(1).strip()
+    port = 0
+    m = re.search(r'^mask_port\s*=\s*(\d+)', text, re.MULTILINE)
+    if m:
+        try:
+            port = int(m.group(1))
+        except ValueError:
+            port = 0
+    emul = False
+    m = re.search(r'^tls_emulation\s*=\s*(true|false)', text, re.MULTILINE)
+    if m:
+        emul = m.group(1) == "true"
+    # Донор-режим: mask_host пуст, tls_emulation отсутствует/ложен.
+    if not host or not emul:
+        return "", 0, False
+    return host, (port if port > 0 else 0), emul
 
 def _load_users() -> dict:
     users: dict = {}
@@ -2545,7 +2620,9 @@ _DOMAINS: dict = {
            ["microsoft.com", "apple.com", "google.com", "cloudflare.com"]),
 }
 
-def _select_domain(telemt_port: int = 8443):
+def _select_domain(telemt_port: int = 8443,
+                   current_domain: str = "",
+                   current_mask_port: int = 0):
     """Возвращает выбранный домен. Бросает _Cancelled при Ctrl+C.
 
     Возвращаемое значение:
@@ -2555,11 +2632,33 @@ def _select_domain(telemt_port: int = 8443):
                          и хочет nginx-fallback с реальным Let's Encrypt сертификатом.
                          Caller передаёт config.domain в tls_domain, а
                          config.mask_host/mask_port/tls_emulation=True — в _write_config().
+      • OwnSiteConfig(preserved=True) — пользователь СОХРАНИЛ текущую (уже
+                         работающую) own-site установку (пункт «0» при
+                         (пере)установке поверх, кейс 03.12.2026): mask_*
+                         берутся из существующего telemt.toml БЕЗ повторного
+                         certbot/nginx-флоу. Пост-инсталл-гард при деградации
+                         в donor НЕ удаляет nginx-конфиг домена.
 
     Параметр telemt_port нужен для подбора свободного mask_port (НЕ должен
     конфликтовать с портом самого Telemt). По умолчанию 8443 — стандартный
     порт Telemt; caller должен передать актуальный выбранный порт.
+
+    current_domain / current_mask_port — текущий tls_domain и mask_port из
+    существующего telemt.toml (см. _get_domain/_get_mask_settings). Когда
+    current_domain непуст — в меню добавляется пункт «0 — сохранить текущий»
+    и он становится дефолтом (Enter): (пере)установка «поверх» больше не
+    сбрасывает настройки домена молчаливым перевыбором.
     """
+    # Проба живости nginx для пресервируемого own-site — ОДИН раз до цикла
+    # (2с timeout, SNI=домен; результат показываем прямо в пункте «0»).
+    _cur_ready = None
+    if current_domain and current_mask_port:
+        try:
+            _cur_ready = _check_mask_backend_ready(
+                "127.0.0.1", current_mask_port, timeout=2.0,
+                sni_hostname=current_domain)
+        except Exception:
+            _cur_ready = False
     while True:
         _banner()
         _box_top("ВЫБОР FAKE TLS ДОМЕНА")
@@ -2570,15 +2669,50 @@ def _select_domain(telemt_port: int = 8443):
         # известные ресурсы (microsoft.com, yandex и т.п.) — триггер ToS
         # РФ-хостингов и эвристик РКН; остаётся как явная кастомизация.
         _box_row(); _box_sep()
+        if current_domain:
+            #  FIX (кейс 03.12.2026): дефолт при (пере)установке поверх —
+            # СОХРАНИТЬ текущий домен. Раньше пункт отсутствовал и домен
+            # сбрасывался любым промахом в перевыборе.
+            if current_mask_port:
+                _alive = ("nginx: жив" if _cur_ready else
+                          f"{RED}nginx: НЕ отвечает на :{current_mask_port}{NC}")
+                _box_item("0", f"✅  Сохранить текущий: {current_domain}  "
+                               f"(own-site, {GREEN}{_alive}{NC})  ✓ рекомендуется")
+            else:
+                _box_item("0", f"✅  Сохранить текущий: {current_domain}  (donor-режим)")
         _box_item("1", "✅  Свой домен + свой сайт (nginx + Let's Encrypt)  ✓ рекомендуется")
         _box_item("2", "📁  Известные домены (категории — осторожно: ToS РФ-хостингов)")
         _box_sep()
         _box_item(" Q", "← Назад")
         _box_bot(); print()
 
-        cat = proto_ask(f"{CYAN}Выбор [1 — свой домен]: {NC}", c=True).strip() or "1"
+        _default = "0" if current_domain else "1"
+        _hint = ("0 — сохранить текущий" if current_domain
+                 else "1 — свой домен")
+        cat = proto_ask(f"{CYAN}Выбор [{_hint}]: {NC}", c=True).strip() or _default
         if cat.lower() == "q":
             return "ivi.ru"
+        if cat == "0" and current_domain:
+            # Сохраняем текущую установку домена как есть.
+            if current_mask_port and not _cur_ready:
+                # nginx мёртв — предупредить: tls_emulation=true без живого
+                # nginx = 'early eof' рестарт-луп Telemt. Даём выбор:
+                # сохранить всё равно (пост-инсталл-гард деградирует в donor,
+                # nginx-конфиг НЕ удалит) или перевыбрать.
+                _warn(f"nginx НЕ отвечает на 127.0.0.1:{current_mask_port} "
+                      f"с SNI={current_domain}.")
+                _warn("tls_emulation=true при мёртвом nginx → Telemt уйдёт в "
+                      "рестарт-луп ('early eof').")
+                _ans = proto_ask(f"{CYAN}Всё равно сохранить домен {current_domain}? "
+                                 f"[y/N]: {NC}", default="N", c=True)
+                if _ans.strip().lower() not in ("y", "yes", "д", "да"):
+                    continue
+            if current_mask_port:
+                return OwnSiteConfig(domain=current_domain,
+                                     mask_host="127.0.0.1",
+                                     mask_port=current_mask_port,
+                                     preserved=True)
+            return current_domain
         if cat == "1":
             return _select_own_domain_submenu(telemt_port)
         if cat in ("2",) or cat in _DOMAINS:
@@ -2655,15 +2789,23 @@ def _select_own_domain_submenu(telemt_port: int):
                      default="2", c=True).strip() or "2"
 
     # ── Ввод домена (общий для обоих режимов) ──────────────────────────────
-    try:
-        print(f"  {CYAN}Домен: {NC}", end="", flush=True)
-        d = input().strip()
-    except KeyboardInterrupt:
-        print(); raise _Cancelled()
+    #  FIX (кейс 03.12.2026, «настройка telemt сбрасывает настройки домена»):
+    # пустой ввод или опечатка больше НЕ сбрасывают tls_domain молча на
+    # ivi.ru — такой откат менял ee-часть ВСЕХ выданных tg://proxy-ссылок
+    # и ронял VPN у живых клиентов («помогала только переустановка»).
+    # Теперь: переспрашиваем до валидного ввода; Ctrl+C — честная отмена
+    # установки (старый конфиг остаётся нетронутым).
+    while True:
+        try:
+            print(f"  {CYAN}Домен: {NC}", end="", flush=True)
+            d = input().strip()
+        except (KeyboardInterrupt, EOFError):
+            print(); raise _Cancelled()
+        if _validate_domain(d):
+            break
+        _warn(f"'{d}' не похож на домен (например: example.com). "
+              "Повторите ввод; Ctrl+C — отмена установки.")
 
-    if not _validate_domain(d):
-        _warn(f"'{d}' не похож на домен — откат к donor-режиму с ivi.ru.")
-        return "ivi.ru"
     if d in _PQ_RISKY:
         _box_warn(f"{d}: возможен блок iOS без OpenSSL 3.5+ (по стороннему тесту).")
 
@@ -2749,6 +2891,50 @@ def _warn_local(msg: str) -> None:
     print(f"  [!] {msg}")
 
 
+def _rollback_own_site(domain: str, prev_vhost_text: "str | None") -> None:
+    """Откат неудавшейся (пере)настройки own-site.
+
+     FIX (кейс 03.12.2026, «настройка telemt сбрасывает настройки домена"):
+    если vhost домена существовал ДО этой попытки (ранее рабочая установка
+    own-site) — восстанавливаем его байт-в-байт и НЕ трогаем web_root/
+    симлинк: настройки домена переживают неудачную попытку настройки.
+    Раньше любая неудача (certbot rate-limit, медленный nginx reload,
+    race в readiness-пробах) звала _cleanup_own_site → удаляла РАБОЧИЙ
+    vhost+webroot → маскировка домена умирала у живых клиентов.
+    Если vhost'а до попытки не было — прежний полный cleanup
+    (orphaned-файлы не должны ронять nginx -t).
+    """
+    if prev_vhost_text is None or not isinstance(prev_vhost_text, str):
+        # Не текст (или его не было) — прежний полный cleanup.
+        _cleanup_own_site(domain)
+        return
+    try:
+        import importlib
+        core = importlib.import_module("chimera._core")
+        NGINX_CONF_DIR = getattr(core, "NGINX_CONF_DIR", None)
+        find_nginx_bin = getattr(core, "find_nginx_bin", None)
+        _run_c = getattr(core, "_run", None)
+        _warn_c = getattr(core, "warn", None) or _warn_local
+        _info_c = getattr(core, "info", None) or _info_local
+        if not NGINX_CONF_DIR:
+            _cleanup_own_site(domain)
+            return
+        conf = NGINX_CONF_DIR / domain
+        conf.write_text(prev_vhost_text)
+        _info_c(f"Восстановлен прежний nginx-конфиг домена: {conf} (настройки НЕ сброшены)")
+        if _run_c and find_nginx_bin:
+            nginx_bin = find_nginx_bin() or "/usr/sbin/nginx"
+            r = _run_c([nginx_bin, "-t"], capture=True, check=False, quiet=True)
+            if r.returncode == 0:
+                _run_c(["systemctl", "reload", "nginx"], check=False, quiet=True)
+                _info_c("nginx перезагружен — прежняя маскировка домена восстановлена")
+            else:
+                _warn_c(f"nginx -t упал после восстановления vhost: {r.stderr}")
+    except Exception as _e:
+        _warn_local(f"Восстановление vhost не удалось ({_e}) — полный cleanup")
+        _cleanup_own_site(domain)
+
+
 def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
     """Поднимает nginx + Let's Encrypt сертификат для domain и возвращает OwnSiteConfig.
 
@@ -2787,12 +2973,35 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
     except ImportError:
         pass
 
+    #  FIX (кейс 03.12.2026, «настройка telemt сбрасывает настройки домена»):
+    # снапшот СУЩЕСТВУЮЩЕГО vhost домена ДО любых изменений. Неудача на
+    # шагах 3–7 (certbot, nginx reload, readiness-пробы) теперь
+    # восстанавливает рабочий vhost (_rollback_own_site), а не удаляет его.
+    # Гвард isinstance: vhost существует и его содержимое читается СТРОКОЙ
+    # (в тестах chimera._core — MagicMock: авто-атрибуты существуют/читаются,
+    # но текстом не являются — это честный «нет снапшота» → полный cleanup,
+    # прежнее поведение).
+    _prev_vhost_text: "str | None" = None
+    try:
+        import importlib as _imp
+        _core_snap = _imp.import_module("chimera._core")
+        _NGINX_CONF_DIR_snap = getattr(_core_snap, "NGINX_CONF_DIR", None)
+        if _NGINX_CONF_DIR_snap:
+            _snap_path = _NGINX_CONF_DIR_snap / domain
+            if _snap_path.exists():
+                _snap_text = _snap_path.read_text()
+                if isinstance(_snap_text, str):
+                    _prev_vhost_text = _snap_text
+    except Exception:
+        _prev_vhost_text = None
+
     # 1) Подбор порта.
     mask_port = _pick_local_nginx_port(telemt_port)
     if not mask_port:
         _err(f"Не удалось подобрать свободный порт для nginx в диапазоне "
              f"{_MASK_PORT_CANDIDATES[0]}-{_MASK_PORT_CANDIDATES[-1]} "
              f"(конфликт с telemt_port={telemt_port}?). Откат к donor-режиму.")
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
     _ok(f"Свободный порт nginx для маскировки: {mask_port}")
 
@@ -2828,7 +3037,7 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
         _err(f"setup_nginx_temp(domain={domain}) упал: {_e}")
         _err("Без временного vhost certbot не сможет выпустить сертификат.")
         _err("Откат к donor-режиму.")
-        _cleanup_own_site(domain)
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
 
     # 4) Let's Encrypt сертификат.
@@ -2839,7 +3048,7 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
     except Exception as _e:
         _err(f"obtain_ssl_cert(domain={domain}) упал: {_e}")
         _err("Откат к donor-режиму — nginx-fallback без сертификата невозможен.")
-        _cleanup_own_site(domain)
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
 
     # 5) Self-signed detection (v4.20.3) — fail-loud для own-site.
@@ -2854,7 +3063,7 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
         _err("это бессмысленно: tls_emulation=true будет отдавать self-signed живьём,")
         _err("что для DPI/censor ЗАМЕТНЕЕ исходного fake_cert_len=2048.")
         _err("Откат к donor-режиму + cleanup orphaned-файлов.")
-        _cleanup_own_site(domain)
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
     _ok(f"Сертификат для {domain} — валидный LE (issuer != subject).")
 
@@ -2884,7 +3093,7 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
     except Exception as _e:
         _err(f"setup_nginx_final(domain={domain}, port={mask_port}) упал: {_e}")
         _err("Откат к donor-режиму — nginx-fallback без сайта невозможен.")
-        _cleanup_own_site(domain)
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
 
     # v4.20.8: проверяем что конфиг реально создан и listener поднялся ДО retry.
@@ -2899,14 +3108,14 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
             _err(f"После setup_nginx_final конфиг НЕ создан: {_nginx_conf_path}")
             _err("Это означает что setup_nginx_final упал молча внутри (без exception).")
             _err("Откат к donor-режиму.")
-            _cleanup_own_site(domain)
+            _rollback_own_site(domain, _prev_vhost_text)
             return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
         _ok(f"Конфиг создан: {_nginx_conf_path}")
         if not _nginx_enabled_path.exists() and not _nginx_enabled_path.is_symlink():
             _err(f"После setup_nginx_final симлинк НЕ создан: {_nginx_enabled_path}")
             _err("Возможно nginx -t упал внутри setup_nginx_final и hardening удалил symlink.")
             _err("Откат к donor-режиму.")
-            _cleanup_own_site(domain)
+            _rollback_own_site(domain, _prev_vhost_text)
             return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
         _ok(f"Симлинк создан: {_nginx_enabled_path}")
     except Exception as _e:
@@ -2972,7 +3181,7 @@ def _setup_own_site(domain: str, telemt_port: int) -> OwnSiteConfig:
         except Exception as _e:
             _err(f"  systemctl недоступен: {_e}")
         _err("Откат к donor-режиму + cleanup orphaned-файлов.")
-        _cleanup_own_site(domain)
+        _rollback_own_site(domain, _prev_vhost_text)
         return OwnSiteConfig(domain=domain, mask_host="127.0.0.1", mask_port=0)
     _ok(f"nginx готов: 127.0.0.1:{mask_port} отвечает real LE сертификатом.")
 
@@ -3720,17 +3929,49 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
     # _select_domain уже успел запустить certbot и поднять nginx на
     # mask_port — осталось только передать mask_* в _write_config и
     # проверить готовность nginx перед стартом Telemt.
-    _domain_choice = _select_domain(telemt_port=port)
+    #
+    #  FIX (кейс 03.12.2026, «при настройке telemt сбрасываются настройки
+    # домена и VPN ломается, помогает только переустановка»): при
+    # (пере)установке поверх читаем ТЕКУЩИЙ домен и own-site mask-настройки
+    # из существующего telemt.toml и передаём их в _select_domain — там
+    # появляется дефолтный пункт «0 — сохранить текущий». Раньше домен
+    # принудительно перевыбирался (любой промах — например пустой Enter в
+    # «Домен:» — молча сбрасывал tls_domain), ee-часть всех выданных
+    # tg://proxy-ссылок менялась и VPN у живых клиентов умирал.
+    _cur_domain = _get_domain() if CONFIG_FILE.exists() else ""
+    _cur_mask_host, _cur_mask_port, _cur_emul = _get_mask_settings()
+    _domain_choice = _select_domain(
+        telemt_port=port,
+        current_domain=_cur_domain,
+        current_mask_port=_cur_mask_port if _cur_domain else 0,
+    )
+    _own_site_preserved = False
     if isinstance(_domain_choice, OwnSiteConfig):
         tls_domain = _domain_choice.domain
         _mask_host = _domain_choice.mask_host if _domain_choice.mask_port > 0 else ""
         _mask_port = _domain_choice.mask_port
         _tls_emulation = _domain_choice.mask_port > 0
+        _own_site_preserved = bool(getattr(_domain_choice, "preserved", False))
+        if _own_site_preserved:
+            _ok(f"Домен сохранён: {tls_domain} (own-site :{_mask_port}, "
+                f"без повторного certbot/nginx)")
     else:
         tls_domain = _domain_choice
         _mask_host = ""
         _mask_port = 0
         _tls_emulation = False
+
+    #  FIX (кейс 03.12.2026, продолжение): смена основного домена больше НЕ
+    # убивает старые ee-ссылки — прежний tls_domain автоматически попадает
+    # в censorship.tls_domains (штатный механизм Telemt «старые ссылки
+    # после смены основного домена»; см. _write_config). Раньше домен
+    # менялся молча и ВСЕ ранее выданные ссылки умирали разом.
+    if _cur_domain and tls_domain and _cur_domain != tls_domain:
+        if _migrate_old_domain_to_tls_domains(_cur_domain, tls_domain):
+            _ok(f"Смена домена {_cur_domain} → {tls_domain}: прежний добавлен "
+                f"в tls_domains — старые ссылки продолжают работать")
+        else:
+            _warn("Не удалось сохранить прежний домен в tls_domains")
 
     # ── MSS-фрагментация против TSPU JA4 DPI ─────────────────────────────────
     # Шаг обязателен при сервере в РФ; safe skip для прочих регионов.
@@ -4025,7 +4266,18 @@ def _run_install_inner(server_ip: str, server_ipv6: str) -> None:
             # ALSO: cleanup orphaned nginx-файлов (config, symlink, web_root),
             # иначе сломанный конфиг в NGINX_ENABLED_DIR может ронять nginx -t
             # и ломать уже работавший VLESS REALITY fallback.
-            _cleanup_own_site(tls_domain)
+            #
+            #  FIX (кейс 03.12.2026): для ПРЕСЕРВИРОВАННОЙ own-site установки
+            # (пункт «0 — сохранить текущий») nginx-конфиг домена НЕ удаляем:
+            # это настройки РАБОТАВШЕГО домена — их сброс как раз и ронял VPN
+            # («настройки домена сбрасывались»). Конфиг Telemt деградирует в
+            # donor (домен и ee-ссылки не меняются), vhost остаётся на месте
+            # и оживёт вместе с nginx без переустановки.
+            if _own_site_preserved:
+                _info("Пресервированный own-site: nginx-конфиг домена сохранён "
+                      "(не удаляем — оживёт вместе с nginx).")
+            else:
+                _cleanup_own_site(tls_domain)
             _mask_host = ""
             _mask_port = 0
             _tls_emulation = False

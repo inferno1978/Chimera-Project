@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **365** (гейт-манифест: **365**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **366** (гейт-манифест: **366**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -50,7 +50,7 @@
 | [`test_awg_transport_31.py`](../tests/test_awg_transport_31.py) | Unit-тесты AWG 3.1 в awg_transport.py — Mode B (транспорт exit-ноды). | ✓ |
 | [`test_awg_ui_smoke.py`](../tests/test_awg_ui_smoke.py) | UI-smoke стилизации AWG-семейства (кейс стилизации AWG TUI, окт.2026). | ✓ |
 
-## Telemt (телеметрия) (21)
+## Telemt (телеметрия) (22)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
 |---|---|---|
@@ -59,6 +59,7 @@
 | [`test_mtproto_stats.py`](../tests/test_mtproto_stats.py) | Unit-тесты для chimera/modules/mtproto_stats.py. | ✓ |
 | [`test_telemt_caddy_pq.py`](../tests/test_telemt_caddy_pq.py) | Unit-тесты для chimera/modules/telemt_caddy_pq.py — Caddy PQ-заглушка SelfSteal | ✓ |
 | [`test_telemt_dc_watch.py`](../tests/test_telemt_dc_watch.py) | Unit-тесты для chimera/modules/telemt_dc_watch.py — DC-watchdog Telemt | ✓ |
+| [`test_telemt_domain_preserve.py`](../tests/test_telemt_domain_preserve.py) | Регресс-тесты фикса кейса 03.12.2026: | ✓ |
 | [`test_telemt_download.py`](../tests/test_telemt_download.py) | Тесты для multi-mirror логики скачивания telemt/telemt-panel. | ✓ |
 | [`test_telemt_engine.py`](../tests/test_telemt_engine.py) | Unit-тесты для chimera/modules/telemt_engine.py — управление движком Telemt | ✓ |
 | [`test_telemt_expert.py`](../tests/test_telemt_expert.py) | Unit-тесты для chimera/modules/telemt_expert.py — эксперт-каталог Telemt | ✓ |
