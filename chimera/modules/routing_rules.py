@@ -801,7 +801,16 @@ def _rr_pick_outbound(cur_out: "str | None" = None,
         ])
         if manual is None:
             return None
-        return manual["tag"].strip()
+        tag = manual["tag"].strip()
+        if tag and tag not in tags:
+            # FIX: тег с опечаткой раньше проходил молча — правило
+            # сохранялось, а apply (или ночной restore) ломал Xray.
+            _warn(f"Тега '{tag}' нет в живом конфиге — правило с ним "
+                  f"применено НЕ будет (skip на apply)")
+            if not tui_confirm(f"Всё равно использовать '{tag}'?",
+                               default=False):
+                return None
+        return tag
     return pick[idx]
 
 
@@ -895,15 +904,33 @@ def _rr_custom_names_in_config() -> set:
     return names
 
 
+def _rr_write_config(path, text: str) -> None:
+    """Атомарная запись конфига: tmp-файл + os.replace.
+
+    FIX: прямой write_text мог оборваться посреди записи (краш процесса,
+    полный диск) — config.json оставался наполовину записанным, и Xray
+    не поднимался на следующем рестарте. os.replace на той же ФС —
+    мгновенная подмена целого файла, кривых состояний не бывает.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    _set_config_owner(tmp)
+    os.replace(str(tmp), str(path))
+    _set_config_owner(path)
+
+
 def _rr_apply_to_xray(restart: bool = False, validate: bool = False,
                       silent: bool = False) -> bool:
     """Пере-применяет ВСЕ включённые правила из state в живые конфиги.
 
     Атомарно: сначала удаляет из routing.rules все custom:*, потом
     вставляет новые (top → в начало, before_catchall → перед catch-all).
+    Правила с outbound-тегом, которого НЕТ в живом конфиге (outbounds +
+    routing.balancers), пропускаются с WARN: иначе Xray не стартует.
     Если validate=True — после записи гоняет `xray run -test`; при ошибке
     откатывает конфиги к исходному тексту и возвращает False.
     restart=True — безопасный рестарт Xray (reset-failed, канон dns_rules).
+    Запись конфигов — атомарная (_rr_write_config: tmp + os.replace).
     """
     configs = _rr_iter_configs()
     if not configs:
@@ -914,9 +941,34 @@ def _rr_apply_to_xray(restart: bool = False, validate: bool = False,
     state   = _rr_load()
     enabled = _rr_enabled_rules(state)
 
+    # Допустимые цели outboundTag: теги outbounds + balancers ЖИВОГО
+    # конфига. Правило с несуществующим тегом (опечатка «ввести вручную»,
+    # тег исчез после regenerate/перенастройки каскада) валит Xray при
+    # старте — restore с validate=False мог оставить сервер без VPN
+    # целиком. Теперь такие правила пропускаются с явным WARN.
+    valid_targets: set = set()
+    for _p, cfg in configs:
+        for ob in cfg.get("outbounds", []) or []:
+            if ob.get("tag"):
+                valid_targets.add(ob["tag"])
+        for bal in cfg.get("routing", {}).get("balancers", []) or []:
+            if bal.get("tag"):
+                valid_targets.add(bal["tag"])
+
     # Сборка + валидация (до записи в конфиги).
     built, skipped = [], 0
     for rule in enabled:
+        ob_tag = rule.get("outbound", "")
+        if ob_tag and ob_tag not in valid_targets:
+            msg = (f"Правило '{rule.get('name', '?')}' пропущено: outbound "
+                   f"'{ob_tag}' отсутствует в живом конфиге — с ним Xray "
+                   f"не стартует. Исправьте тег (пункт 2) или создайте "
+                   f"outbound (пункт 8).")
+            if not silent:
+                _warn(msg)
+            _log("ERROR", f"apply: {msg}")
+            skipped += 1
+            continue
         xr_list, err = _rr_build_xray_rules(rule)
         if err:
             if not silent:
@@ -951,8 +1003,8 @@ def _rr_apply_to_xray(restart: bool = False, validate: bool = False,
             if top_rules:
                 rules = top_rules + rules
             routing["rules"] = rules
-            path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
-            _set_config_owner(path)
+            _rr_write_config(path, json.dumps(cfg, indent=2,
+                                               ensure_ascii=False))
         except Exception as e:
             if not silent:
                 _warn(f"Ошибка патча {path}: {e}")
@@ -962,16 +1014,19 @@ def _rr_apply_to_xray(restart: bool = False, validate: bool = False,
     if validate:
         xray_bin = "/usr/local/bin/xray"
         for path, _ in configs:
-            val = _run([xray_bin, "run", "-test", "-config", str(path)],
-                       capture=True, check=False, quiet=True)
-            if val.returncode != 0:
+            try:
+                val = _run([xray_bin, "run", "-test", "-config", str(path)],
+                           capture=True, check=False, quiet=True)
+            except Exception as e:
+                val = None
+                _log("ERROR", f"apply: xray run -test не выполнен: {e}")
+            if val is None or val.returncode != 0:
                 for p2, _ in configs:
                     try:
-                        p2.write_text(snapshots[str(p2)])
-                        _set_config_owner(p2)
+                        _rr_write_config(p2, snapshots[str(p2)])
                     except Exception:
                         pass
-                tail = (val.stdout + val.stderr)[-400:]
+                tail = "" if val is None else (val.stdout + val.stderr)[-400:]
                 if not silent:
                     _warn(f"Xray отклонил конфиг — откат. {tail}")
                 _log("ERROR", f"apply: xray run -test failed: {tail}")
@@ -1120,6 +1175,7 @@ def _rr_import_ru_subnets() -> "dict | None":
     # 2. Outbound
     outbound = _rr_pick_outbound(title="Куда направить трафик РФ-подсетей?")
     if not outbound:
+        _warn("Импорт отменён (отказ в выборе outbound) — правило НЕ создано")
         return None
 
     # 3. Имя правила
@@ -1445,6 +1501,8 @@ def _rr_apply_preset_flow(preset: dict, codes: "dict | None") -> None:
     outbound = _rr_pick_outbound(title=f"Куда направить: {preset['title']}?",
                                  suggest=preset.get("suggest"))
     if not outbound:
+        _warn("Отменено на выборе outbound — правило НЕ создано")
+        input(f"{BLUE}Нажмите Enter...{NC}")
         return
 
     name = _rr_unique_preset_name(preset["key"])
@@ -1483,7 +1541,11 @@ def _rr_apply_preset_flow(preset: dict, codes: "dict | None") -> None:
     state.setdefault("rules", []).append(rule)
     _rr_save(state)
     _log_change(f"rule_add:{name}", f"preset {preset['key']} → {outbound}")
-    _rr_apply_to_xray(restart=True, validate=True)
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{name}' (пресет) создано и применено")
+    else:
+        _warn(f"Правило '{name}' сохранено в state, но НЕ применено "
+              f"(причина выше) — пункт 2 или 7")
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -1650,6 +1712,8 @@ def _rr_menu_mix(codes: "dict | None") -> None:
     outbound = _rr_pick_outbound(title="Куда направить: свой набор?",
                                  suggest=suggest)
     if not outbound:
+        _warn("Отменено на выборе outbound — правило НЕ создано")
+        input(f"{BLUE}Нажмите Enter...{NC}")
         return
 
     only_own = all(p.get("own") for p in picked)
@@ -1690,13 +1754,19 @@ def _rr_menu_mix(codes: "dict | None") -> None:
     _box_warn("  не разделяет трафик по пользователям).")
     _box_bottom()
     if not tui_confirm("Создать правило из набора и применить?", default=False):
+        _warn("Отменено на подтверждении — правило НЕ создано")
+        input(f"{BLUE}Нажмите Enter...{NC}")
         return
 
     state = _rr_load()
     state.setdefault("rules", []).append(rule)
     _rr_save(state)
     _log_change(f"rule_add:{name}", f"{rule['source']} → {outbound}")
-    _rr_apply_to_xray(restart=True, validate=True)
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{name}' (свой набор) создано и применено")
+    else:
+        _warn(f"Правило '{name}' сохранено в state, но НЕ применено "
+              f"(причина выше) — пункт 2 или 7")
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -1946,12 +2016,22 @@ def _split_list(text: str) -> list:
 def _rr_menu_add_rule() -> None:
     rule = _rr_menu_add_or_edit(existing=None)
     if not rule:
+        # FIX: раньше отмена на любом шаге (Esc/q в форме, пикере outbound,
+        # расположении) МОЛЧА выкидывала всё введённое — пользователь был
+        # уверен, что правило добавлено (кейс 04.12.2026: правило
+        # «speedtest → RU» потерялось, speedtest уходил на exit).
+        _warn("Добавление отменено (Esc/q в форме, выборе outbound или "
+              "расположения) — правило НЕ сохранено")
+        input(f"{BLUE}Нажмите Enter...{NC}")
         return
     if not tui_confirm("Добавить и применить сейчас?", default=True):
         # Сохранить без применения — предупредить о состоянии
         state = _rr_load()
         state.setdefault("rules", []).append(rule)
         _rr_save(state)
+        _log_change(f"rule_add:{rule['name']}",
+                    f"{rule.get('source','manual')} → {rule['outbound']} "
+                    f"(сохранено без применения)")
         _warn("Сохранено БЕЗ применения — в конфиге появится по пункту 7")
         input(f"{BLUE}Нажмите Enter...{NC}")
         return
@@ -1960,7 +2040,12 @@ def _rr_menu_add_rule() -> None:
     _rr_save(state)
     _log_change(f"rule_add:{rule['name']}",
                 f"{rule.get('source','manual')} → {rule['outbound']}")
-    _rr_apply_to_xray(restart=True, validate=True)
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{rule['name']}' добавлено и применено")
+    else:
+        _warn(f"Правило '{rule['name']}' сохранено в state, но НЕ применено "
+              f"(причина выше). После исправления: пункт 2 (изменить) "
+              f"или 7 (пере-применить)")
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -1991,6 +2076,8 @@ def _rr_menu_edit_rule() -> None:
     old_name = target.get("name")
     updated = _rr_menu_add_or_edit(existing=target)
     if not updated:
+        _warn("Изменение отменено — правило не тронуто")
+        input(f"{BLUE}Нажмите Enter...{NC}")
         return
     state = _rr_load()
     for i, r in enumerate(state.get("rules", [])):
@@ -2003,7 +2090,11 @@ def _rr_menu_edit_rule() -> None:
         _warn("Сохранено в state; в конфиге — по пункту 7")
         input(f"{BLUE}Нажмите Enter...{NC}")
         return
-    _rr_apply_to_xray(restart=True, validate=True)
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{updated['name']}' обновлено и применено")
+    else:
+        _warn(f"Изменения сохранены в state, но НЕ применены (причина "
+              f"выше) — после исправления: пункт 2 или 7")
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -2024,7 +2115,12 @@ def _rr_menu_toggle_rule() -> None:
         return
     _rr_save(state)
     _log_change(f"rule_toggle:{name}", f"enabled={new_val}")
-    _rr_apply_to_xray(restart=True, validate=True)
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{name}': "
+                 + ("включено" if new_val else "выключено"))
+    else:
+        _warn(f"State переключён, но конфиг НЕ обновлён (причина выше) — "
+              f"пункт 7 повторит применение")
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -2041,6 +2137,9 @@ def _rr_menu_delete_rule() -> None:
     _rr_save(state)
     _log_change(f"rule_del:{name}", "удалено")
     # apply удалит его из конфига (custom:* удаляются все, вставляются включённые)
-    _rr_apply_to_xray(restart=True, validate=True)
-    _success(f"Правило '{name}' удалено")
+    if _rr_apply_to_xray(restart=True, validate=True):
+        _success(f"Правило '{name}' удалено")
+    else:
+        _warn(f"Правило удалено из state, но конфиг НЕ обновлён (причина "
+              f"выше) — пункт 7 повторит применение")
     input(f"{BLUE}Нажмите Enter...{NC}")

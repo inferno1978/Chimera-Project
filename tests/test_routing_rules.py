@@ -60,9 +60,13 @@ def _make_completed(stdout: str = "", returncode: int = 0):
 def _make_xray_config(routing_rules: list = None,
                       outbounds: list = None) -> dict:
     if outbounds is None:
+        # direct/block — минимальный конфиг; chain-exit-2 — модель
+        # каскадного (контракты apply/restore применяют правила с этим
+        # тегом; guard несуществующих outboundTag должен их пропускать)
         outbounds = [
             {"protocol": "freedom", "tag": "direct"},
             {"protocol": "blackhole", "tag": "block"},
+            {"protocol": "vless", "tag": "chain-exit-2"},
         ]
     return {
         "inbounds": [{"protocol": "vless", "tag": "vless-in", "port": 443,
