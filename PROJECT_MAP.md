@@ -143,7 +143,7 @@
 
 | Файл | За что отвечает |
 |---|---|
-| `tg_bot.py` | Telegram-бот: `_tg_notify_event`/`_tg_load`/`tg_send` + менеджер Telegram |
+| `tg_bot.py` | Telegram-бот: `_tg_notify_event`/`_tg_load`/`tg_send` + менеджер Telegram; standalone админ-бот (шаблон внутри `_generate_bot_script`): /menu шлёт статус-борд exit-нод (✅ up/🚫 down, TCP-ping мс `_tcp_ping_ms`, 👑 активная `_sb_active_idx` из smart_balancer.json) |
 | `tg_nets.py` | TG-уведомления о сетевых событиях |
 
 ---
