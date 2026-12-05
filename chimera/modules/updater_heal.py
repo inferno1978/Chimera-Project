@@ -463,6 +463,31 @@ def origin_url(repo: Path) -> Optional[str]:
     return None
 
 
+def _extra_remote_urls(config_path) -> dict:
+    """Не-origin ремоуты из файла .git/config — {имя: URL}.
+
+    Прямой разбор файла (стиль origin_url): reclone вызывается ровно тогда,
+    когда git-команды по битому .git падают. Смысл: свежий clone знает
+    только origin — зеркальные ремоуты (github/gitlab, см.
+    docs/MIRROR_SYNC.md) обязаны пережить пересбор .git, иначе синк
+    зеркал молча умирает (кейс 28.11.2026: 142 пустых прогона).
+    """
+    out = {}
+    try:
+        txt = Path(config_path).read_text(encoding="utf-8",
+                                          errors="replace")
+    except Exception:
+        return out
+    for m in re.finditer(r'\[remote "([^"]+)"\]([^\[]*)', txt):
+        name, body = m.group(1), m.group(2)
+        if name == "origin":
+            continue
+        um = re.search(r'(?m)^[ \t]*url[ \t]*=[ \t]*(\S+)', body)
+        if um:
+            out[name] = um.group(1)
+    return out
+
+
 def tree_state(repo: Path) -> dict:
     """git status --porcelain → dirty(tracked) / untracked (канон updater)."""
     r = _git(["status", "--porcelain"], repo)
@@ -1109,6 +1134,9 @@ def _reclone(repo: Path, rb: str, cfg: dict, act, ask) -> bool:
         shutil.rmtree(tmp, ignore_errors=True)
         return False
 
+    # зеркальные ремоуты старого конфига — вернуть после подмены
+    extras = _extra_remote_urls(gd / "config")
+
     # 3. подмена .git (старый — в rescue/git-broken-<ts>)
     broken = rescue / f"git-broken-{_ts()}"
     try:
@@ -1126,6 +1154,17 @@ def _reclone(repo: Path, rb: str, cfg: dict, act, ask) -> bool:
             pass
         shutil.rmtree(tmp, ignore_errors=True)
         return False
+
+    # 3.5. свежий clone знает только origin — зеркальные ремоуты
+    # возвращаем, чтобы синк зеркал не умирал молча после пересбора
+    for name, rurl in sorted(extras.items()):
+        if _git(["remote", "add", name, rurl], repo).returncode == 0:
+            act("ok", "reclone",
+                f"remote {name} перенесён из старого конфига ({rurl})")
+        else:
+            act("warn", "reclone",
+                f"remote {name} ({rurl}) не восстановлен — синк зеркал "
+                f"потребует ручной настройки")
 
     # 4. выравнивание дерева под свежую историю (untracked не тронуты)
     branch = cfg["target_branch"] or rb or current_branch(repo) or "main"
