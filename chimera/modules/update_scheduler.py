@@ -58,7 +58,8 @@ Cron-генерация (тестируемые чистые функции):
   • проверка только fetch'ит; применение только ff-only;
   • никогда не reset --hard / force;
   • уведомления — через общий конвейер tg_notify_event (выключаются
-    в меню TG: события «Chimera: найдено обновление» / «применено»).
+    в меню TG: «Chimera: найдено обновление» / «применено (авто/вручную)» /
+    «не применено» / «пульс ночи»).
 """
 from __future__ import annotations
 
@@ -129,6 +130,8 @@ DEFAULT_SCHEDULE = {
     "interval_min":   DEFAULT_INTERVAL,
     "notify_offer":   True,
     "notify_applied": True,
+    "notify_failure": True,     # сбой/пропуск планового применения (05.12)
+    "notify_noop":    False,    # пульс «сработало, обновлений нет»
     "last_notified_remote": "",
     "last_check_ts":  0,
     "last_check_behind": 0,
@@ -491,31 +494,89 @@ def notify_offer(info: dict, sched: dict) -> bool:
     return _tg_event("chimera_update_offer", build_offer_detail(info, sched))
 
 
-def build_applied_detail(old: str, new: str, count: int) -> str:
-    """HTML-текст отчёта о применённом авто-обновлении (чистая функция)."""
-    return (f"Обновление применено: <code>{_esc(str(old)[:9])}</code> → "
+def build_applied_detail(old: str, new: str, count: int,
+                         source: str = "auto") -> str:
+    """HTML-текст отчёта о применённом обновлении (чистая функция).
+
+    source: "auto" — плановое авто-применение (cron; текст прежний
+    байт-в-байт — контракт тестов); "manual" — руками через TUI
+    (Раздел 1 → U → 1), в т.ч. сразу после TG-предложения дневной
+    проверки (кейс 05.12.2026: ручное обновление не сообщалось вовсе).
+    """
+    head = ("Обновление применено: " if source == "auto"
+            else "Обновление применено (вручную, TUI): ")
+    return (f"{head}<code>{_esc(str(old)[:9])}</code> → "
             f"<code>{_esc(str(new)[:9])}</code> (+{int(count)} коммит(ов)). "
             f"Перезапустите TUI: Раздел 1 → U → 1")
 
 
-def notify_applied(old: str, new: str, count: int) -> bool:
-    """TG-отчёт после успешного cron_tick (событие chimera_update_applied).
+def notify_applied(old: str, new: str, count: int,
+                   source: str = "auto") -> bool:
+    """TG-отчёт после успешного применения обновления (событие
+    chimera_update_applied).
 
-    Вызывается из updater.cron_tick (ленивый импорт). Уведомление
-    выключено настройкой → тихо пропускаем (механика events.<event>
-    в telegram.json остаётся сверху — конвейер tg_notify_event).
+    Вызывается из updater.cron_tick (авто, ленивый импорт — РОВНО три
+    позиционных аргумента, контракт тестовых моков) и из
+    updater.do_update_interactive (вручную, source="manual").
+    Уведомление выключено настройкой → тихо пропускаем (механика
+    events.<event> в telegram.json остаётся сверху — конвейер
+    tg_notify_event).
     """
     try:
         if not sched_settings().get("notify_applied", True):
             return False
     except Exception:
         pass
-    ok = _tg_event("chimera_update_applied", build_applied_detail(old, new, count))
+    ok = _tg_event("chimera_update_applied",
+                   build_applied_detail(old, new, count, source))
     try:  # волна применена — анти-спам-маркер сбрасываем
         save_sched(last_notified_remote="")
     except Exception:
         pass
     return ok
+
+
+def build_failure_detail(reason: str) -> str:
+    """HTML-текст «плановое обновление НЕ применено» (чистая функция)."""
+    return (f"Плановое авто-обновление не применено: "
+            f"{_esc(str(reason)[:300])}. "
+            f"Разбор: TUI → Раздел 1 → U → 9 (лог {updater.LOG_FILE})")
+
+
+def notify_failure(reason: str) -> bool:
+    """TG-увед «ночное применение НЕ состоялось» (chimera_update_failed).
+
+    Ветки cron_tick: fetch-ошибка / грязное дерево / ahead /
+    pull-ошибка — раньше их видел только /var/log/chimera-update.log,
+    молчание сломанного cron'а было неотличимо от молчания исправного.
+    Выключается настройкой notify_failure (меню 1 → U → S) или
+    событием в меню TG.
+    """
+    try:
+        if not sched_settings().get("notify_failure", True):
+            return False
+    except Exception:
+        pass
+    return _tg_event("chimera_update_failed", build_failure_detail(reason))
+
+
+def build_noop_detail(note: str) -> str:
+    """HTML-текст пульса «запуск состоялся, применять нечего»."""
+    return f"Плановое авто-обновление отработало: {_esc(str(note))}"
+
+
+def notify_noop(note: str) -> bool:
+    """Пульс «cron сработал, обновлений нет» (chimera_update_noop).
+
+    ВЫКЛ по умолчанию (notify_noop): N нод × каждую ночь = шум;
+    включается в меню 1 → U → S, кому нужен еженощный heartbeat.
+    """
+    try:
+        if not sched_settings().get("notify_noop", False):
+            return False
+    except Exception:
+        pass
+    return _tg_event("chimera_update_noop", build_noop_detail(note))
 
 
 # ── check_tick: точка входа cron (--check) ──────────────────────────────────
@@ -619,7 +680,13 @@ def do_manage_schedule() -> None:
                  f"  {DIM}предложение скачать{NC}")
         _box_row(f"  ✅  TG «применено»:      "
                  f"{on() if sched.get('notify_applied', True) else off()}"
-                 f"  {DIM}отчёт после авто-обновления{NC}")
+                 f"  {DIM}отчёт после обновления (авто/вручную){NC}")
+        _box_row(f"  ⚠️  TG «не применено»:   "
+                 f"{on() if sched.get('notify_failure', True) else off()}"
+                 f"  {DIM}сбой/пропуск планового обновления{NC}")
+        _box_row(f"  🌙  TG «пульс ночи»:     "
+                 f"{on() if sched.get('notify_noop', False) else off()}"
+                 f"  {DIM}«сработало, обновлений нет»{NC}")
         _box_row()
         _box_row(f"  {DIM}{updater.CRON_FILE}  "
                  f"[{'установлен' if apply_on else 'нет'}]{NC}")
@@ -640,6 +707,10 @@ def do_manage_schedule() -> None:
                        f"{'выключить' if sched.get('notify_offer', True) else 'включить'}")
         _box_item("7", "✅  TG «обновление применено»: "
                        f"{'выключить' if sched.get('notify_applied', True) else 'включить'}")
+        _box_item("10", "⚠️  TG «не применено (сбой/пропуск)»: "
+                        f"{'выключить' if sched.get('notify_failure', True) else 'включить'}")
+        _box_item("11", "🌙  TG «пульс: обновлений нет»: "
+                        f"{'включить' if not sched.get('notify_noop', False) else 'выключить'}")
         _box_item("8", "🧪  Проверить сейчас (fetch + предложение, без pull)")
         _box_item("9", "📜  Лог проверок и обновлений")
         _box_item("S", "♻️  Синхронизировать cron-файлы с настройками")
@@ -674,6 +745,16 @@ def do_manage_schedule() -> None:
             v = not sched.get("notify_applied", True)
             save_sched(notify_applied=v)
             _ok(f"TG «применено»: {'вкл' if v else 'выкл'}")
+            _pause()
+        elif ch == "10":
+            v = not sched.get("notify_failure", True)
+            save_sched(notify_failure=v)
+            _ok(f"TG «не применено»: {'вкл' if v else 'выкл'}")
+            _pause()
+        elif ch == "11":
+            v = not sched.get("notify_noop", False)
+            save_sched(notify_noop=v)
+            _ok(f"TG «пульс ночи»: {'вкл' if v else 'выкл'}")
             _pause()
         elif ch == "8":
             _check_now()
