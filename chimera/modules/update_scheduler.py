@@ -707,12 +707,12 @@ def do_manage_schedule() -> None:
                        f"{'выключить' if sched.get('notify_offer', True) else 'включить'}")
         _box_item("7", "✅  TG «обновление применено»: "
                        f"{'выключить' if sched.get('notify_applied', True) else 'включить'}")
+        _box_item("8", "🧪  Проверить сейчас (fetch + предложение, без pull)")
+        _box_item("9", "📜  Лог проверок и обновлений")
         _box_item("10", "⚠️  TG «не применено (сбой/пропуск)»: "
                         f"{'выключить' if sched.get('notify_failure', True) else 'включить'}")
         _box_item("11", "🌙  TG «пульс: обновлений нет»: "
                         f"{'включить' if not sched.get('notify_noop', False) else 'выключить'}")
-        _box_item("8", "🧪  Проверить сейчас (fetch + предложение, без pull)")
-        _box_item("9", "📜  Лог проверок и обновлений")
         _box_item("S", "♻️  Синхронизировать cron-файлы с настройками")
         _box_sep()
         _box_back()

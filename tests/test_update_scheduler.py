@@ -39,9 +39,12 @@ Unit-тесты авто-апдейтера Chimera (chimera/modules/update_sche
      успешного pull зовёт update_scheduler.notify_applied (lazy import,
      мок на модуле).
  14. schedule_summary / check_summary — строки для TASKS планировщика.
+ 15. Порядок пунктов подменю расписания: нумерованные 1..N по возрастанию
+     без «прыжков», затем S; 10/11 — после 9 (кейс 05.12.2026 со скрина).
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -639,6 +642,36 @@ class TestSummaries(SchedTempBase):
                       interval_min=120)
         self.assertEqual(us.schedule_summary(), "05:00 по будням (ff-only)")
         self.assertEqual(us.check_summary(), "каждые 2 часа")
+
+
+# ── 15. порядок пунктов подменю расписания ──────────────────────────────────
+class TestMenuOrder(unittest.TestCase):
+    """Порядок пунктов подменю «РАСПИСАНИЕ ОБНОВЛЕНИЙ» (do_manage_schedule):
+    нумерованные — строго по возрастанию 1..N, затем S. Кейс 05.12.2026
+    (репорт владельца со скрина): пункты 10/11 (новые TG-тумблеры) воткнули
+    после 7 — список читался 1..7,10,11,8,9, числа «прыгали»; место 10/11 —
+    после 9."""
+
+    def _menu_keys(self) -> list:
+        src = Path(us.__file__).read_text(encoding="utf-8")
+        m = re.search(r'^def do_manage_schedule\(\).*?(?=^def |\Z)',
+                      src, re.M | re.S)
+        self.assertTrue(m, "не найден do_manage_schedule")
+        return re.findall(r'_box_item\("([^"]+)"', m.group(0))
+
+    def test_numbered_ascending_then_S(self):
+        keys = self._menu_keys()
+        self.assertTrue(keys, "в меню нет ни одного пункта")
+        numbered = [k for k in keys if k.isdigit()]
+        tail = [k for k in keys if not k.isdigit()]
+        self.assertEqual(numbered, [str(i) for i in range(1, len(numbered) + 1)],
+                         f"нумерованные пункты должны идти 1..N подряд: {keys}")
+        self.assertEqual(tail, ["S"], f"хвост меню — только S: {keys}")
+
+    def test_10_11_after_9(self):
+        keys = self._menu_keys()
+        self.assertGreater(keys.index("10"), keys.index("9"))
+        self.assertGreater(keys.index("11"), keys.index("10"))
 
 
 if __name__ == "__main__":

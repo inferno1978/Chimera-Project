@@ -26,7 +26,10 @@ lock/битый .git) воспроизводится НАСТОЯЩИМИ git-к
   6. Untracked-блокер: файл, который перезапишет входящий коммит, —
      уносится в карантин, pull проходит.
   7. Detached HEAD: ветка-бэкап + checkout -B на origin.
-  8. Reclone: битый .git (мусор в HEAD) → пересбор, untracked-файлы живы.
+  8. Reclone: битый .git (мусор в HEAD) → пересбор, untracked-файлы живы;
+     зеркальные ремоуты (github/gitlab) переживают пересбор — свежий clone
+     знает только origin, а синк зеркал без ремоутов умирает молча
+     (кейс 28.11.2026: 142 прогона FAIL); pushurl ≠ url (парсер).
   9. Пайплайн e2e: чистое ff-обновление; «кухонная раковина»
      (дивергенция+грязь+блокер разом); up-to-date; healed-only;
      mode=off — прежний отказ; mode=ask unattended — не деструктивим.
@@ -597,6 +600,29 @@ class TestReclone(HealTempBase):
         self.assertEqual(R["result"], "failed")
         self.assertIn(R["error"], ("broken-head", "repo-corrupt"))
 
+    def test_reclone_preserves_mirror_remotes(self):
+        # зеркальные ремоуты (github/gitlab, docs/MIRROR_SYNC.md) обязаны
+        # пережить пересбор .git: свежий clone знает только origin, а синк
+        # зеркал без ремоутов молча умирает (кейс 28.11.2026: 142 FAIL)
+        origin, _, victim = self.mk_pair()
+        _g(victim, "remote", "add", "github",
+           "https://github.com/inferno1978/Chimera-Project.git")
+        _g(victim, "remote", "add", "gitlab",
+           "https://gitlab.com/netwalker071778/chimera-project.git")
+        (victim / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+        self.cfg()
+        R = uh.heal_and_update(victim)
+        self.assertEqual(R["result"], "updated", R["actions"])
+        for name, url in (
+            ("github", "https://github.com/inferno1978/Chimera-Project.git"),
+            ("gitlab", "https://gitlab.com/netwalker071778/chimera-project.git"),
+        ):
+            got = _g(victim, "config", "--get",
+                     f"remote.{name}.url").stdout.strip()
+            self.assertEqual(got, url, f"remote {name} не пережил reclone")
+        self.assertTrue(any("github" in str(a) for a in R["actions"]),
+                        f"в отчёте нет упоминания переноса ремоутов: {R['actions']}")
+
     def test_reclone_prunes_old_rescue(self):
         origin, _, victim = self.mk_pair()
         self.rdir.mkdir(parents=True, exist_ok=True)
@@ -612,6 +638,36 @@ class TestReclone(HealTempBase):
         self.assertEqual(R["result"], "updated", R["actions"])
         remains = list(self.rdir.iterdir())
         self.assertLessEqual(len(remains), 2)   # tar + git-broken нового пересбора
+
+
+# ── 8.1. Парсер зеркальных ремоутов (юнит) ──────────────────────────────────
+class TestExtraRemoteUrls(unittest.TestCase):
+    """_extra_remote_urls: не-origin ремоуты из .git/config прямым разбором
+    (git-команды по битому .git падают); pushurl ≠ url (линейный анкер);
+    отсутствующий файл → пусто."""
+
+    def test_parses_sections_pushurl_ignored(self):
+        body = (
+            '[core]\n\tbare = false\n'
+            '[remote "origin"]\n\turl = https://forgejo.example/chimera.git\n'
+            '\t\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+            '[remote "github"]\n\tpushurl = https://ghproxy.example/x/y\n'
+            '\turl = https://github.com/inferno1978/Chimera-Project.git\n'
+            '[remote "gitlab"]\n\turl = https://gitlab.com/n/chimera.git\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="heal-urls-") as td:
+            p = Path(td) / "config"
+            p.write_text(body, encoding="utf-8")
+            got = uh._extra_remote_urls(p)
+        self.assertEqual(got, {
+            "github": "https://github.com/inferno1978/Chimera-Project.git",
+            "gitlab": "https://gitlab.com/n/chimera.git",
+        })
+
+    def test_missing_file_returns_empty(self):
+        with tempfile.TemporaryDirectory(prefix="heal-urls-") as td:
+            got = uh._extra_remote_urls(Path(td) / "nope")
+        self.assertEqual(got, {})
 
 
 # ── 9. Пайплайн e2e ──────────────────────────────────────────────────────────
