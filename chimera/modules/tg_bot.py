@@ -336,7 +336,9 @@ def tg_notify_event(event: str, detail: str = "") -> None:
         # авто-апдейтер Chimera (update_scheduler.py; фичареквест 05.12.2026:
         # «проверять апдейты в течение дня и предлагать скачать свежий код»)
         "chimera_update_offer":   "⬆️",   # найдено обновление — предложение
-        "chimera_update_applied": "✅",   # авто-обновление применено (cron)
+        "chimera_update_applied": "✅",   # применено (авто по расписанию / вручную)
+        "chimera_update_failed":  "⚠️",   # плановое обновление не применено
+        "chimera_update_noop":    "🌙",   # пульс: сработало, обновлений нет
     }
     icon = icons.get(event, "ℹ️")
     text = f"{icon} <b>[{header}]</b> {detail}\n<i>{ts}</i>"
@@ -2558,7 +2560,9 @@ def do_manage_telegram() -> None:
             "fw_guard": "FW Guard: восстановление firewall-правил",
             # авто-апдейтер Chimera (update_scheduler.py)
             "chimera_update_offer":   "Chimera: найдено обновление (предложение)",
-            "chimera_update_applied": "Chimera: обновление применено (авто)",
+            "chimera_update_applied": "Chimera: обновление применено (авто/вручную)",
+            "chimera_update_failed":  "Chimera: плановое обновление не применено",
+            "chimera_update_noop":    "Chimera: пульс ночного обновления",
         }
 
         print()
@@ -2691,7 +2695,10 @@ def do_manage_telegram() -> None:
                        "dpi_response","bandwidth_alert","icmp_gate",
                        # волна-4 (доп. покрытие): новые события
                        "h2_quality","bandwidth_report","bandwidth_daily",
-                       "diag_report","fw_guard"]
+                       "diag_report","fw_guard",
+                       # авто-апдейтер Chimera (update_scheduler.py)
+                       "chimera_update_offer","chimera_update_applied",
+                       "chimera_update_failed","chimera_update_noop"]
             ev_labels = [
                 "Xray упал","Xray восстановился","Сертификат истекает",
                 "Лимит трафика","Daily health-отчёт","Exit-нода недоступна",
@@ -2757,6 +2764,10 @@ def do_manage_telegram() -> None:
                 "Полоса канала: дневной отчёт",
                 "Диагностический отчёт (из меню)",
                 "FW Guard: восстановление firewall-правил",
+                "Chimera: найдено обновление (предложение)",
+                "Chimera: обновление применено (авто/вручную)",
+                "Chimera: плановое обновление не применено",
+                "Chimera: пульс ночного обновления",
             ]
             events = cfg.get("events", {k: True for k in ev_keys})
             print()

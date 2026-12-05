@@ -23,7 +23,8 @@ chimera/modules/updater.py
     сеть при перерисовке; сеть трогают либо пункт U, либо фоновый тред.
   • do_update_interactive() — пред-чеки (чистота дерева, ветка, ahead),
     список новых коммитов, подтверждение, `git pull --ff-only`,
-    сравнение версий до/после, предложение перезапустить TUI (os.execv).
+    сравнение версий до/после, предложение перезапустить TUI (os.execv);
+    после успеха — TG-отчёт (chimera_update_applied, пометка «вручную»).
   • Ночное автообновление: /etc/cron.d/chimera-auto-update —
     `python3 updater.py --cron`: ff-only на чистом пути, а ЛЮБОЕ
     «нестандартное» git-состояние (дивергенция/грязное дерево/detached/
@@ -35,6 +36,9 @@ chimera/modules/updater.py
     Время/дни — из настроек update_scheduler.py (ключ "schedule"
     в общем кэше; канон 04:30); после успешного применения — TG-отчёт
     (событие chimera_update_applied, если включён в настройках).
+    Не смог или пропустил (updater_heal недоступен / skipped / ошибка
+    лечения) — chimera_update_failed; «up-to-date / healed-only» —
+    chimera_update_noop (выкл по умолчанию; кейс 05.12.2026).
   • Дневные периодические проверки: /etc/cron.d/chimera-update-check —
     `python3 update_scheduler.py --check` (git fetch без pull, свежий
     кэш → подсказка меню + TG-предложение). Всё расписание и кастомизация —
@@ -744,6 +748,17 @@ def do_update_interactive() -> None:
                 _box_dim("Версия проекта не изменилась (правки без релиза)")
             _box_bottom()
         _remember_session_head()
+        # TG-отчёт и для ручного пути (кейс 05.12.2026: авто сообщало,
+        # ручное — молчало; событие то же, пометка источника «вручную»).
+        # Ошибки глотаются — TUI важнее уведома.
+        if R.get("updated"):
+            try:
+                from chimera.modules.update_scheduler import notify_applied
+                notify_applied(str(R.get("old_head") or "?"),
+                               str(R.get("new_head") or "?"),
+                               int(R.get("behind", 0) or 0), "manual")
+            except Exception:
+                pass
         update_info(refresh=True)
         _pause()
 
@@ -880,6 +895,15 @@ def do_update_interactive() -> None:
         _box_dim("Версия проекта не изменилась (правки без релиза)")
     _box_bottom()
     _remember_session_head()
+    # TG-отчёт и для ручного пути (кейс 05.12.2026: авто сообщало,
+    # ручное — молчало; событие то же, пометка источника «вручную»).
+    # Ошибки глотаются — TUI важнее уведома.
+    try:
+        from chimera.modules.update_scheduler import notify_applied
+        notify_applied(str(info.get("local") or "?"), new_head, behind,
+                       "manual")
+    except Exception:
+        pass
     _pause()
 
     # ── Предложение перезапустить TUI ────────────────────────────────────────
@@ -958,6 +982,18 @@ def _log_cron(line: str) -> None:
         pass
 
 
+def _sched_notify(fn_name: str, *args) -> None:
+    """Ленивый вызов update_scheduler.<fn_name>(*args) для TG-уведомов
+    cron_tick. Ошибки глотаются — отчёт не должен ломать cron (канон
+    прежнего блока chimera_update_applied); моки тестов подхватываются
+    через getattr на модуле в момент вызова."""
+    try:
+        from chimera.modules import update_scheduler as _us
+        getattr(_us, fn_name)(*args)
+    except Exception:
+        pass
+
+
 def cron_tick() -> int:
     """Точка входа --cron: ночное обновление с автолечением.
 
@@ -968,6 +1004,12 @@ def cron_tick() -> int:
     стратегиям (default: полный автопилот с бэкапами, «кожаный не
     вмешивается»). Ничего не перезапускает — TUI доедет на старом коде
     и покажет подсказку. Возвращает 0 — ок/нечего делать, 1 — не смогли.
+
+    TG-статус каждого запуска (кейс 05.12.2026 «автоапдейтер сработал —
+    а уведа нет»): updated → ✅ applied; up-to-date/healed-only → 🌙 noop
+    (выкл по умолчанию — N нод × каждую ночь = шум); skipped и любые
+    ошибки (включая недоступность updater_heal) → ⚠️ failure — молчание
+    ночного cron'а больше не двусмысленно (сломан ≠ нечего применять).
     """
     repo = find_repo_root()
     if repo is None:
@@ -977,6 +1019,7 @@ def cron_tick() -> int:
         from chimera.modules.updater_heal import heal_and_update
     except ImportError as e:
         _log_cron(f"ERROR: updater_heal недоступен ({e}) — обновление отменено")
+        _sched_notify("notify_failure", f"модуль автолечения недоступен: {e}")
         return 1
     rep = heal_and_update(repo, unattended=True)
     for a in rep.get("actions", []):
@@ -986,22 +1029,27 @@ def cron_tick() -> int:
     if result == "updated":
         # TG-отчёт «обновление применено» (событие chimera_update_applied;
         # выключается настройкой update_scheduler.schedule.notify_applied
-        # или в меню TG). Ошибки глотаются — отчёт не должен ломать cron.
-        try:
-            from chimera.modules.update_scheduler import notify_applied
-            notify_applied(rep.get("old_head") or "?",
-                           rep.get("new_head") or "?",
-                           int(rep.get("behind", 0) or 0))
-        except Exception:
-            pass
+        # или в меню TG). РОВНО три позиционных аргумента — контракт
+        # тестовых моков (source="auto" — дефолт внутри notify_applied).
+        _sched_notify("notify_applied",
+                      rep.get("old_head") or "?",
+                      rep.get("new_head") or "?",
+                      int(rep.get("behind", 0) or 0))
         return 0
     if result in ("up-to-date", "healed-only"):
         _log_cron(f"OK: {result}")
+        note = ("обновлений нет — код уже свежий" if result == "up-to-date"
+                else "git-состояние вылечено, обновлений не было")
+        _sched_notify("notify_noop", note)
         return 0
     if result == "skipped":
         _log_cron(f"SKIP: {rep.get('error', 'skipped')}")
+        _sched_notify("notify_failure",
+                      f"пропущено: {rep.get('error', 'skipped')}")
         return 0
     _log_cron(f"ERROR: {result}: {rep.get('error', '?')}")
+    _sched_notify("notify_failure",
+                  f"{result}: {rep.get('error', '?')}")
     return 1
 
 
