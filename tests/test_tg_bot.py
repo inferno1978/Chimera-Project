@@ -586,7 +586,9 @@ class TestGenerateBotScriptSyntax(unittest.TestCase):
                         "handle_users", "handle_invite", "handle_broadcast",
                         "handle_help", "process_update", "main",
                         "get_vless_link", "_bot_load", "_bot_save",
-                        "_state", "api", "send"):
+                        "_state", "api", "send",
+                        "handle_nodes", "handle_menu",
+                        "_tcp_ping_ms", "_sb_active_idx"):
             with self.subTest(handler=handler):
                 self.assertIn(handler, func_names)
 
@@ -748,6 +750,76 @@ class TestGeneratedBotHardening(unittest.TestCase):
         self.assertIn('def send(chat_id, text, parse_mode="HTML"):\n    api("sendMessage"', script)
 
     def test_hardened_script_still_compiles(self):
+        import ast
+        ast.parse(self._script())
+
+
+class TestGeneratedNodeBoard(unittest.TestCase):
+    """Статус-борд exit-нод (фичареквест 05.12.2026): /menu шлёт вторым
+    сообщением борд с ✅ up / 🚫 down, TCP-ping мс до каждой ноды и
+    👑 у активной ноды (SmartBalancer active_node_idx)."""
+
+    def _script(self):
+        from chimera.modules.tg_bot import _generate_bot_script
+        cfg = {"token": "123456:ABC", "admin_id": "111",
+               "allowed_users": [111], "invite_tokens": {}}
+        notif = {"token": "123456:ABC", "chat_id": "111", "events": {}}
+        return _generate_bot_script(cfg, notif)
+
+    def test_board_helpers_present(self):
+        """_tcp_ping_ms (TCP-connect timing) и _sb_active_idx (корона)
+        присутствуют в сгенерированном скрипте."""
+        script = self._script()
+        self.assertIn("def _tcp_ping_ms(", script)
+        self.assertIn("def _sb_active_idx(", script)
+        self.assertIn("create_connection", script)
+        self.assertIn("smart_balancer.json", script)
+        # SmartBalancer выключен → короны нет, но борд честно об этом пишет
+        self.assertIn("SmartBalancer выключен", script)
+
+    def test_board_icons_present(self):
+        """Иконки канона борта: ✅ up, 🚫 down, 👑 активная (и легенда)."""
+        script = self._script()
+        self.assertIn("✅", script)
+        self.assertIn("🚫", script)
+        self.assertIn("👑", script)
+        self.assertIn("✅ up · 🚫 down · 👑 активная", script)
+
+    def test_menu_sends_board_after_keyboard(self):
+        """handle_menu после sendMessage-клавиатуры вызывает handle_nodes —
+        /menu = меню + борд вторым сообщением (суть фичареквеста)."""
+        import ast
+        tree = ast.parse(self._script())
+        menu_fn = nodes_fn = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                if node.name == "handle_menu":
+                    menu_fn = node
+                elif node.name == "handle_nodes":
+                    nodes_fn = node
+        self.assertIsNotNone(menu_fn, "handle_menu не найден")
+        self.assertIsNotNone(nodes_fn, "handle_nodes не найден")
+        called = any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == "handle_nodes"
+            for n in ast.walk(menu_fn)
+        )
+        self.assertTrue(called, "/menu не вызывает handle_nodes — борд не придёт")
+
+    def test_board_ping_parallel(self):
+        """Замер пинга параллелен (ThreadPoolExecutor.map) — 5 нод × 3с
+        таймаута последовательно = 15с ожидания, борд в /menu должен
+        приходить за ~3с."""
+        script = self._script()
+        self.assertIn("ThreadPoolExecutor", script)
+        # handle_nodes сам мапит пул (не только /status-агрегатор)
+        import re
+        m = re.search(r"def handle_nodes.*?def handle_probe", script, re.S)
+        self.assertIsNotNone(m, "handle_nodes не найден в сгенерированном")
+        self.assertIn("ThreadPoolExecutor", m.group(0))
+
+    def test_board_still_compiles(self):
+        """Борд не ломает синтаксис сгенерированного скрипта."""
         import ast
         ast.parse(self._script())
 

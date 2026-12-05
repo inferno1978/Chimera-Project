@@ -650,6 +650,8 @@ LOCAL_IP   = {local_ip}
 BOT_FILE = Path("{bot_file}")
 STATE_F  = Path("{state_file}")
 LOG_F    = Path("/var/log/chimera.log")
+# SmartBalancer: активная exit-нода (корона 👑 в статус-борде /menu и /nodes)
+SB_F     = Path("/var/lib/xray-installer/smart_balancer.json")
 OFFSET   = 0
 
 def _log(msg):
@@ -1202,7 +1204,7 @@ def handle_start(msg, args):
         send(uid, (
             "👋 <b>VLESS Admin Bot</b>\\n\\n"
             "<b>Быстрый старт:</b>\\n"
-            "/menu   — inline-клавиатура с кнопками\\n"
+            "/menu   — меню + статус-борд нод каскада\\n"
             "/help   — расширенная справка по всем командам\\n"
             "/status — статус каскада со всех серверов\\n\\n"
             "<b>Самые популярные:</b>\\n"
@@ -1952,8 +1954,38 @@ def _node_label(host, port, aliases):
     return base
 
 
+def _tcp_ping_ms(host, port, timeout=3.0):
+    """TCP-ping (время connect) до host:port — мс, None = недоступна.
+    Ровно то, что видит клиент каскада при установке VLESS-соединения.
+    _socket уже с IPv4-first обёрткой (инцидент 08.10.2026, RU-2)."""
+    try:
+        t0 = time.monotonic()
+        s = _socket.create_connection((host, int(port) or 443),
+                                      timeout=timeout)
+        s.close()
+        return int((time.monotonic() - t0) * 1000)
+    except Exception:
+        return None
+
+
+def _sb_active_idx():
+    """Индекс активной exit-ноды из smart_balancer.json
+    (нет файла / выключен / нет idx → None — корону не показываем)."""
+    try:
+        d = json.loads(SB_F.read_text())
+        if not d.get("enabled"):
+            return None
+        idx = d.get("active_node_idx")
+        if isinstance(idx, int) and idx >= 0:
+            return idx
+    except Exception:
+        pass
+    return None
+
+
 def handle_nodes(msg):
-    """Список exit-нод каскада + TCP-ping. /nodes"""
+    """Статус-борд exit-нод: ✅ up / 🚫 down, TCP-ping мс, 👑 активная.
+    /nodes (и вторым сообщением после /menu — фичареквест 05.12.2026)."""
     uid = msg["from"]["id"]
     if not is_admin(uid):
         send(uid, "⛔ Только для администратора.")
@@ -1967,24 +1999,36 @@ def handle_nodes(msg):
         send(uid, "❌ Exit-ноды не настроены (не Режим B?)")
         return
     aliases = _node_aliases()
-    text_lines = [f"🔗 <b>Exit-ноды каскада</b> ({{len(nodes)}} шт)\\n"]
+    active = _sb_active_idx()
+    # Параллельный замер: 5 нод × 3с таймаута последовательно = до 15с
+    # ожидания борда; пул держит всё в ~3с (борд теперь и в /menu).
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+            pings = list(ex.map(
+                lambda nd: _tcp_ping_ms(nd.get("host", "?"),
+                                        nd.get("port", 443) or 443),
+                nodes))
+    except Exception:
+        pings = [None] * len(nodes)
+    text_lines = [f"🔗 <b>Exit-ноды каскада</b> ({{len(nodes)}} шт)",
+                  "<i>✅ up · 🚫 down · 👑 активная</i>\\n"]
     for i, nd in enumerate(nodes, 1):
         host = nd.get("host", "?")
         port = nd.get("port", 443)
         sni = nd.get("sni", "")
         # Метка «alias · домен [IP](:порт)» — канон node_identity
         label = _node_label(host, port, aliases)
-        # TCP-ping
-        try:
-            r = subprocess.run(["timeout", "5", "bash", "-c",
-                                f"echo > /dev/tcp/{{host}}/{{port}}"],
-                               capture_output=True, text=True, timeout=6)
-            status = "🟢 up" if r.returncode == 0 else "🔴 down"
-        except Exception:
-            status = "❓"
+        ms = pings[i - 1] if i <= len(pings) else None
+        crown = "👑 " if (active is not None and i - 1 == active) else ""
+        if ms is not None:
+            line = f"{{crown}}<b>Нода #{{i}}</b>: ✅ {{label}} — up · {{ms}} мс"
+        else:
+            line = f"{{crown}}<b>Нода #{{i}}</b>: 🚫 {{label}} — down"
         sni_line = f"\\n  SNI: <code>{{sni}}</code>" if sni and sni != host else ""
-        text_lines.append(f"<b>Нода #{{i}}</b>: {{status}}\\n"
-                          f"  {{label}}{{sni_line}}")
+        text_lines.append(line + sni_line)
+    if active is None:
+        text_lines.append("\\n<i>SmartBalancer выключен — активная нода "
+                          "не определена (👑 не показана)</i>")
     send(uid, "\\n".join(text_lines))
 
 
@@ -2118,6 +2162,10 @@ def handle_menu(msg):
         text="🎛️ <b>Admin menu</b>\\n\\nВыберите команду:",
         parse_mode="HTML",
         reply_markup=json.dumps(keyboard))
+    # Фичареквест 05.12.2026: /menu сразу шлёт статус-борд нод вторым
+    # сообщением (✅/🚫 · пинг мс · 👑 активная). Проверка admin уже
+    # пройдена выше — handle_nodes лишь шлёт своё сообщение.
+    handle_nodes(msg)
 
 
 def handle_invite(msg):
@@ -2183,7 +2231,7 @@ def handle_help(msg):
         "/start            — приветствие + список команд\\n"
         "/config           — VLESS+AWG+Mieru со ВСЕХ нод каскада\\n"
         "/help             — эта справка\\n"
-        "/menu             — inline-клавиатура с кнопками для всех команд\\n"
+        "/menu             — меню-клавиатура + статус-борд нод каскада\\n"
         "\\n<b>📊 Статус и мониторинг</b>\\n"
         "/status           — агрегированный статус всех серверов каскада (через SSH)\\n"
         "/status_local     — статус только текущего сервера\\n"
@@ -2211,7 +2259,7 @@ def handle_help(msg):
         "/geo_toggle       — переключить (отключено из TG — используйте TUI)\\n"
         "/f2b [N]          — статус fail2ban + список banned по jail'ам\\n"
         "\\n<b>🔗 Каскад и ноды</b>\\n"
-        "/nodes            — список exit-нод каскада + TCP-ping до каждой\\n"
+        "/nodes            — статус-борд нод: ✅/🚫 · пинг мс · 👑 активная\\n"
         "/probe &lt;ip/host&gt; [port] — TCP-ping до произвольного адреса (дефолт 443)\\n"
         "\\n<b>🔄 Управление сервисами</b>\\n"
         "/restart &lt;service&gt; [N] — перезапуск (xray/nginx/dnscrypt/agh/fail2ban/warp)\\n"
