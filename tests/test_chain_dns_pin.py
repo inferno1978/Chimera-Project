@@ -3,17 +3,17 @@
 tests/test_chain_dns_pin.py
 ───────────────────────────────────────────────────────────────────────────────
 Unit-тесты DNS-пина exit-доменов в dns.hosts entry-конфига (инцидент
-02.12.2026, причина A — каскад RU(entry) → NL(exit, xyloss.online:9443)).
+02.12.2026, причина A — каскад RU(entry) → NL(exit):9443).
 
 После миграции DNS-зоны кэши резолверов на entry отдавали старую
-A-запись — xray набирал мёртвый IP 203.0.113.209:9443 (i/o timeout).
-Прод-фикс был ручным пином «xyloss.online»: «198.51.100.236» в
+A-запись — xray набирал мёртвый IP (старая A-запись):9443 (i/o
+timeout). Прод-фикс был ручным пином exit-домена на актуальный IPv4 в
 dns.hosts /etc/xray/config.json, но регенерация конфига генератором его
 стирала. Фикс в репо: chain_nodes._collect_exit_dns_pins() — генератор
 пинует домены exit-нод сам.
 
 Покрывает (generate_xray_config_chain_entry_multi / _entry):
-  1. Доменная нода (замок резолва на 198.51.100.236) → в dns.hosts есть
+  1. Доменная нода (замок резолва на фикстуру-IPv4) → в dns.hosts есть
      пин «домен»: «IPv4»; vnext.address остаётся доменом.
   2. pin_ip: false у ноды → пина НЕТ, резолвер не зовётся (DDNS opt-out).
   3. Резолв падает (None) → пина нет, генерация НЕ падает.
@@ -61,8 +61,10 @@ def _setup_core_in_sysmodules():
     return fake_core
 
 
-# Домен/IP инцидента 02.12.2026 (каскад RU → NL)
-_EXIT_DOMAIN = "xyloss.online"
+# Фикстуры по мотивам инцидента 02.12.2026 (каскад RU → NL); реальные
+# адреса кейса вычищены политикой SECURITY_LEAK_POLICY — TEST-NET
+# семантически эквивалентны (домен + пин-IPv4 + порт).
+_EXIT_DOMAIN = "exit.example.org"
 _EXIT_PIN_IP  = "198.51.100.236"
 _EXIT_PORT    = 9443
 
