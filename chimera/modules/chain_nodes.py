@@ -16,10 +16,10 @@ Entry/Exit, prompt-функции, мульти-нодовая балансир�
     _access_log_bytes_per_node, do_node_health_matrix
 
 ИНЦИДЕНТ 02.12.2026 (каскад RU(entry, xray:443 VLESS REALITY) →
-NL(exit, xyloss.online:9443), причина A — DNS): после миграции зоны
-xyloss.online кэши резолверов на entry отдавали старую A-запись — xray
-набирал мёртвый IP 203.0.113.209:9443 (i/o timeout). Прод-фикс был
-ручным пином «xyloss.online»: «198.51.100.236» в dns.hosts /etc/xray/
+NL(exit):9443, причина A — DNS): после миграции DNS-зоны exit-ноды
+кэши резолверов на entry отдавали старую A-запись — xray набирал
+мёртвый IP (старая A-запись):9443 (i/o timeout). Прод-фикс был
+ручным пином exit-домена на актуальный IPv4 в dns.hosts /etc/xray/
 config.json, но ЛЮБАЯ регенерация конфига генератором его стирала →
 падение повторялось. Теперь генераторы entry (single + multi) пинуют
 домены exit-нод сами: _collect_exit_dns_pins() резолвит IPv4 и вписывает
@@ -794,7 +794,7 @@ def _collect_exit_dns_pins(nodes: list) -> dict:
     DNS-пины «домен → IPv4» доменов exit-нод для dns.hosts entry-конфига.
 
     Инцидент 02.12.2026 (каскад RU → NL, причина A): после миграции
-    DNS-зоны xyloss.online кэши резолверов отдавали старую A-запись —
+    DNS-зоны exit-ноды кэши резолверов отдавали старую A-запись —
     xray на entry набирал мёртвый IP (i/o timeout). Прод-фикс — пин
     домена в dns.hosts конфига entry, но при регенерации конфига
     генератором пин стирался. Теперь генератор пинует сам:
