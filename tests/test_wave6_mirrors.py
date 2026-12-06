@@ -250,11 +250,14 @@ class TestOlcrtcMirrors(unittest.TestCase):
             self.assertEqual(urlparse(url).scheme, "https")
 
     def test_all_urls_contain_repo_and_branch(self):
+        # olcRTC v2.0 (слияние Wave 7): источник — живой форк
+        # ghostlane-project/olcrtc (ветка proofkit), архивный апстрим
+        # openlibrecommunity/olcrtc (master) больше не используется.
         from chimera.modules.olcrtc_mirrors import get_olcrtc_source_mirrors
         for url in get_olcrtc_source_mirrors():
-            self.assertIn("openlibrecommunity", url)
+            self.assertIn("ghostlane-project", url)
             self.assertIn("olcrtc", url)
-            self.assertIn("master", url)
+            self.assertIn("proofkit", url)
 
     def test_has_codeload_url(self):
         from chimera.modules.olcrtc_mirrors import get_olcrtc_source_mirrors
@@ -262,13 +265,14 @@ class TestOlcrtcMirrors(unittest.TestCase):
         self.assertTrue(any("codeload.github.com" in u for u in urls))
 
     def test_commits_api_url(self):
-        """get_olcrtc_commits_api_url возвращает GitHub API URL для /commits/master."""
+        """get_olcrtc_commits_api_url — GitHub API URL для /commits/proofkit
+        (SHA для state file; ветка релизов форка — НЕ master)."""
         from chimera.modules.olcrtc_mirrors import get_olcrtc_commits_api_url
         api_url = get_olcrtc_commits_api_url()
         self.assertIn("api.github.com", api_url)
-        self.assertIn("openlibrecommunity", api_url)
+        self.assertIn("ghostlane-project", api_url)
         self.assertIn("olcrtc", api_url)
-        self.assertIn("commits/master", api_url)
+        self.assertIn("commits/proofkit", api_url)
 
     def test_recommended_manual_path_is_root(self):
         from chimera.modules.olcrtc_mirrors import recommended_manual_path
@@ -286,10 +290,12 @@ class TestOlcrtcSpecSanity(unittest.TestCase):
         self.assertEqual(OLCRTC_SOURCE_SPEC.name, "olcrtc source")
 
     def test_filename_is_olcrtc_master_tarball(self):
+        # Ветка релизов форка — proofkit: tarball olcrtc-proofkit.tar.gz
+        # (master — архивный апстрим, olcRTC v2.0 его не качает).
         from chimera.modules.olcrtc_packages import OLCRTC_SOURCE_SPEC
         self.assertEqual(
             OLCRTC_SOURCE_SPEC.filename_builder(),
-            "olcrtc-master.tar.gz",
+            "olcrtc-proofkit.tar.gz",
         )
 
     def test_install_dests_is_usr_local_bin(self):

@@ -346,6 +346,10 @@ class TestMiniFixes(unittest.TestCase):
         awg_state.awgs_state_peer_remove = lambda *a, **kw: None
         awg_state.awgs_state_peer_find = lambda *a, **kw: None
         awg_state.awgs_state_peer_update = lambda *a, **kw: None
+        # awgs_state_peer_rename — импорт awg_peers с синк-волны апстрима
+        # v6.3.10–v6.6.0 (60121f0); фейк обязан его иметь, иначе Import
+        # падает раньше самого теста.
+        awg_state.awgs_state_peer_rename = lambda *a, **kw: None
         awg_state.awgs_state_next_ip = lambda *a, **kw: ""
         awg_state.awgs_state_next_ipv6 = lambda *a, **kw: ""
         awg_state.awgs_state_get_params = lambda *a, **kw: {}
@@ -379,6 +383,10 @@ class TestMiniFixes(unittest.TestCase):
         expires_mod.awgs_expires_parse = lambda *a, **kw: None
         expires_mod.awgs_expires_compute_iso = lambda *a, **kw: ""
         expires_mod.awgs_expires_humanize = lambda *a, **kw: ""
+        # awgs_expires_remaining — импорт awg_peers с синк-волны апстрима
+        # v6.3.10–v6.6.0 (60121f0); фейк обязан его иметь, иначе Import
+        # падает раньше самого теста.
+        expires_mod.awgs_expires_remaining = lambda *a, **kw: ""
 
         fake_core = _setup_core_in_sysmodules()
         fake_core.warn = lambda *a, **kw: None

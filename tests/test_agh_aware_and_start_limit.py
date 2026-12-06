@@ -143,27 +143,35 @@ class TestOlcrtcResolver(unittest.TestCase):
         self.assertEqual(res, "127.0.0.1:5300")
 
     def test_generate_config_uses_resolver(self):
-        """dns-поле каждого location берётся из _resolver_for_olcrtc."""
+        """dns-поле настроек инбаунда берётся из _resolver_for_olcrtc
+        (olcRTC v2.0: генератор конфига _generate_config_json удалён —
+        Химера стала API-оркестратором панели lucx-ui; резолвер теперь
+        потребляет _inbound_settings_dict; явный loc['dns']
+        перекрывает выбор резолвера)."""
         import chimera.modules.olcrtc as olcrtc
-        locations = [{
+        loc = {
             "name": "wb-stream",
             "client_id": "wb",
             "carrier": "wbstream",
             "transport": "vp8channel",
             "room_id": "ROOM",
             "key": "KEY",
-        }]
+        }
         with patch.object(olcrtc, "_resolver_for_olcrtc",
                           return_value="127.0.0.1:53"):
-            cfg = json.loads(olcrtc._generate_config_json(locations))
-        loc = cfg["clients"][0]["locations"][0]
-        self.assertEqual(loc["dns"], "127.0.0.1:53")
+            st = olcrtc._inbound_settings_dict(dict(loc))
+        self.assertEqual(st["dns"], "127.0.0.1:53")
 
         with patch.object(olcrtc, "_resolver_for_olcrtc",
                           return_value="127.0.0.1:5300"):
-            cfg = json.loads(olcrtc._generate_config_json(locations))
-        loc = cfg["clients"][0]["locations"][0]
-        self.assertEqual(loc["dns"], "127.0.0.1:5300")
+            st = olcrtc._inbound_settings_dict(dict(loc))
+        self.assertEqual(st["dns"], "127.0.0.1:5300")
+
+        # явный dns в location перекрывает резолвер (per-loc override)
+        with patch.object(olcrtc, "_resolver_for_olcrtc",
+                          return_value="127.0.0.1:53"):
+            st = olcrtc._inbound_settings_dict(dict(loc, dns="10.7.0.1:53"))
+        self.assertEqual(st["dns"], "10.7.0.1:53")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
