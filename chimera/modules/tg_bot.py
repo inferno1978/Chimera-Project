@@ -650,8 +650,12 @@ LOCAL_IP   = {local_ip}
 BOT_FILE = Path("{bot_file}")
 STATE_F  = Path("{state_file}")
 LOG_F    = Path("/var/log/chimera.log")
-# SmartBalancer: активная exit-нода (корона 👑 в статус-борде /menu и /nodes)
+# Активная exit-нода (корона 👑 в статус-борде /nodes): лидер по трафику
+# из наблюдателей каскада (TW — счётчики, EW — окно дельты) + фолбэк
+# SmartBalancer (для режима, где ротацией владеет он сам)
 SB_F     = Path("/var/lib/xray-installer/smart_balancer.json")
+TW_F     = Path("/var/lib/xray-installer/exit_traffic_watcher.json")
+EW_F     = Path("/var/lib/xray-installer/exit_switch_watcher.json")
 OFFSET   = 0
 
 def _log(msg):
@@ -1204,7 +1208,7 @@ def handle_start(msg, args):
         send(uid, (
             "👋 <b>VLESS Admin Bot</b>\\n\\n"
             "<b>Быстрый старт:</b>\\n"
-            "/menu   — меню + статус-борд нод каскада\\n"
+            "/menu   — меню-клавиатура команд\\n"
             "/help   — расширенная справка по всем командам\\n"
             "/status — статус каскада со всех серверов\\n\\n"
             "<b>Самые популярные:</b>\\n"
@@ -1968,24 +1972,114 @@ def _tcp_ping_ms(host, port, timeout=3.0):
         return None
 
 
-def _sb_active_idx():
-    """Индекс активной exit-ноды из smart_balancer.json
-    (нет файла / выключен / нет idx → None — корону не показываем)."""
+def _active_node_key(nodes):
+    """host:port активной exit-ноды + её доля трафика (None, None —
+    активная не определена).
+
+    Кто реально несёт трафик сейчас — лидер по объёму из данных
+    наблюдателей каскада (кейс 06.12.2026: корона из
+    smart_balancer.active_node_idx показывала протухший октябрьский
+    индекс — с переходом на нативный chain-balancer Xray SmartBalancer
+    адрес не патчит и idx не обновляет; дайджест наблюдателя при этом
+    честно показывает лидера по трафику). Приоритет:
+    1) дельта счётчиков за окно наблюдателя переключений (те же
+       данные, что в его строке «Активная нода: … NN%»);
+    2) кумулятивные счётчики с рестарта xray;
+    3) последняя нода с трафиком (last_traffic_ts наблюдателя);
+    4) фолбэк smart_balancer.active_node_idx — только для режима,
+       где ротацией владеет сам SmartBalancer."""
+    key_of = {{}}
+    for i, nd in enumerate(nodes or []):
+        host = str((nd or {{}}).get("host") or "").strip()
+        if not host:
+            continue
+        port = int((nd or {{}}).get("port") or 443)
+        key_of[f"chain-exit-{{i + 1}}"] = f"{{host}}:{{port}}"
+
+    def _lead(vol):
+        if not vol:
+            return None, None
+        total = sum(vol.values())
+        lead = max(vol, key=lambda k: vol[k])
+        share = int(round(100.0 * vol[lead] / total)) if total else 0
+        return lead, share
+
+    def _vol(src):
+        out = {{}}
+        for tag, key in key_of.items():
+            c = (src or {{}}).get(tag) or {{}}
+            v = int(c.get("up") or 0) + int(c.get("down") or 0)
+            if v > 0:
+                out[key] = v
+        return out
+
+    try:
+        tw = (json.loads(TW_F.read_text()) or {{}}).get("__state__") or {{}}
+    except Exception:
+        tw = {{}}
+    try:
+        ew = (json.loads(EW_F.read_text()) or {{}}).get("__state__") or {{}}
+    except Exception:
+        ew = {{}}
+
+    # 1) Дельта за окно наблюдателя переключений: счётчики сейчас
+    #    минус его копия с прошлого прогона (рестарт xray: cur < prev →
+    #    дельта от cur — паттерн _tw_deltas наблюдателя трафика).
+    delta = {{}}
+    for tag, key in key_of.items():
+        c = (tw.get("counters") or {{}}).get(tag) or {{}}
+        p = (ew.get("tw_counters") or {{}}).get(tag) or {{}}
+        up = int(c.get("up") or 0) - int(p.get("up") or 0)
+        dn = int(c.get("down") or 0) - int(p.get("down") or 0)
+        if up < 0:
+            up = int(c.get("up") or 0)
+        if dn < 0:
+            dn = int(c.get("down") or 0)
+        if up + dn > 0:
+            delta[key] = up + dn
+    lead, share = _lead(delta)
+    if lead:
+        return lead, share
+
+    # 2) Кумулятивные счётчики с рестарта xray
+    lead, share = _lead(_vol(tw.get("counters")))
+    if lead:
+        return lead, share
+
+    # 3) Последняя нода с трафиком
+    lt = tw.get("last_traffic_ts") or {{}}
+    best_key, best_ts = None, 0.0
+    for tag, ts in lt.items():
+        if tag not in key_of:
+            continue
+        try:
+            t = float(ts or 0)
+        except (TypeError, ValueError):
+            continue
+        if t > best_ts:
+            best_key, best_ts = key_of[tag], t
+    if best_key:
+        return best_key, None
+
+    # 4) Фолбэк SmartBalancer (режим patch-ротации)
     try:
         d = json.loads(SB_F.read_text())
-        if not d.get("enabled"):
-            return None
-        idx = d.get("active_node_idx")
-        if isinstance(idx, int) and idx >= 0:
-            return idx
+        if d.get("enabled"):
+            idx = d.get("active_node_idx")
+            if (isinstance(idx, int) and not isinstance(idx, bool)
+                    and 0 <= idx < len(nodes or [])):
+                nd = (nodes or [])[idx]
+                host = str(nd.get("host") or "").strip()
+                if host:
+                    return f"{{host}}:{{int(nd.get('port') or 443)}}", None
     except Exception:
         pass
-    return None
+    return None, None
 
 
 def handle_nodes(msg):
     """Статус-борд exit-нод: ✅ up / 🚫 down, TCP-ping мс, 👑 активная.
-    /nodes (и вторым сообщением после /menu — фичареквест 05.12.2026)."""
+    /nodes и кнопка «🔗 Ноды» из /menu (фичареквест 05.12.2026)."""
     uid = msg["from"]["id"]
     if not is_admin(uid):
         send(uid, "⛔ Только для администратора.")
@@ -1999,9 +2093,9 @@ def handle_nodes(msg):
         send(uid, "❌ Exit-ноды не настроены (не Режим B?)")
         return
     aliases = _node_aliases()
-    active = _sb_active_idx()
+    active_key, active_share = _active_node_key(nodes)
     # Параллельный замер: 5 нод × 3с таймаута последовательно = до 15с
-    # ожидания борда; пул держит всё в ~3с (борд теперь и в /menu).
+    # ожидания борда; пул держит всё в ~3с.
     try:
         with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
             pings = list(ex.map(
@@ -2019,16 +2113,22 @@ def handle_nodes(msg):
         # Метка «alias · домен [IP](:порт)» — канон node_identity
         label = _node_label(host, port, aliases)
         ms = pings[i - 1] if i <= len(pings) else None
-        crown = "👑 " if (active is not None and i - 1 == active) else ""
+        # 👑 — кто реально несёт трафик (по данным наблюдателей каскада)
+        is_active = bool(active_key) and (
+            f"{{host}}:{{port}}" == active_key
+            or host == active_key.split(":", 1)[0])
+        crown = "👑 " if is_active else ""
+        act = (f" · активная ({{active_share}}%)"
+               if is_active and active_share else "")
         if ms is not None:
-            line = f"{{crown}}<b>Нода #{{i}}</b>: ✅ {{label}} — up · {{ms}} мс"
+            line = f"{{crown}}<b>Нода #{{i}}</b>: ✅ {{label}} — up · {{ms}} мс{{act}}"
         else:
-            line = f"{{crown}}<b>Нода #{{i}}</b>: 🚫 {{label}} — down"
+            line = f"{{crown}}<b>Нода #{{i}}</b>: 🚫 {{label}} — down{{act}}"
         sni_line = f"\\n  SNI: <code>{{sni}}</code>" if sni and sni != host else ""
         text_lines.append(line + sni_line)
-    if active is None:
-        text_lines.append("\\n<i>SmartBalancer выключен — активная нода "
-                          "не определена (👑 не показана)</i>")
+    if not active_key:
+        text_lines.append("\\n<i>Активная нода не определена — нет данных "
+                          "наблюдателей трафика за окно (👑 не показана)</i>")
     send(uid, "\\n".join(text_lines))
 
 
@@ -2138,7 +2238,10 @@ def handle_version(msg):
 
 
 def handle_menu(msg):
-    """Inline-клавиатура с кнопками для всех admin-команд."""
+    """Inline-клавиатура с кнопками для всех admin-команд.
+    Только клавиатура: статус-борд нод приходит по нажатию кнопки
+    «🔗 Ноды» (репорт 06.12.2026: борд при /menu приходил дважды —
+    сразу с меню И по кнопке; теперь /menu = только меню)."""
     uid = msg["from"]["id"]
     if not is_admin(uid):
         send(uid, "⛔ Только для администратора.")
@@ -2162,10 +2265,6 @@ def handle_menu(msg):
         text="🎛️ <b>Admin menu</b>\\n\\nВыберите команду:",
         parse_mode="HTML",
         reply_markup=json.dumps(keyboard))
-    # Фичареквест 05.12.2026: /menu сразу шлёт статус-борд нод вторым
-    # сообщением (✅/🚫 · пинг мс · 👑 активная). Проверка admin уже
-    # пройдена выше — handle_nodes лишь шлёт своё сообщение.
-    handle_nodes(msg)
 
 
 def handle_invite(msg):
@@ -2231,7 +2330,7 @@ def handle_help(msg):
         "/start            — приветствие + список команд\\n"
         "/config           — VLESS+AWG+Mieru со ВСЕХ нод каскада\\n"
         "/help             — эта справка\\n"
-        "/menu             — меню-клавиатура + статус-борд нод каскада\\n"
+        "/menu             — меню-клавиатура команд\\n"
         "\\n<b>📊 Статус и мониторинг</b>\\n"
         "/status           — агрегированный статус всех серверов каскада (через SSH)\\n"
         "/status_local     — статус только текущего сервера\\n"
