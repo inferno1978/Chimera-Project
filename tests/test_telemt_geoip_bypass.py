@@ -190,14 +190,28 @@ class TestRules(unittest.TestCase):
 
 class TestApplyRemove(unittest.TestCase):
 
-    def _ok_sh(self):
-        return gb.subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    def _ok_sh(self, rc=0):
+        return gb.subprocess.CompletedProcess(args=[], returncode=rc,
+                                             stdout="", stderr="")
 
     def test_apply_full_flow(self):
         log = []
+        state = {"deletable": 1}
 
         def fake_sh(cmd, **kw):
             log.append(cmd)
+            # iptables/ip6tables -D удаляет правило, ПОКА оно есть;
+            # когда правил больше нет — rc≠0. _drop_rule крутится «до
+            # первого отказа»: мок, всегда возвращающий rc=0, зацикливает
+            # его вечно (инцидент 06.12.2026: гейт-таймаут 240с на
+            # test_apply_full_flow). Одна «удаляемая» копия на семейство
+            # (v4 и v6 — раздельные счётчики).
+            if len(cmd) > 1 and cmd[1] == "-D":
+                fam = cmd[0]
+                if state.setdefault(fam, 1) > 0:
+                    state[fam] -= 1
+                    return self._ok_sh()
+                return self._ok_sh(rc=1)
             return self._ok_sh()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,11 +239,20 @@ class TestApplyRemove(unittest.TestCase):
 
     def test_remove_flow(self):
         removed = []
+        state = {"deletable": 1}
 
         def fake_sh(cmd, **kw):
             removed.append(cmd)
-            return gb.subprocess.CompletedProcess(args=cmd, returncode=0,
-                                                   stdout="", stderr="")
+            # Как и в test_apply_full_flow: -D успешен, пока правило
+            # есть (одна копия на семейство), дальше rc≠0 — иначе
+            # _drop_rule крутится вечно на всегда-успешном моке.
+            if len(cmd) > 1 and cmd[1] == "-D":
+                fam = cmd[0]
+                if state.setdefault(fam, 1) > 0:
+                    state[fam] -= 1
+                    return self._ok_sh()
+                return self._ok_sh(rc=1)
+            return self._ok_sh()
 
         with tempfile.TemporaryDirectory() as tmp:
             cron = Path(tmp) / "xt_geoip"
