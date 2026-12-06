@@ -588,7 +588,7 @@ class TestGenerateBotScriptSyntax(unittest.TestCase):
                         "get_vless_link", "_bot_load", "_bot_save",
                         "_state", "api", "send",
                         "handle_nodes", "handle_menu",
-                        "_tcp_ping_ms", "_sb_active_idx"):
+                        "_tcp_ping_ms", "_active_node_key"):
             with self.subTest(handler=handler):
                 self.assertIn(handler, func_names)
 
@@ -755,9 +755,12 @@ class TestGeneratedBotHardening(unittest.TestCase):
 
 
 class TestGeneratedNodeBoard(unittest.TestCase):
-    """Статус-борд exit-нод (фичареквест 05.12.2026): /menu шлёт вторым
-    сообщением борд с ✅ up / 🚫 down, TCP-ping мс до каждой ноды и
-    👑 у активной ноды (SmartBalancer active_node_idx)."""
+    """Статус-борд exit-нод (фичареквест 05.12.2026, ревизия 06.12.2026):
+    /menu шлёт ТОЛЬКО клавиатуру — борд приходит по кнопке «🔗 Ноды»
+    или /nodes; состав: ✅ up / 🚫 down, TCP-ping мс, 👑 у активной
+    ноды — лидера по трафику из наблюдателей каскада (не протухший
+    SmartBalancer active_node_idx: с переходом на нативный
+    chain-balancer Xray индекс не обновляется)."""
 
     def _script(self):
         from chimera.modules.tg_bot import _generate_bot_script
@@ -767,15 +770,19 @@ class TestGeneratedNodeBoard(unittest.TestCase):
         return _generate_bot_script(cfg, notif)
 
     def test_board_helpers_present(self):
-        """_tcp_ping_ms (TCP-connect timing) и _sb_active_idx (корона)
-        присутствуют в сгенерированном скрипте."""
+        """_tcp_ping_ms (TCP-connect timing) и _active_node_key (корона
+        по лидеру трафика) присутствуют в сгенерированном скрипте."""
         script = self._script()
         self.assertIn("def _tcp_ping_ms(", script)
-        self.assertIn("def _sb_active_idx(", script)
+        self.assertIn("def _active_node_key(", script)
         self.assertIn("create_connection", script)
+        # Источники активности: наблюдатели трафика каскада + фолбэк SB
+        self.assertIn("exit_traffic_watcher.json", script)
+        self.assertIn("exit_switch_watcher.json", script)
         self.assertIn("smart_balancer.json", script)
-        # SmartBalancer выключен → короны нет, но борд честно об этом пишет
-        self.assertIn("SmartBalancer выключен", script)
+        self.assertIn("last_traffic_ts", script)
+        # Данных нет → короны нет, но борд честно об этом пишет
+        self.assertIn("Активная нода не определена", script)
 
     def test_board_icons_present(self):
         """Иконки канона борта: ✅ up, 🚫 down, 👑 активная (и легенда)."""
@@ -785,9 +792,11 @@ class TestGeneratedNodeBoard(unittest.TestCase):
         self.assertIn("👑", script)
         self.assertIn("✅ up · 🚫 down · 👑 активная", script)
 
-    def test_menu_sends_board_after_keyboard(self):
-        """handle_menu после sendMessage-клавиатуры вызывает handle_nodes —
-        /menu = меню + борд вторым сообщением (суть фичареквеста)."""
+    def test_menu_keyboard_only(self):
+        """handle_menu шлёт ТОЛЬКО клавиатуру: /menu не вызывает
+        handle_nodes (репорт 06.12.2026: борд при /menu приходил
+        дважды — сразу с меню И по кнопке «Ноды»; теперь только
+        по кнопке /nodes)."""
         import ast
         tree = ast.parse(self._script())
         menu_fn = nodes_fn = None
@@ -804,12 +813,40 @@ class TestGeneratedNodeBoard(unittest.TestCase):
             and n.func.id == "handle_nodes"
             for n in ast.walk(menu_fn)
         )
-        self.assertTrue(called, "/menu не вызывает handle_nodes — борд не придёт")
+        self.assertFalse(
+            called,
+            "/menu вызывает handle_nodes — борд приходит вместе с меню "
+            "(репорт 06.12.2026: должно быть только по кнопке)")
+        # ...и handle_menu шлёт только sendMessage с клавиатурой
+        api_calls = [n for n in ast.walk(menu_fn)
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name)
+                     and n.func.id == "api"]
+        self.assertEqual(len(api_calls), 1,
+                         "handle_menu должен делать ровно один api-вызов "
+                         "(клавиатура), без второго сообщения")
+
+    def test_nodes_button_wiring(self):
+        """Кнопка «🔗 Ноды» из /menu и команда /nodes ведут на борд:
+        dispatch обоих путей вызывает handle_nodes."""
+        import ast
+        tree = ast.parse(self._script())
+        calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "handle_nodes"
+        ]
+        # как минимум: dispatch текстовых команд + dispatch callback-кнопок
+        self.assertGreaterEqual(
+            len(calls), 2,
+            f"ожидалось ≥2 вызова handle_nodes (команда /nodes + кнопка), "
+            f"найдено {len(calls)}")
 
     def test_board_ping_parallel(self):
         """Замер пинга параллелен (ThreadPoolExecutor.map) — 5 нод × 3с
-        таймаута последовательно = 15с ожидания, борд в /menu должен
-        приходить за ~3с."""
+        таймаута последовательно = 15с ожидания, борд должен приходить
+        за ~3с."""
         script = self._script()
         self.assertIn("ThreadPoolExecutor", script)
         # handle_nodes сам мапит пул (не только /status-агрегатор)
