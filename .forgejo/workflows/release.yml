@@ -16,7 +16,11 @@ jobs:
     steps:
       - name: Checkout тега
         run: |
-          git clone --depth 1 --branch '${{ github.ref_name }}' http://127.0.0.1:3000/inferno1978/chimera.git .
+          # Инцидент 06.12.2026: AdGuardHome занял :3000 — Forgejo на :3001
+          # (детали — в fix(ci) ci.yml); URL из контекста + фолбэк на порт раннера.
+          CI_URL='${{ github.server_url }}'
+          case "$CI_URL" in http*) ;; *) CI_URL='http://127.0.0.1:3001' ;; esac
+          git clone --depth 1 --branch '${{ github.ref_name }}' "$CI_URL/inferno1978/chimera.git" .
           echo "тег ${{ github.ref_name }} @ $(git rev-parse --short HEAD)"
 
       - name: Верификация артефактов (sha256 + ed25519)
@@ -38,18 +42,20 @@ jobs:
         run: |
           set -e
           TAG='${{ github.ref_name }}'
+          CI_URL='${{ github.server_url }}'
+          case "$CI_URL" in http*) ;; *) CI_URL='http://127.0.0.1:3001' ;; esac
           python3 scripts/release_notes.py "$TAG" /tmp/rel.json
           REL=$(curl -s -X POST \
             -H "Authorization: token $FORGEJO_TOKEN" \
             -H 'Content-Type: application/json' \
             -d @/tmp/rel.json \
-            http://127.0.0.1:3000/api/v1/repos/inferno1978/chimera/releases)
+            "$CI_URL/api/v1/repos/inferno1978/chimera/releases")
           RELID=$(printf '%s' "$REL" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
           echo "Release id=$RELID"
           for f in bootstrap.sh bootstrap.sh.sig bootstrap.sh.sha256; do
             curl -s -X POST \
               -H "Authorization: token $FORGEJO_TOKEN" \
               -F "attachment=@$f" \
-              "http://127.0.0.1:3000/api/v1/repos/inferno1978/chimera/releases/$RELID/assets?name=$f" \
+              "$CI_URL/api/v1/repos/inferno1978/chimera/releases/$RELID/assets?name=$f" \
               | python3 -c "import json,sys; d=json.load(sys.stdin); print('attach:', d.get('name'), d.get('browser_download_url'))"
           done
