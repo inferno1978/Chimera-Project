@@ -25,7 +25,14 @@ jobs:
     steps:
       - name: Checkout
         run: |
-          git clone --depth 1 http://127.0.0.1:3000/inferno1978/chimera.git .
+          # Инцидент 06.12.2026: AdGuardHome занял :3000 (401 на любые git-
+          # запросы → «could not read Username» → CI падал после 0с
+          # на каждом пуше, прогоны 301–308), Forgejo слушает :3001.
+          # URL инстанса — из контекста события (авто-следит за переездами
+          # Forgejo/раннера), фолбэк — текущий локальный порт раннера.
+          CI_URL='${{ github.server_url }}'
+          case "$CI_URL" in http*) ;; *) CI_URL='http://127.0.0.1:3001' ;; esac
+          git clone --depth 1 "$CI_URL/inferno1978/chimera.git" .
           echo "HEAD=$(git rev-parse HEAD) (событие: ${{ github.sha }})"
           [ "$(git rev-parse HEAD)" = "${{ github.sha }}" ] || echo "WARN: HEAD != event sha (dispatch на старом main?)"
 
