@@ -774,7 +774,16 @@ class SingboxAdapter:
 
 
 class MieruAdapter:
-    """Adapter для Mieru. Связь через username (convention: email.split('@')[0])."""
+    """Adapter для Mieru. Связь через username (convention: email.split('@')[0])
+    + satellite_bindings/name (см. mieru._resolve_user_usernames).
+
+    Инцидент 08.12.2026 («фантомы Mieru»): remove искал аккаунт ТОЛЬКО по
+    email.split('@')[0] — аккаунты, созданные интерактивным меню под другими
+    логинами (старая схема имён «Name-U1MiFi»), молча не удалялись: панель
+    рапортовала «deleted», а аккаунт оставался в server.json и продолжал
+    принимать подключения. Теперь matching делегирован резолверу mieru.py
+    (binding satellite_bindings + email-префикс + name/device_label).
+    """
 
     PROTOCOL_NAME = "mieru"
 
@@ -810,6 +819,19 @@ class MieruAdapter:
             return False
 
     @staticmethod
+    def _matched_usernames(email: str, uuid: str, name: str, users: list) -> list:
+        """Usernames юзера в `users` — общий резолвер mieru.py."""
+        try:
+            from chimera.modules.mieru import _resolve_user_usernames
+            return _resolve_user_usernames(
+                {"email": email, "uuid": uuid or "", "name": name or ""}, users)
+        except Exception as e:
+            _log("WARN", f"mieru resolver unavailable: {e}")
+            return [u for u in
+                    (x.get("username") for x in users)
+                    if u and u == _username_from_email(email)]
+
+    @staticmethod
     def add(email: str, uuid: str = "", name: str = "", **kwargs) -> bool:
         try:
             state = MieruAdapter._state()
@@ -820,6 +842,13 @@ class MieruAdapter:
             users = state.get("users", [])
             if any(u.get("username") == username for u in users):
                 _log("INFO", f"mieru.add: user {username!r} already exists, noop")
+                return True
+            # 08.12.2026: аккаунт может уже существовать под другим логином
+            # (binding/интерактивное меню) — не создаём дубликат.
+            matched = MieruAdapter._matched_usernames(email, uuid, name, users)
+            if matched:
+                _log("INFO", f"mieru.add: user {email!r} already has mieru "
+                             f"account(s) {matched!r}, noop")
                 return True
             # Генерируем пароль
             try:
@@ -837,17 +866,26 @@ class MieruAdapter:
             return False
 
     @staticmethod
-    def remove(email: str, **kwargs) -> bool:
+    def remove(email: str, uuid: str = "", **kwargs) -> bool:
         try:
             state = MieruAdapter._state()
             if not state.get("installed"):
                 return True
-            username = _username_from_email(email)
             users = state.get("users", [])
-            new_users = [u for u in users if u.get("username") != username]
+            # 08.12.2026: ищем по всем идентификаторам юзера (binding/
+            # email-префикс/name), а не только по email.split('@')[0]:
+            # иначе аккаунты старой схемы имён молча выживали после
+            # удаления юзера из панели («фантомы»).
+            matched = MieruAdapter._matched_usernames(email, uuid, "", users)
+            new_users = [u for u in users
+                         if (u.get("username") or "").strip() not in matched]
             if len(new_users) == len(users):
-                _log("INFO", f"mieru.remove: user {username!r} not found, noop")
+                _log("WARN", f"mieru.remove: no mieru account for {email!r} "
+                             f"(prefix={_username_from_email(email)!r}) — "
+                             f"possibly created manually under another login; "
+                             f"noop (nothing removed)")
                 return True
+            _log("INFO", f"mieru.remove: removing {matched!r} for {email!r}")
             state["users"] = new_users
             MieruAdapter._save_state(state)
             return MieruAdapter._apply(state)
@@ -856,16 +894,16 @@ class MieruAdapter:
             return False
 
     @staticmethod
-    def block(email: str, reason: str = "manual", **kwargs) -> bool:
+    def block(email: str, reason: str = "manual", uuid: str = "", **kwargs) -> bool:
         """Mieru не имеет block — remove."""
         _log("INFO", f"mieru.block: removing user for {email!r} (reason={reason})")
-        return MieruAdapter.remove(email)
+        return MieruAdapter.remove(email, uuid=uuid)
 
     @staticmethod
-    def unblock(email: str, **kwargs) -> bool:
+    def unblock(email: str, uuid: str = "", **kwargs) -> bool:
         """Mieru: пересоздаём с новым паролем."""
         _log("INFO", f"mieru.unblock: re-creating user for {email!r} (new password)")
-        return MieruAdapter.add(email)
+        return MieruAdapter.add(email, uuid=uuid)
 
 
 class NaiveProxyAdapter:

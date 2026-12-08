@@ -1849,6 +1849,49 @@ def _username_from_email(email: str) -> str:
     """Convention: username = email.split('@')[0].strip()."""
     return (email or "").split("@")[0].strip()
 
+
+def _resolve_user_usernames(user: dict, users: list) -> list:
+    """Все username'ы в state `users`, принадлежащие panel-user `user`.
+
+    Инцидент 08.12.2026 («фантомы Mieru»): аккаунты, созданные
+    интерактивным меню (или старой схемой имён «Name-U1MiFi»), не
+    соответствуют конвенции username == email.split('@')[0], поэтому
+    удаление пользователя из панели молча no-op'ало — аккаунт оставался
+    жить в /etc/mita/server.json и продолжал принимать подключения.
+
+    Приоритет соответствия (паритет с subscription._match_by_name):
+      1. satellite_bindings.find_login(uuid, "mieru") — канон v5;
+      2. username == email.split('@')[0] (конвенция панели);
+      3. username == name / device_label (точное, case-insensitive).
+    Одному пользователю может принадлежать несколько аккаунтов
+    (старый + новый) — возвращаются ВСЕ совпавшие username'ы.
+    """
+    email = user.get("email", "") or ""
+    prefix = _username_from_email(email)
+    candidates = {(prefix or "").lower()}
+    for key in ("name", "device_label"):
+        val = (user.get(key) or "").strip().lower()
+        if val:
+            candidates.add(val)
+    candidates.discard("")
+    bound = None
+    uuid_str = user.get("uuid", "") or ""
+    if uuid_str:
+        try:
+            from chimera.modules.satellite_bindings import find_login
+            bound = find_login(uuid_str, "mieru")
+        except Exception:
+            bound = None
+    matched: list = []
+    for u in users:
+        username = (u.get("username") or "").strip()
+        if not username:
+            continue
+        if username.lower() in candidates or (bound and username == bound):
+            if username not in matched:
+                matched.append(username)
+    return matched
+
 def is_active() -> bool:
     """True если Mieru установлен И сервис mita запущен."""
     try:
@@ -1880,6 +1923,11 @@ def ensure_user_full(user: dict) -> bool:
         users = state.get("users", [])
         if any(u.get("username") == username for u in users):
             return True  # уже есть — идемпотентность
+        # 08.12.2026: аккаунт может уже существовать под ДРУГИМ логином
+        # (интерактивное меню, старая схема имён, satellite_bindings) —
+        # не создаём дубликат, иначе удаление снова промахнётся.
+        if _resolve_user_usernames(user, users):
+            return True
         password = proto_gen_password()
         users.append({"username": username, "password": password})
         state["users"] = users
@@ -1910,7 +1958,15 @@ def ensure_user(name: str) -> bool:
     return ensure_user_full({"email": name, "name": name})
 
 def remove_user_full(user: dict) -> bool:
-    """Удаляет Mieru-аккаунт по full user dict."""
+    """Удаляет Mieru-аккаунт(ы) по full user dict.
+
+    08.12.2026 («фантомы Mieru»): аккаунт ищется по ВСЕМ идентификаторам
+    юзера (см. _resolve_user_usernames) — binding satellite_bindings,
+    email-префикс, name/device_label. Раньше искали только по
+    email.split('@')[0]: аккаунты интерактивного меню (старая схема имён
+    «Name-U1MiFi») молча оставались жить в server.json — юзер был
+    удалён из панели, но продолжал пользоваться ссылкой и туннелем.
+    """
     try:
         if not _is_installed():
             return True
@@ -1920,8 +1976,14 @@ def remove_user_full(user: dict) -> bool:
             return False
         state = proto_load_state(_MODULE_STATE)
         users = state.get("users", [])
-        new_users = [u for u in users if u.get("username") != username]
+        matched = _resolve_user_usernames(user, users)
+        new_users = [u for u in users
+                     if (u.get("username") or "").strip() not in matched]
         if len(new_users) == len(users):
+            print(f"  {YELLOW}⚠{NC}  mieru.remove: аккаунт для {email!r} "
+                  f"(prefix={username!r}) не найден — возможно, заведён вручную "
+                  f"под другим логином. Привяжите его в Admin Panel "
+                  f"(Сателлиты) или удалите в меню Mieru.")
             return True  # не было такого — идемпотентность
         state["users"] = new_users
         proto_save_state(_MODULE_STATE, state)
@@ -1985,10 +2047,16 @@ def set_password_full(user: dict, password: Optional[str] = None) -> Optional[st
             return None
         state = proto_load_state(_MODULE_STATE)
         users = state.get("users", [])
-        row = next((u for u in users if u.get("username") == username), None)
-        if row is None:
+        # 08.12.2026: ищем аккаунт по всем идентификаторам юзера
+        # (binding/prefix/name) — раньше только по префиксу email, и
+        # ротация молча не находила аккаунты старой схемы имён.
+        matched = _resolve_user_usernames(user, users)
+        rows = [u for u in users
+                if (u.get("username") or "").strip() in matched]
+        if not rows:
             return None
-        row["password"] = new_password
+        for row in rows:
+            row["password"] = new_password
         state["users"] = users
         proto_save_state(_MODULE_STATE, state)
         # Регенерируем server.json и перезапускаем mita.

@@ -1,3 +1,16 @@
+# v36: +32 теста (+1 модуль) — fix(mieru): «фантомы Mieru» — юзер
+# удалён из панели, но аккаунт жил в server.json и продолжал
+# принимать подключения (ссылка работала). НОВЫЙ модуль:
+# test_mieru_phantom_users (+32: резолвер _resolve_user_usernames —
+# binding satellite_bindings/email-префикс/name+device_label,
+# кросс-матчинг исключён; remove_user_full — регрессия инцидента:
+# фантом умирает, server.json без него, mita reload, идемпотентность
+# сохранена; ensure_user_full — без дубликатов при binding;
+# set_password_full — ротация по всем идентификаторам; MieruAdapter —
+# uuid доезжает до резолвера; _panel_user_row — протоколы по binding).
+# Смежные: test_mieru 107 OK, test_user_lifecycle, test_triple_panel,
+# test_rest_api, test_satellite_bindings, test_user_sync_v425 —
+# регресс, зелёные.
 # v35: +69 тестов (+1 модуль) — feat(updater): авто-апдейтер Chimera
 # с кастомным расписанием и дневными проверками (фичареквест 05.12:
 # «проверять апдейты в течение дня и предлагать скачать свежий код»).
@@ -557,6 +570,7 @@ tests.test_mieru_cascade_weights_hysteresis
 tests.test_mieru_download
 tests.test_mieru_dpi
 tests.test_mieru_mirrors
+tests.test_mieru_phantom_users
 tests.test_mieru_stats
 tests.test_mieru_traffic_presets
 tests.test_migration
