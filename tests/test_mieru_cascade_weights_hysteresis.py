@@ -311,3 +311,62 @@ def test_rules_apply_records_weights_ts(monkeypatch, tmp_path):
     monkeypatch.setattr(mc, "state_save", lambda st: None)
     mc._rules_apply(st)
     assert st.get("weights_applied_ts", 0) > 0  # clock для cooldown
+
+
+# ── Регрессия инцидента 08.12.2026 (vds14808, entry+hop): routing.sh в
+# несуществующий /etc/mieru-cascade ─────────────────────────────────────
+# E2E-фейл Exit-а → ребаланс тика → pathlib.write_text в несуществующий
+# каталог → FileNotFoundError → TUI «КОМАНДА НЕ НАЙДЕНА: routing.sh» +
+# совет apt-get install (глобальный _smart_recover принял файл за команду)
+# и падение всего скрипта. Фикс: _write_routing_sh делает
+# mkdir(parents=True, exist_ok=True) перед записью + chmod 0755.
+
+def test_write_routing_sh_creates_missing_etc_dir(tmp_path, monkeypatch):
+    """Юнит: каталога /etc/mieru-cascade нет → mkdir + запись + 0755."""
+    etc = tmp_path / "no-such" / "mieru-cascade"       # не существует
+    monkeypatch.setattr(mc, "_ETC_DIR", etc)
+    monkeypatch.setattr(mc, "_ROUTING_SH", etc / "routing.sh")
+    monkeypatch.setattr(mc, "_routing_sh_text",
+                        lambda st: "# routing.sh (test)")
+
+    mc._write_routing_sh({"applied_rules": []})       # не должен поднять
+
+    assert etc.is_dir()                                # каталог создан
+    assert (etc / "routing.sh").read_text() == "# routing.sh (test)"
+    assert ((etc / "routing.sh").stat().st_mode & 0o777) == 0o755
+
+
+def test_tick_rebuild_survives_missing_etc_dir(monkeypatch, tmp_path):
+    """Инцидент 08.12.2026 дословно: материальный дрейф весов (или E2E-фейл)
+    заставляет тик писать routing.sh при отсутствующем каталоге — тик
+    обязан самозалечиться (mkdir), а не уронить TUI FileNotFoundError."""
+    applied = _mock_tick(
+        monkeypatch, tmp_path,
+        bal=_bal({"A": 0.40, "B": 0.30, "C": 0.30}))
+    etc = tmp_path / "wiped" / "mieru-cascade"        # каталог стёрт
+    monkeypatch.setattr(mc, "_ETC_DIR", etc)
+    monkeypatch.setattr(mc, "_ROUTING_SH", etc / "routing.sh")
+
+    result = mc._health_tick_locked(verbose=False)    # до фикса: raise
+
+    assert applied == [True]                          # ребаланс выполнен
+    assert result["rebalanced"] is True
+    assert (etc / "routing.sh").exists()              # файл создан
+
+
+def test_no_direct_routing_sh_writes_outside_helper():
+    """Контракт (source-scan): все записи routing.sh идут только через
+    _write_routing_sh с mkdir — прямой _ROUTING_SH.write_text вне хелпера
+    вернёт FileNotFoundError на сервере без каталога (инцидент 08.12.2026
+    и есть такой прямой вызов в _health_tick_locked)."""
+    import inspect
+    src = inspect.getsource(mc)
+    helper_beg = src.index("def _write_routing_sh")
+    helper_src = src[helper_beg:helper_beg + 2000]
+    helper_end = (helper_beg + helper_src.index("chmod(0o755)")
+                  + len("chmod(0o755)"))
+    # разрешённые вхождения: только внутри хелпера; остальное — только unlink
+    for chunk in (src[:helper_beg], src[helper_end:]):
+        assert "_ROUTING_SH.write_text(" not in chunk, (
+            "прямой _ROUTING_SH.write_text вне _write_routing_sh — "
+            "используй хелпер (mkdir, инцидент 08.12.2026)")

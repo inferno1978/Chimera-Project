@@ -153,6 +153,31 @@ class TestSmartRecoverFilesystemError(unittest.TestCase):
         self.assertIn("ОШИБКА ФАЙЛОВОЙ СИСТЕМЫ", out)
         self.assertNotIn("apt-get install", out.lower())
 
+    # ── Регрессия инцидента 08.12.2026: routing.sh ─────────────────────────
+    def test_filename_with_sh_extension_returns_false_no_apt_get(self):
+        """FileNotFoundError c .sh-файлом — ФАЙЛОВАЯ ошибка, не «команда».
+
+        Инцидент 08.12.2026 (vds14808): pathlib.write_text в
+        несуществующий /etc/mieru-cascade → FileNotFoundError,
+        _smart_recover достал basename 'routing.sh', не нашёл в
+        _CMD_TO_PKG и без .sh в _FILE_EXT_HINTS показал «КОМАНДА НЕ
+        НАЙДЕНА: routing.sh» + совет apt-get install — бессмыслицу.
+        Все .sh проекта запускаются через bash <script> (exec-аргумент
+        — bash), так что .sh-имя у FileNotFoundError бывает только от
+        файловых операций.
+        """
+        exc = FileNotFoundError(2, "No such file or directory",
+                                "/etc/mieru-cascade/routing.sh")
+        result, out = self._run_smart_recover_capturing(exc)
+
+        self.assertFalse(result)
+        self.assertIn("ОШИБКА ФАЙЛОВОЙ СИСТЕМЫ", out)
+        self.assertIn("routing.sh", out)
+        # НЕ должно быть ветки «команда не найдена» и её советов
+        self.assertNotIn("КОМАНДА НЕ НАЙДЕНА", out)
+        self.assertNotIn("apt-get install", out.lower())
+        self.assertNotIn("apt-file", out)
+
     # ── Тест 4: filename='curl' (из _CMD_TO_PKG) → старое поведение ──────────
     def test_filename_with_known_command_uses_old_apt_get_branch(self):
         """FileNotFoundError с filename='curl' (есть в _CMD_TO_PKG) →

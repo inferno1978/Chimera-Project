@@ -1701,6 +1701,26 @@ def _routing_sh_text(st: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _write_routing_sh(st: dict) -> None:
+    """Обновить routing.sh (self-healing: mkdir каталога перед записью).
+
+    Инцидент 08.12.2026 (vds14808, entry+hop): health-тик при E2E-фейле
+    Exit-а доходил до ребаланса правил и писал routing.sh в несуществующий
+    /etc/mieru-cascade — pathlib.write_text кидал FileNotFoundError
+    (каталог создают только deploy-путь [4] и полный apply), который
+    глобальный _smart_recover ошибочно показывал как «КОМАНДА НЕ
+    НАЙДЕНА: routing.sh» с советом apt-get install и ронял весь TUI.
+    routing.sh пишут и БЕЗ полного apply (health-тик, меню [S]/[E]/[P]):
+    state с Exit-ами может жить при отсутствии каталога (деактивация,
+    чистый сервер с сохранённым state, ручная зачистка /etc) — поэтому
+    mkdir здесь, а не только в deploy. Как в realm/egress — mkdir от
+    .parent фактической цели (тесты мокают _ROUTING_SH в tmp_path).
+    """
+    _ROUTING_SH.parent.mkdir(parents=True, exist_ok=True)
+    _ROUTING_SH.write_text(_routing_sh_text(st))
+    _ROUTING_SH.chmod(0o755)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  PORT_REGISTRY: выделение loopback-портов (проверка занятости)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2096,8 +2116,7 @@ def _apply_all(st: dict) -> bool:
     # же критическую секцию, что и _rules_apply
     with _cascade_lock(wait_hint=True):
         ok_rules = _rules_apply(st)
-        _ROUTING_SH.write_text(_routing_sh_text(st))
-        _ROUTING_SH.chmod(0o755)
+        _write_routing_sh(st)
 
         # сервисы
         for e in st.get("exits", []):
@@ -2885,7 +2904,7 @@ def _health_tick_locked(verbose: bool = False) -> dict:
         if out_of_sync and not (changed or weights_drift):
             result["resynced"] = True
         _rules_apply(st)
-        _ROUTING_SH.write_text(_routing_sh_text(st))
+        _write_routing_sh(st)
         if verbose:
             why = []
             if changed:
@@ -3236,7 +3255,7 @@ def set_lb_exits(exits: Optional[list]) -> bool:
         fresh["balance"] = None
         if all_exits:
             ok = _rules_apply(fresh)
-            _ROUTING_SH.write_text(_routing_sh_text(fresh))
+            _write_routing_sh(fresh)
         else:
             state_save(fresh)
             ok = True
@@ -3381,7 +3400,7 @@ def _change_strategy(st: dict) -> None:
         ok = True
         if fresh.get("exits"):
             ok = _rules_apply(fresh)
-            _ROUTING_SH.write_text(_routing_sh_text(fresh))
+            _write_routing_sh(fresh)
         else:
             state_save(fresh)
         st.update(fresh)
@@ -3450,7 +3469,7 @@ def _change_pin(st: dict) -> None:
             fresh.pop("pinned_exit", None)
             if fresh.get("exits"):
                 _rules_apply(fresh)
-                _ROUTING_SH.write_text(_routing_sh_text(fresh))
+                _write_routing_sh(fresh)
             else:
                 state_save(fresh)
             st.update(fresh)
@@ -3472,7 +3491,7 @@ def _change_pin(st: dict) -> None:
         fresh["pinned_exit"] = pick["id"]
         if pick.get("redsocks_port"):
             _rules_apply(fresh)
-            _ROUTING_SH.write_text(_routing_sh_text(fresh))
+            _write_routing_sh(fresh)
             applied_now = True
         else:
             state_save(fresh)
