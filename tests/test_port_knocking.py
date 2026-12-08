@@ -789,20 +789,44 @@ class TestInstall(_PortKnockingBase):
         self.assertEqual(len(create_calls), 2)
         self.assertTrue(any(_PK_KNOCKED_SET in c for c in create_calls))
         self.assertTrue(any(_PK_KNOCKED_SET_V6 in c for c in create_calls))
-        # iptables -I/-A rules were called (3 inserts + 3 appends for 1 port)
+        # iptables -I rules: 3 приоритетных + 3 хвостовых (07.12.2026:
+        # хвостовые теперь INSERT перед ufw-цепочками, а не APPEND в конец)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 3)
-        self.assertEqual(len(append_calls), 3)
-        # ip6tables -I/-A rules were called (2 inserts + 3 appends for 1 port)
+        self.assertEqual(len(insert_calls), 6)
+        self.assertEqual(len(append_calls), 0)
+        # ip6tables -I rules: 2 приоритетных + 3 хвостовых
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         append_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_v6), 2)
-        self.assertEqual(len(append_v6), 3)
+        self.assertEqual(len(insert_v6), 5)
+        self.assertEqual(len(append_v6), 0)
+
+    def test_tail_rules_inserted_before_ufw_chains(self):
+        """07.12.2026: DROP/recent должны стоять ПЕРЕД ufw-цепочками.
+
+        Иначе ufw deny (DPI-detector, fail2ban) дропает пакет раньше, чем
+        срабатывает порог recent, — забаненный клиент не может постучаться
+        после истечения TTL (живой инцидент 07.12.2026: два клиентских
+        IP из ufw-user-input DROP с комментарием xray-dpi-detector).
+        """
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state,
+        )
+        self._iptables_rules = ["-j ufw-before-logging-input",
+                                "-j ufw-before-input"]
+        state = _pk_default_state()
+        self.assertTrue(_pk_install(state))
+        drop_calls = [c for c in self._calls
+                      if c[:3] == ["iptables", "-I", "INPUT"]
+                      and "DROP" in c]
+        self.assertTrue(drop_calls, "нет вставки DROP-правила")
+        for c in drop_calls:
+            self.assertLessEqual(int(c[3]), 2,
+                                 f"DROP вставлен после ufw-цепочек: {c}")
 
     def test_install_calls_remove_first(self):
         """Bug 2 fix: install() calls _pk_remove() before installing.
@@ -868,20 +892,21 @@ class TestInstall(_PortKnockingBase):
         list_v4 = [c for c in self._calls
                    if c[:3] == ["iptables", "-L", "INPUT"]]
         self.assertGreater(len(list_v4), 0)
-        # After remove, install re-adds rules (3 inserts + 3 appends iptables)
+        # After remove, install re-adds rules: 3 приоритетных INSERT +
+        # 3 хвостовых INSERT перед ufw-цепочками (07.12.2026 — не APPEND)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 3)
-        self.assertEqual(len(append_calls), 3)
-        # IPv6 rules also reinstalled
+        self.assertEqual(len(insert_calls), 6)
+        self.assertEqual(len(append_calls), 0)
+        # IPv6 rules also reinstalled: 2 приоритетных + 3 хвостовых INSERT
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
-        self.assertEqual(len(insert_v6), 2)
+        self.assertEqual(len(insert_v6), 5)
         append_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-A", "INPUT"]]
-        self.assertEqual(len(append_v6), 3)
+        self.assertEqual(len(append_v6), 0)
 
     def test_install_skips_if_no_ports(self):
         from chimera.modules.port_knocking import (
@@ -918,20 +943,20 @@ class TestInstall(_PortKnockingBase):
         state["ports"] = [443, 9443]
         ok = _pk_install(state)
         self.assertTrue(ok)
-        # IPv4: 6 rules per port × 2 ports = 12 (3 inserts + 3 appends × 2)
+        # IPv4: 6 rules per port × 2 ports = 12, все INSERT (07.12.2026)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 6)
-        self.assertEqual(len(append_calls), 6)
-        # IPv6: 5 rules per port × 2 ports = 10 (2 inserts + 3 appends × 2)
+        self.assertEqual(len(insert_calls), 12)
+        self.assertEqual(len(append_calls), 0)
+        # IPv6: 5 rules per port × 2 ports = 10, все INSERT
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         append_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_v6), 4)
-        self.assertEqual(len(append_v6), 6)
+        self.assertEqual(len(insert_v6), 10)
+        self.assertEqual(len(append_v6), 0)
 
     def test_install_skips_clients_wl_if_ipset_missing(self):
         """If clients_wl ipset doesn't exist, skip its rule (don't crash)."""
@@ -941,10 +966,10 @@ class TestInstall(_PortKnockingBase):
         self._ipset_exists["clients_wl_v4"] = False
         ok = _pk_install(_pk_default_state())
         self.assertTrue(ok)
-        # Only 2 inserts (ban + knocked, skip wl) instead of 3
+        # 2 приоритетных (ban + knocked, wl пропущен) + 3 хвостовых = 5
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
-        self.assertEqual(len(insert_calls), 2)
+        self.assertEqual(len(insert_calls), 5)
 
     def test_install_skips_manual_ban6_if_ipset_missing(self):
         """If xray_manual_ban6 ipset doesn't exist, skip its IPv6 rule."""
@@ -954,10 +979,10 @@ class TestInstall(_PortKnockingBase):
         self._ipset_exists["xray_manual_ban6"] = False
         ok = _pk_install(_pk_default_state())
         self.assertTrue(ok)
-        # Only 1 insert (knocked6, skip ban6) instead of 2
+        # 1 приоритетный (knocked6, ban6 пропущен) + 3 хвостовых = 4
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
-        self.assertEqual(len(insert_v6), 1)
+        self.assertEqual(len(insert_v6), 4)
 
 
 # =============================================================================

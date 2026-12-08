@@ -534,6 +534,35 @@ def _pk_find_rule_lines(table: str) -> list:
 
 
 # ── Проба применимости правил ДО снятия UFW (инцидент 02.12.2026) ──────────────
+# Прыжок INPUT -> цепочка UFW ("-j ufw-before-logging-input" и т.п.)
+_PK_UFW_JUMP_RE = re.compile(r"-j\s+(ufw-[a-z-]+)")
+
+
+def _pk_input_tail_pos(table: str = "iptables") -> int:
+    """1-based позиция вставки knocking-правил ПЕРЕД цепочками UFW.
+
+    Баг (07.12.2026): --syn -j DROP и recent-правила ставились в КОНЕЦ
+    INPUT (-A), т.е. ПОСЛЕ ufw-цепочек. Любой ufw deny (DPI-detector,
+    fail2ban) дропал пакет раньше, чем срабатывал порог knocking, — и
+    забаненное устройство не могло постучаться после истечения TTL.
+
+    Возвращает индекс первого INPUT-правила, прыгающего в ufw-*; если
+    таких нет — позицию в конец цепочки (len+1). 0 — ошибка чтения
+    (вызывающий падает обратно на -A, поведение до фикса).
+    """
+    r = _run([table, "-S", "INPUT"], capture=True)
+    if r.returncode != 0:
+        return 0
+    pos = 0
+    for line in (r.stdout or "").splitlines():
+        if not line.startswith("-A INPUT"):
+            continue
+        pos += 1
+        if _PK_UFW_JUMP_RE.search(line):
+            return pos
+    return pos + 1
+
+
 def _pk_probe_rules(state: dict) -> "tuple[bool, str]":
     """
     Проба применимости knocking-правил в цепочке-песочнице CHIMERA-PK-PROBE.
@@ -626,9 +655,11 @@ def _pk_install(state: dict) -> bool:
          отказ → отмена установки (UFW не трогали, state не включён).
       6. Для каждого порта:
          a. ufw delete allow <port>/tcp (Bug 3 fix)
-         b. iptables-правила IPv4 (3 INSERT + 3 APPEND) — skip clients_wl_v4
+         b. iptables-правила IPv4 (3 INSERT в начало + 3 INSERT перед
+            ufw-цепочками, см. _pk_input_tail_pos) — skip clients_wl_v4
             если ipset не существует; идемпотентно через -C check.
-         c. ip6tables-правила IPv6 (2 INSERT + 3 APPEND) — skip
+         c. ip6tables-правила IPv6 (2 INSERT в начало + 3 INSERT перед
+            ufw-цепочками) — skip
             xray_manual_ban6 если ipset не существует; идемпотентно через -C.
       7. Ошибка применения правил после 6a → полный откат (_pk_remove,
          UFW-allow восстановлен, state enabled=false), установка провалена.
@@ -722,8 +753,12 @@ def _pk_install(state: dict) -> bool:
                 continue  # уже есть — пропускаем (идемпотентность)
             if rule["op"] == "insert":
                 cmd = ["iptables", "-I", "INPUT", str(rule["pos"])] + rule["spec"]
-            else:  # append
-                cmd = ["iptables", "-A", "INPUT"] + rule["spec"]
+            else:  # append-правила — ПЕРЕД ufw-цепочками (см. _pk_input_tail_pos)
+                tail_pos = _pk_input_tail_pos("iptables")
+                if tail_pos > 0:
+                    cmd = ["iptables", "-I", "INPUT", str(tail_pos)] + rule["spec"]
+                else:
+                    cmd = ["iptables", "-A", "INPUT"] + rule["spec"]
             r = _run(cmd, capture=True)
             if r.returncode != 0:
                 _err(f"iptables rule failed ({_cmd_str(cmd)}): "
@@ -748,8 +783,12 @@ def _pk_install(state: dict) -> bool:
                 continue
             if rule["op"] == "insert":
                 cmd = ["ip6tables", "-I", "INPUT", str(rule["pos"])] + rule["spec"]
-            else:  # append
-                cmd = ["ip6tables", "-A", "INPUT"] + rule["spec"]
+            else:  # append-правила — ПЕРЕД ufw-цепочками (см. _pk_input_tail_pos)
+                tail_pos = _pk_input_tail_pos("ip6tables")
+                if tail_pos > 0:
+                    cmd = ["ip6tables", "-I", "INPUT", str(tail_pos)] + rule["spec"]
+                else:
+                    cmd = ["ip6tables", "-A", "INPUT"] + rule["spec"]
             r = _run(cmd, capture=True)
             if r.returncode != 0:
                 _err(f"ip6tables rule failed ({_cmd_str(cmd)}): "
