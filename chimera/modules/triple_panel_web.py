@@ -268,10 +268,29 @@ def _panel_user_row(user: dict, naive_users: list, mieru_users: list,
     username = (user.get("name") or email.split("@")[0]) if email else ""
     prefix = email.split("@")[0] if email else ""
 
+    # 08.12.2026 («фантомы Mieru»): протокол показывается не только при
+    # совпадении username == email-префикс, но и по явной привязке
+    # satellite_bindings (аккаунты, созданные вручную под другими
+    # логинами). Иначе юзер с привязанным аккаунтом старой схемы имён
+    # выглядел «без mieru», а удаление из панели его не трогало.
+    naive_logins = {u.get("username") for u in naive_users}
+    mieru_logins = {u.get("username") for u in mieru_users}
+    bound = {}
+    uuid_str = user.get("uuid", "") or ""
+    if uuid_str:
+        try:
+            from chimera.modules.satellite_bindings import find_login
+            bound = {"naive": find_login(uuid_str, "naive"),
+                     "mieru": find_login(uuid_str, "mieru")}
+        except Exception:
+            bound = {}
+
     protocols = []
-    if any(u.get("username") == prefix for u in naive_users):
+    if prefix in naive_logins or (bound.get("naive") in naive_logins
+                                  and bound.get("naive")):
         protocols.append("naive")
-    if any(u.get("username") == prefix for u in mieru_users):
+    if prefix in mieru_logins or (bound.get("mieru") in mieru_logins
+                                  and bound.get("mieru")):
         protocols.append("mieru")
 
     expiry = _NO_EXPIRY
