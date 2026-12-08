@@ -14,6 +14,8 @@ DPI-детектор — анализ error.log Xray на паттерны ак�
 """
 from __future__ import annotations
 
+import fnmatch
+import ipaddress
 import json
 import os
 import re
@@ -353,6 +355,38 @@ def _pinned_node_check_and_fallback() -> bool:
     return True
 
 
+def _dpi_ip_in(ip: str, entries) -> bool:
+    """Проверяет IP по whitelist-записям: точный IP, CIDR ("203.0.113.0/24")
+    или wildcard ("198.51.100.*").
+
+    Баг (07.12.2026): whitelist сравнивался как точная строка
+    (ip in whitelist), поэтому записи с маской/звёздочкой не защищали
+    клиентов — детектор банил реальные устройства как DPI-зонды.
+    """
+    if not ip or not entries:
+        return False
+    for entry in entries:
+        try:
+            pat = str(entry).strip()
+        except Exception:
+            continue
+        if not pat:
+            continue
+        if pat == ip:
+            return True
+        if "*" in pat:
+            if fnmatch.fnmatchcase(ip, pat):
+                return True
+            continue
+        if "/" in pat:
+            try:
+                if ipaddress.ip_address(ip) in ipaddress.ip_network(pat, strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _dpi_run_once() -> int:
     """
     Сканирует error.log за последние N минут.
@@ -409,7 +443,7 @@ def _dpi_run_once() -> int:
         if not ip_m:
             continue
         ip = ip_m.group(1)
-        if ip in whitelist:
+        if _dpi_ip_in(ip, whitelist):
             continue
 
         for pattern, desc, weight in _DPI_PATTERNS:
@@ -449,6 +483,8 @@ def _dpi_run_once() -> int:
 
         # Счётчик попыток подключения из access.log per-IP (для порогового анализа)
         ip_acc_hits: dict[str, int] = {}
+        # Счётчик АВТОРИЗОВАННЫХ сессий (email:) — реальные клиенты
+        ip_auth_hits: dict[str, int] = {}
 
         pat_acc_ip = re.compile(r'accepted\s+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})')
 
@@ -472,12 +508,16 @@ def _dpi_run_once() -> int:
             if not ip_m:
                 continue
             ip = ip_m.group(1)
-            if ip in whitelist:
+            if _dpi_ip_in(ip, whitelist):
                 continue
 
+            lline = line.lower()
             # Подсчёт accepted-хитов per-IP
-            if "accepted" in line.lower():
+            if "accepted" in lline:
                 ip_acc_hits[ip] = ip_acc_hits.get(ip, 0) + 1
+                # Авторизованная сессия (email:) — реальный клиент, не зонд
+                if "email:" in lline:
+                    ip_auth_hits[ip] = ip_auth_hits.get(ip, 0) + 1
 
             # Проверка структурных паттернов зондирования
             for pat, desc, weight in _ACC_PATTERNS:
@@ -490,7 +530,13 @@ def _dpi_run_once() -> int:
 
         # Бонусный вес за флудовые попытки: >20 accepted с одного IP за окно
         for ip, hits in ip_acc_hits.items():
-            if ip in whitelist:
+            if _dpi_ip_in(ip, whitelist):
+                continue
+            # Реальный клиент (есть авторизованные сессии с email) не может
+            # быть флуд-зондом: Xray штатно открывает десятки соединений
+            # (браузер, CDN, keep-alive). Инцидент 07.12.2026: этот бонус
+            # банил активных пользователей — score=6 ровно на пороге.
+            if ip_auth_hits.get(ip, 0) > 0:
                 continue
             if hits > 20:
                 bonus = min((hits - 20) // 5, 6)  # +1 за каждые 5 лишних, max +6
@@ -513,6 +559,16 @@ def _dpi_run_once() -> int:
             continue
         if ip in already_banned:
             continue
+        # Не баним IP из ipset клиентского whitelist (user_ip_whitelist.py):
+        # это гарантированно авторизованные устройства (инцидент 07.12.2026).
+        try:
+            _wl_test = _run(["ipset", "test", "clients_wl_v4", ip],
+                            capture=True, check=False, quiet=True)
+            if (getattr(_wl_test, "returncode", 1) == 0
+                    and ip in str(getattr(_wl_test, "stdout", "") or "")):
+                continue
+        except Exception:
+            pass
 
         reasons_str = ", ".join(ip_reasons.get(ip, ["DPI probe"]))
         ban_ts = datetime.now().isoformat()
