@@ -247,10 +247,15 @@ def _smart_recover(exc: FileNotFoundError) -> bool:
     # Эвристика: если missing_cmd не входит в _CMD_TO_PKG (справочник известных
     # системных команд) И имеет расширение, не характерное для исполняемых
     # файлов — считаем это файловой ошибкой, а не отсутствием пакета.
+    # .sh — расширение живого инцидента 08.12.2026: pathlib.write_text
+    # /etc/mieru-cascade/routing.sh в несуществующий каталог → «КОМАНДА НЕ
+    # НАЙДЕНА: routing.sh» + совет apt-get install. Все .sh проекта
+    # запускаются через bash <script> (exec-аргумент — bash, не путь), так
+    # что FileNotFoundError с .sh-именем бывает только от файловых операций.
     _FILE_EXT_HINTS = (
         ".toml", ".json", ".txt", ".service", ".crt", ".key",
         ".yaml", ".yml", ".pem", ".conf", ".cfg", ".ini", ".env",
-        ".sock", ".socket", ".log", ".db", ".sqlite",
+        ".sock", ".socket", ".log", ".db", ".sqlite", ".sh",
     )
     _looks_like_file = (
         missing_cmd
