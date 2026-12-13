@@ -702,8 +702,16 @@ def _diag_check_config_structure(counters: list) -> tuple:
     # --- Читаем split_tunnel из state.json + split_tunnel_custom.json ---
     # Статус split tunneling может расходиться: state.json обновляется только при
     # полной установке (п.1), а split_tunnel_custom.json — при каждом изменении в меню [S].
-    # Считаем split tunneling включённым, если хотя бы один из файлов говорит «включено».
+    # FIX (кейс «Геоправил нет», 13.12.2026): семантика «включён» —
+    # custom-авторитетно (custom.json = live-значение меню [S]; state.json =
+    # снапшот установки, фолбэк при отсутствии/битом custom). Раньше было
+    # «state ИЛИ custom»: после ВЫКЛЮЧЕНИЯ split в меню custom.enabled=False,
+    # но state.json навсегда оставался True (пишется только при установке) —
+    # диагностика ложно ругалась «Геоправил нет» на осознанно выключенный
+    # split. Теперь семантика ЕДИНА с _load_state_into_globals и
+    # _apply_split_tunnel_config_from_state.
     split_tunnel_enabled = False
+    _split_have_custom = False
     try:
         if STATE_FILE.exists():
             _st = json.loads(STATE_FILE.read_text())
@@ -713,14 +721,14 @@ def _diag_check_config_structure(counters: list) -> tuple:
             install_mode = "A"
     except Exception:
         install_mode = "A"
-    # Также проверяем split_tunnel_custom.json — он обновляется меню [S]
+    # split_tunnel_custom.json — live-истина (обновляется меню [S])
     try:
         if SPLIT_TUNNEL_CUSTOM_FILE.exists():
             _custom = json.loads(SPLIT_TUNNEL_CUSTOM_FILE.read_text())
-            if _custom.get("enabled", False):
-                split_tunnel_enabled = True
+            split_tunnel_enabled = _custom.get("enabled", False)
+            _split_have_custom = True
     except Exception:
-        pass
+        pass  # битый custom → остаётся значение из state.json
 
     has_geo_rules = False
     has_direct    = False

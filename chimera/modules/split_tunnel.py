@@ -185,6 +185,190 @@ def strip_geo_rules(config: dict) -> bool:
     return changed
 
 
+def restore_split_tunnel_geo_if_needed(silent: bool = False) -> bool:
+    """Восстанавливает гео-правила split tunneling в config.json, если
+    split включён (state/custom), а гео-правил (geosite:/geoip:) в routing
+    нет. Компаньон strip_geo_rules: strip вырезает правила как аварийный
+    failsafe (мёртвый Xray хуже деградировавшего), restore — возвращает их
+    обратно, когда условия позволяют.
+
+    ВЫЗЫВАЕТСЯ ИЗ:
+      - _core._rebuild_and_restart_xray (restore-семья: пользователи →
+        RIPE → AS-direct → GEO → YouTube → …) — закрывает класс «генератор
+        в свежем процессе не знал про включённый split tunnel»;
+      - geo_guard (крон-страж «Диагностика → GG», fix_mode=patch) — ловит
+        пропажу гео-правил из ЛЮБОГО источника (geo-self-heal strip,
+        чужие скрипты, ручные правки).
+
+    БЕЗОПАСНОСТЬ:
+      • сначала выставляет SPLIT_TUNNEL_ENABLED/extras из state/custom —
+        не полагается на глобали вызывающего процесса;
+      • требует живые geo-файлы (_geo_files_available + MIN_SIZES) —
+        правила без файлов = мёртвый xray (exit 23);
+      • валидирует конфиг `xray run -test` на ВРЕМЕННОМ файле ДО записи:
+        живой config.json не может быть сломан restore'ом (провал теста →
+        откат, warn, False);
+      • НЕ рестартит xray — рестарт делает вызывающий (как у
+        _ru_subnets_restore_if_needed).
+
+    Возвращает True если гео-правила вставлены хотя бы в один конфиг.
+    """
+    import tempfile
+    import subprocess
+    core = _core_module()
+    CONFIG_DIR              = core.CONFIG_DIR
+    STATE_FILE              = core.STATE_FILE
+    SPLIT_TUNNEL_CUSTOM_FILE = core.SPLIT_TUNNEL_CUSTOM_FILE
+    XRAY_BIN                = getattr(core, "XRAY_BIN", Path("/usr/local/bin/xray"))
+    AWG_EXIT_ENABLED        = getattr(core, "AWG_EXIT_ENABLED", False)
+    _set_config_owner       = core._set_config_owner
+    info = (lambda m: None) if silent else core.info
+    warn = (lambda m: None) if silent else core.warn
+
+    # ── 1. Должен ли split tunneling быть включён (custom = live-истина) ──
+    _enabled, _src = False, "none"
+    if SPLIT_TUNNEL_CUSTOM_FILE.exists():
+        try:
+            _custom = json.loads(SPLIT_TUNNEL_CUSTOM_FILE.read_text())
+            _enabled, _src = bool(_custom.get("enabled", False)), "custom"
+            _extra_d = list(_custom.get("extra_domains", []) or [])
+            _extra_i = list(_custom.get("extra_ips", []) or [])
+        except Exception:
+            _custom = None
+    if _src == "none":
+        try:
+            if STATE_FILE.exists():
+                _st = json.loads(STATE_FILE.read_text())
+                _enabled, _src = bool(_st.get("split_tunnel", False)), "state"
+                _extra_d = list(_st.get("split_extra_domains", []) or [])
+                _extra_i = list(_st.get("split_extra_ips", []) or [])
+        except Exception:
+            pass
+    if not _enabled:
+        return False  # split выключен осознанно — гео-правил быть не должно
+
+    # ── 2. Geo-файлы обязаны быть живыми (иначе правила уронят xray) ──────
+    if not _geo_files_available(auto_copy=True):
+        warn("Geo-restore: geo-файлы не найдены — восстановление пропущено "
+             "(обновите: Настройки сети → 1 → 6)")
+        return False
+    try:
+        from chimera.modules.geo_mirrors import MIN_SIZES as _MIN_SIZES
+        if (Path(core.GEOSITE_DAT).stat().st_size < _MIN_SIZES["geosite.dat"]
+                or Path(core.GEOIP_DAT).stat().st_size < _MIN_SIZES["geoip.dat"]):
+            warn("Geo-restore: geo-файлы слишком малы (усечённая копия?) — "
+                 "восстановление пропущено")
+            return False
+    except Exception:
+        pass  # пороги недоступны — решение по _geo_files_available выше
+
+    # ── 3. Выставляем глобали ядра (fresh-процесс: были False) ────────────
+    setattr(core, "SPLIT_TUNNEL_ENABLED", True)
+    try:
+        core.SPLIT_TUNNEL_EXTRA_DOMAINS[:] = _extra_d
+        core.SPLIT_TUNNEL_EXTRA_IPS[:] = _extra_i
+    except Exception:
+        setattr(core, "SPLIT_TUNNEL_EXTRA_DOMAINS", _extra_d)
+        setattr(core, "SPLIT_TUNNEL_EXTRA_IPS", _extra_i)
+
+    written: set = set()
+    ok = False
+    for cfg_path in (CONFIG_DIR / "config.json",
+                     Path("/usr/local/etc/xray/config.json")):
+        if not cfg_path.exists():
+            continue
+        try:
+            real = str(cfg_path.resolve())
+        except Exception:
+            real = str(cfg_path)
+        if real in written:
+            continue
+        written.add(real)
+        try:
+            cfg     = json.loads(cfg_path.read_text())
+            routing = cfg.setdefault("routing", {})
+            rules   = routing.setdefault("rules", [])
+            outbounds = cfg.setdefault("outbounds", [])
+
+            # Уже есть гео-правила → идемпотентность. Детектор — ТОЛЬКО
+            # geosite:/geoip: в routing.rules (geoDataBasePath не в счёт:
+            # он остаётся в конфиге и после strip_geo_rules-фолбэка, когда
+            # самих правил уже нет — и не должен блокировать восстановление).
+            def _has_geo_ref(o):
+                if isinstance(o, str):
+                    return o.startswith("geosite:") or o.startswith("geoip:")
+                if isinstance(o, list):
+                    return any(_has_geo_ref(x) for x in o)
+                return False
+            if any(isinstance(r, dict) and (_has_geo_ref(r.get("domain"))
+                                            or _has_geo_ref(r.get("ip")))
+                   for r in rules):
+                continue  # уже на месте (генератор успел) — тихий no-op
+
+            # Теги как в generate_xray_config_chain_entry_multi:
+            # AWG: РФ → direct-local (без fwmark), остальное → direct (awg0);
+            # классика: РФ → direct, остальное → chain-balancer/chain-exit-1.
+            balancers = bool(routing.get("balancers"))
+            if AWG_EXIT_ENABLED:
+                direct_t = "direct-local"
+                proxy_t  = "direct"
+                if not any(ob.get("tag") == "direct-local" for ob in outbounds):
+                    from chimera.modules.domain_strategy import make_freedom_outbound
+                    outbounds.insert(0, make_freedom_outbound("direct-local", "UseIPv4"))
+                    info("Geo-restore: добавлен outbound direct-local (AWG)")
+            else:
+                direct_t = "direct"
+                _svc = {"direct", "direct-local", "BLOCK", "block",
+                        "xray-stats-api", "blackhole"}
+                proxy_t = "chain-balancer" if balancers else next(
+                    (ob.get("tag") for ob in outbounds
+                     if ob.get("tag") and ob.get("tag") not in _svc), "direct")
+                if not any(ob.get("tag") == "direct" for ob in outbounds):
+                    outbounds.append({"protocol": "freedom", "tag": "direct"})
+
+            st_rules = build_split_tunnel_routing_rules(
+                proxy_tag=proxy_t, direct_tag=direct_t)
+            if not st_rules:
+                warn("Geo-restore: генератор не вернул правил (geo-файлы?)")
+                continue
+
+            # Валидация кандидата на ВРЕМЕННОМ файле — живой конфиг неприкосновенен
+            cfg_test = json.loads(json.dumps(cfg))
+            cfg_test["routing"]["rules"] = st_rules + cfg_test["routing"]["rules"]
+            cfg_test["routing"]["geoDataBasePath"] = str(CONFIG_DIR)
+            _tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".json", delete=False,
+                        prefix="geo-restore-") as _tf:
+                    _tf.write(json.dumps(cfg_test, indent=2, ensure_ascii=False))
+                    _tmp = _tf.name
+                r = subprocess.run(
+                    [str(XRAY_BIN), "run", "-test", "-config", _tmp],
+                    capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    warn(f"Geo-restore: xray -test провалился на кандидате — "
+                         f"живой конфиг НЕ тронут ({(r.stderr or '')[-200:]})")
+                    continue
+            finally:
+                if _tmp:
+                    try:
+                        os.unlink(_tmp)
+                    except OSError:
+                        pass
+
+            routing["rules"] = st_rules + rules
+            routing["geoDataBasePath"] = str(CONFIG_DIR)
+            cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+            _set_config_owner(cfg_path)
+            info(f"Geo-restore: {len(st_rules)} гео-правил восстановлено в "
+                 f"{cfg_path} (src={_src}, direct={direct_t}, proxy={proxy_t})")
+            ok = True
+        except Exception as e:
+            warn(f"Geo-restore: ошибка патча {cfg_path}: {e}")
+    return ok
+
+
 def _geo_files_available(auto_copy: bool = True) -> bool:
     """Проверяет наличие geosite.dat и geoip.dat в директориях где Xray
     их ищет. Возвращает True если оба файла найдены.

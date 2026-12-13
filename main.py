@@ -318,6 +318,22 @@ if "--pinned-fallback-check" in sys.argv:
         print("[PINNED-FALLBACK] Нода заменена — см. /var/log/xray-auto-fallback.log")
     sys.exit(0)
 
+# --- Geo Guard: авто-страж гео-правил split tunneling (кейс 13.12.2026) ---
+# --geo-guard            — TUI-меню (Диагностика → GG)
+# --geo-guard-check      — сверка (cron/ручной)
+# --geo-guard-fix        — сверка + авто-восстановление [--dry-run]
+# --geo-guard-status     — разовый отчёт без журнала/TG
+# --geo-guard-install    — поставить cron-расписание
+# --geo-guard-uninstall  — снять расписание
+if any(a in sys.argv for a in ("--geo-guard", "--geo-guard-check",
+                               "--geo-guard-fix", "--geo-guard-status",
+                               "--geo-guard-install", "--geo-guard-uninstall")):
+    if os.geteuid() != 0:
+        print("ERROR: требуются права root", file=sys.stderr)
+        sys.exit(1)
+    from chimera.modules.geo_guard import cli_main as _gg_cli_main
+    sys.exit(_gg_cli_main(sys.argv[1:]))
+
 # --- Быстрый статус без меню ---
 if "--status" in sys.argv:
     _init_pkg_mgr()

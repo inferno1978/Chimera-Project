@@ -3096,6 +3096,23 @@ def _rebuild_and_restart_xray(ok_msg: str = "Xray активен") -> None:
     # Восстанавливаем AS-direct правила (if any)
     _as_direct_restore_if_needed(silent=False)
 
+    # Восстанавливаем гео-правила split tunneling (кейс «Геоправил нет»,
+    # 13.12.2026): generate_* пишет routing с нуля; в свежем процессе
+    # (smart-balancer cron */15, pinned-fallback, relay-failover) глобаль
+    # SPLIT_TUNNEL_ENABLED была False — гео-правила молча пропадали, а
+    # state.json продолжал говорить «включено» → [ERR] «Геоправил нет» в
+    # диагностике 4→8. Тот же restore-паттерн, что у пользователей/
+    # RIPE/AS-direct/YouTube. Патчит конфиг, НЕ рестартит — финальный
+    # рестарт ниже по flow.
+    try:
+        from chimera.modules.split_tunnel import restore_split_tunnel_geo_if_needed
+        if restore_split_tunnel_geo_if_needed(silent=False):
+            info("Гео-правила split tunneling восстановлены после пересборки")
+    except ImportError:
+        pass
+    except Exception as _geo_e:
+        warn(f"Geo-restore: {_geo_e}")
+
     # Восстанавливаем YouTube→RU правило если оно было включено
     # (state["youtube_via_ru"] = True). generate_* перезаписывает routing
     # целиком — без restore пользователь потерял бы переключатель после
@@ -9267,6 +9284,7 @@ def _menu_diagnostics() -> None:
         _box_item("ST", f"🧟 CPU Steal-монитор  {DIM}(оверселл: замер + дневной отчёт в TG){NC}")
         _box_item("BW", f"📊 Bandwidth-монитор  {DIM}(обрез канала: замер + алерты в TG){NC}")
         _box_item("SD", f"🩺 System Doctor  {DIM}(гигиена ОС: journald/логи/rc.local/netplan + авто-фиксы){NC}")
+        _box_item("GG", f"🛡 Geo Guard  {DIM}(страж гео-правил split tunneling + авто-восстановление){NC}")
         _box_sep()
         _box_item("M", f"🗺️   Матрица exit-нод / туннель{_matrix_note}")
         _box_item("B", f"🔌 Проверка порта снаружи  {DIM}(заблокирован ли провайдером){NC}")
@@ -9328,6 +9346,16 @@ def _menu_diagnostics() -> None:
             do_bandwidth_monitor_menu()
         elif ch.lower() == "sd":
             do_system_doctor_menu()
+        elif ch.lower() == "gg":
+            # Geo Guard (Диагностика → GG): авто-страж гео-правил split
+            # tunneling. Паттерн v6_adaptive — ленивый импорт в диспетчере,
+            # монолит ничего не знает о модуле до первого вызова.
+            try:
+                from chimera.modules.geo_guard import do_geo_guard_menu
+                do_geo_guard_menu()
+            except ImportError as e:
+                warn(f"Модуль geo_guard не найден: {e}")
+                time.sleep(2)
         elif ch.lower() == "s":
             print()
             print(f"{BOLD}Статус сервисов:{NC}")
@@ -10205,6 +10233,10 @@ def _load_state_into_globals() -> None:
     global CHAIN_EXIT_HOST, CHAIN_EXIT_PORT, CHAIN_EXIT_UUID
     global CHAIN_EXIT_PUBKEY, CHAIN_EXIT_SHORTID, CHAIN_EXIT_SNI, CHAIN_EXIT_FP
     global CHAIN_NODES
+    # FIX (кейс «Геоправил нет», 13.12.2026): split_tunnel не входил в
+    # globals-декларацию — значение, прочитанное ниже, назначалось в
+    # ЛОКАЛЬНУЮ переменную и терялось на выходе из функции.
+    global SPLIT_TUNNEL_ENABLED, SPLIT_TUNNEL_EXTRA_DOMAINS, SPLIT_TUNNEL_EXTRA_IPS
     if not STATE_FILE.exists():
         return
     try:
@@ -10344,6 +10376,32 @@ def _load_state_into_globals() -> None:
         AWG_ACTIVE_NODE_INDEX = state.get("awg_active_node_index", 0)
         _AWG_SSH_CLIENT_IP    = state.get("awg_ssh_client_ip",     "")
         # === END FIX 1 ===
+        # FIX (кейс «Геоправил нет», 13.12.2026): restore split tunnel в
+        # глобали. Раньше SPLIT_TUNNEL_ENABLED НЕ загружался здесь — в любом
+        # СВЕЖЕМ (неинтерактивном) процессе (smart-balancer cron */15,
+        # pinned-fallback, relay-failover, exit-watcher) глобаль оставалась
+        # False → _rebuild_and_restart_xray() → generate_* писал routing БЕЗ
+        # гео-правил, state.json продолжал говорить «включено» → диагностика
+        # 4→8: «[ERR] Geo-правил нет — split tunneling включён в state, но
+        # правила отсутствуют в конфиге» (лечилось только руками: Сеть→1→6→7).
+        # Семантика ЕДИНА с _apply_split_tunnel_config_from_state и
+        # diagnostics.py (фикс-компаньон): custom.json — live-истина (меню [S]
+        # пишет его при каждом изменении), state.json — снапшот установки
+        # (фолбэк, когда custom отсутствует/битый).
+        _split_loaded = False
+        if SPLIT_TUNNEL_CUSTOM_FILE.exists():
+            try:
+                _st_custom = json.loads(SPLIT_TUNNEL_CUSTOM_FILE.read_text())
+                SPLIT_TUNNEL_ENABLED = bool(_st_custom.get("enabled", False))
+                SPLIT_TUNNEL_EXTRA_DOMAINS[:] = list(_st_custom.get("extra_domains", []) or [])
+                SPLIT_TUNNEL_EXTRA_IPS[:]     = list(_st_custom.get("extra_ips", []) or [])
+                _split_loaded = True
+            except Exception:
+                pass  # битый custom — фолбэк на state-снапшот ниже
+        if not _split_loaded:
+            SPLIT_TUNNEL_ENABLED = bool(state.get("split_tunnel", False))
+            SPLIT_TUNNEL_EXTRA_DOMAINS[:] = list(state.get("split_extra_domains", []) or [])
+            SPLIT_TUNNEL_EXTRA_IPS[:]     = list(state.get("split_extra_ips", []) or [])
     except Exception:
         pass
 
