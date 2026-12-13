@@ -366,6 +366,43 @@ class TestDegradedReasons(unittest.TestCase):
         self.assertEqual(results[0]["reason"], "")
         self.assertEqual(sent, [])     # статуса не менялся — TG нет
 
+    def test_slow_dns_onset_sends_warning(self):
+        # кейс 13.12.2026 (EE): UP→UP, зонд 6500мс при RTT ~60мс —
+        # медленный DNS на exit: жёлтый TG, slow=True в state/results/лог
+        results, sent = self._run_check(
+            {"ok": True, "ms": 6500.0, "infra": False, "reason": "нода жива"},
+            {"nl.example.com:443": {"up": True, "last_check": 1.0}})
+        self.assertTrue(results[0]["up"])
+        self.assertTrue(results[0]["slow"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("медленный DNS", sent[0])
+        self.assertIn("деградирована", sent[0])
+        st = json.loads(self._nhm.HEALTH_STATE.read_text())
+        self.assertTrue(st["nl.example.com:443"]["slow"])
+        log = self._nhm.HEALTH_LOG.read_text()
+        self.assertIn("[SLOW-DNS]", log)
+
+    def test_slow_dns_resolve_notifies(self):
+        # slow→fast при живом статусе: TG о нормализации DNS, slow=False
+        results, sent = self._run_check(
+            {"ok": True, "ms": 250.0, "infra": False, "reason": "нода жива"},
+            {"nl.example.com:443": {"up": True, "last_check": 1.0,
+                                    "slow": True}})
+        self.assertTrue(results[0]["up"])
+        self.assertFalse(results[0]["slow"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("нормализовался", sent[0])
+        st = json.loads(self._nhm.HEALTH_STATE.read_text())
+        self.assertFalse(st["nl.example.com:443"]["slow"])
+
+    def test_fast_node_no_slow_flag(self):
+        # обычный ап (250мс при RTT 60) — slow не ставится, TG нет
+        results, sent = self._run_check(
+            {"ok": True, "ms": 250.0, "infra": False, "reason": "нода жива"},
+            {"nl.example.com:443": {"up": True, "last_check": 1.0}})
+        self.assertFalse(results[0]["slow"])
+        self.assertEqual(sent, [])
+
     def test_is_degraded_reason_helper(self):
         nhm = self._nhm
         self.assertTrue(nhm._is_degraded_reason("DNS на exit"))

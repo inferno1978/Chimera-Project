@@ -14,6 +14,15 @@ UseIPv4. Когда хостер починит маршрутизацию, но
 на UseIPv6v4 — без ручного меню (запрос владельца 03.11: «не хочется
 руками клацать»).
 
+КЕЙС-2 (07-13.12.2026, выходная нода vds9903): полу-живой v6 хостера — ICMP
+до anycast ОТВЕЧАЕТ, реальный egress флапает; watcher перевёл ноду на
+UseIPv6v4, а у ноды AdGuardHome с aaaa_disabled (анти-DNS-leak) — xray на
+каждый домен получал «empty response» по AAAA и падал в фолбэк-цепочку
+dns.servers с мёртвым портом 127.0.0.1:11849 (4-с таймаут) → 6 дней по
+6.5-7.5с на каждый full-path зонд при RTT 28мс. Итог — гейты живости
+(_probe_v6_egress: TCP-egress + AAAA-резолв) и streak-гистерезис подъёма
+на UseIPv6v4 (SWITCH_STREAK живых проб подряд; спад на UseIPv4 — сразу).
+
 КОНТРАКТ:
   • Действует ТОЛЬКО при state.json["strategy"] ∈ {"", "auto"} — пустое
     значение = «адаптивно по живому v6» (родная семантика
@@ -79,6 +88,9 @@ BACKUP_KEEP      = 5           # config.json.v6adapt-*.bak рядом с кон�
 AUTO_VALUES      = ("", "auto")   # state["strategy"]: адаптивные значения
 PROBE_TARGETS    = ("2001:4860:4860::8888", "2606:4700:4700::1111")
 EVENT_SWITCH     = "v6_strategy_switch"
+STREAK_FILE      = Path("/var/lib/xray-installer/v6_adaptive_streak.json")
+SWITCH_STREAK    = 3           # подъём на UseIPv6v4: живых проб подряд (30 мин при 10-мин cron)
+AAAA_PROBE_HOST  = "cloudflare.com"   # dual-stack хост для AAAA-гейта
 
 
 # ── Мелкие хелперы ───────────────────────────────────────────────────────────
@@ -161,6 +173,47 @@ def _probe_v6(runner: Optional[Any] = None) -> tuple[bool, str]:
         if r is not None and getattr(r, "returncode", 1) == 0:
             return True, f"жив (ответ от {t})"
     return False, "egress мёртв (обе пробы loss)"
+
+
+def _probe_v6_egress(alive: bool, detail: str,
+                     runner: Optional[Any] = None) -> tuple[bool, str]:
+    """Гейты живости v6 ПЕРЕД подъёмом ноды на UseIPv6v4 (кейс-2 13.12).
+
+    ICMP до anycast — СЛАБЫЙ сигнал: полу-живой v6 хостера отвечает ping,
+    а реальный TCP наружу не проходит. Плюс AAAA-гейт: узловой DNS
+    (AdGuardHome с aaaa_disabled — анти-DNS-leak) может вообще не отдавать
+    AAAA — тогда UseIPv6v4 не даёт v6-диала, но xray начинает спрашивать
+    AAAA и ловит «empty response» + фолбэк-цепочку dns.servers с
+    4-секундными таймаутами (кейс-2: 6 дней по 6.5-7.5с на резолв).
+    Возвращает скорректированный (alive, detail): гейт срезает «живость»,
+    если TCP-egress или AAAA не ходят."""
+    run = runner or subprocess.run
+    if not alive:
+        return alive, detail
+    # (1) TCP-egress: реальное соединение до 443 по v6 (bash /dev/tcp —
+    # без внешних зависимостей; достаточно любого из PROBE_TARGETS)
+    for t in PROBE_TARGETS:
+        try:
+            r = run(["timeout", "3", "bash", "-c",
+                     f"exec 3<>/dev/tcp/{t}/443"],
+                    capture_output=True, text=True, timeout=6)
+            if getattr(r, "returncode", 1) == 0:
+                break
+        except Exception:
+            pass
+    else:
+        return False, "ICMP ok, но TCP-egress до 443 мёртв"
+    # (2) AAAA-резолв узловым DNS (getent идёт через /etc/resolv.conf —
+    # тот же локальный DNS, что и у xray): пусто → UseIPv6v4 бессмыслен
+    try:
+        r = run(["getent", "ahostsv6", AAAA_PROBE_HOST],
+                capture_output=True, text=True, timeout=8)
+        if not (getattr(r, "stdout", "") or "").strip():
+            return False, ("AAAA не резолвится узловым DNS "
+                           "(aaaa_disabled?) — UseIPv6v4 бессмыслен")
+    except Exception:
+        pass  # getent недоступен — гейт пропущен (ICMP+TCP достаточно)
+    return alive, detail
 
 
 def _xray_test_ok(runner: Optional[Any] = None) -> bool:
@@ -273,8 +326,10 @@ def run_once(apply: bool = True) -> dict:
     Одна итерация наблюдателя (cron / --v6-adaptive-check / enable()).
 
     Возвращает отчёт-словарь: action = no-state | skip-explicit |
-    no-config | bad-config | busy | noop | dry-run | switched |
-    fail-write | rollback-validate | rollback-restart.
+    no-config | bad-config | busy | streak-hold | noop | dry-run |
+    switched | fail-write | rollback-validate | rollback-restart.
+    streak-hold: v6 «жив» < SWITCH_STREAK проб подряд — подъём на
+    UseIPv6v4 отложен (флап-защита, кейс-2 13.12).
     """
     lock_fd = None
     try:
@@ -300,6 +355,26 @@ def run_once(apply: bool = True) -> dict:
             return {"action": "skip-explicit", "strategy": strategy}
 
         alive, detail = _probe_v6()
+        alive, detail = _probe_v6_egress(alive, detail)
+
+        # streak-гистерезис (кейс-2 13.12): полу-живой v6 флапает «жив/
+        # мёртв» от пробы к пробе — одиночный живой замер не повод
+        # переводить ноду на v6-диал. Подъём на UseIPv6v4 — только
+        # SWITCH_STREAK живых проб подряд; спад на UseIPv4 — сразу (v4
+        # работает всегда — безопасное направление без задержки).
+        _streak = _read_json(STREAK_FILE, {})
+        live_streak = int(_streak.get("v6_live_streak", 0) or 0)
+        dead_streak = int(_streak.get("v6_dead_streak", 0) or 0)
+        if alive:
+            live_streak, dead_streak = live_streak + 1, 0
+        else:
+            live_streak, dead_streak = 0, dead_streak + 1
+        _write_text_preserving(
+            STREAK_FILE,
+            json.dumps({"v6_live_streak": live_streak,
+                        "v6_dead_streak": dead_streak,
+                        "alive": alive, "ts": _ts()},
+                       ensure_ascii=False))
 
         from chimera.modules.domain_strategy import (
             apply_domain_strategy_to_config, resolve_outbound_strategy,
@@ -320,6 +395,17 @@ def run_once(apply: bool = True) -> dict:
             return {"action": "bad-config"}
 
         changes = apply_domain_strategy_to_config(config, target)
+        if changes and target == "UseIPv6v4" and live_streak < SWITCH_STREAK:
+            # флап-защита: v6 «жив» меньше SWITCH_STREAK проб подряд —
+            # остаёмся на UseIPv4, поднимем когда v6 стабилен
+            _mark({"action": "streak-hold", "alive": alive, "target": target,
+                   "v6_live_streak": live_streak, "detail": detail,
+                   "ts": _ts()})
+            _log(f"streak-hold: v6 жив {live_streak}/{SWITCH_STREAK} подряд "
+                 f"— остаюсь на UseIPv4 ({detail})")
+            return {"action": "streak-hold", "alive": alive,
+                    "target": target, "v6_live_streak": live_streak,
+                    "detail": detail}
         if not changes:
             _mark({"action": "noop", "alive": alive, "target": target,
                    "detail": detail, "ts": _ts()})

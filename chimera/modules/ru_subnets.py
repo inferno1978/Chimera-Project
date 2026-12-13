@@ -628,7 +628,17 @@ def _ru_subnets_cli_update() -> None:
     if not cidrs:
         log_to_file("ERROR", "Не удалось получить подсети из RIPE NCC")
         sys.exit(1)
+    # [2026-12-13] diff-guard: подсети не изменились -> конфиг xray будет
+    # идентичен текущему -> рестарт не нужен (убирает ежедневный blip).
+    _prev = []
+    try:
+        _prev = _ru_subnets_load_from_file() or []
+    except Exception:
+        _prev = []
     _ru_subnets_save(cidrs)
+    if sorted(_prev) == sorted(cidrs):
+        log_to_file("INFO", f"Подсети RIPE не изменились ({len(cidrs)}) — рестарт xray пропущен")
+        sys.exit(0)
     ok = _ru_subnets_apply_to_xray(cidrs)
     log_to_file("INFO", f"Обновление: {len(cidrs)} подсетей, xray={'OK' if ok else 'FAIL'}")
     sys.exit(0 if ok else 1)

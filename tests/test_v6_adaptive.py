@@ -97,6 +97,7 @@ class _Isolated(unittest.TestCase):
         self.cron_f = self._tmp / "cron.d" / "chimera-v6-adaptive"
         self.script_f = self._tmp / "bin" / "chimera-v6-adaptive.sh"
         self.log_f = self._tmp / "v6a.log"
+        self.streak_f = self._tmp / "streak.json"
         self.tg_f = self._tmp / "telegram.json"
 
         self._patchers = [
@@ -107,6 +108,7 @@ class _Isolated(unittest.TestCase):
             patch.object(v6a, "CRON_FILE", self.cron_f),
             patch.object(v6a, "CRON_SCRIPT", self.script_f),
             patch.object(v6a, "LOG_FILE", self.log_f),
+            patch.object(v6a, "STREAK_FILE", self.streak_f),
             patch.object(v6a, "TG_CFG_FILE", self.tg_f),
         ]
         for p in self._patchers:
@@ -132,6 +134,8 @@ class _Isolated(unittest.TestCase):
         defaults.update(kw)
         with patch.object(v6a, "_probe_v6",
                           return_value=defaults["probe"]), \
+             patch.object(v6a, "_probe_v6_egress",
+                          side_effect=lambda a, d: (a, d)), \
              patch.object(v6a, "_xray_test_ok",
                           return_value=defaults["test_ok"]), \
              patch.object(v6a, "_safe_restart",
@@ -189,6 +193,47 @@ class TestProbeV6(unittest.TestCase):
         alive, detail = v6a._probe_v6(runner=run)
         self.assertFalse(alive)
         self.assertIn("default-маршрут", detail)
+
+
+class TestProbeV6Egress(unittest.TestCase):
+    """_probe_v6_egress (кейс-2 13.12): TCP-гейт и AAAA-гейт срезают
+    «живость» ICMP-пинга полу-живого v6; мёртвому — passthrough."""
+
+    def test_passthrough_when_not_alive(self):
+        alive, detail = v6a._probe_v6_egress(False, "нет глобального")
+        self.assertFalse(alive)
+        self.assertEqual(detail, "нет глобального")
+
+    def test_tcp_dead_overrides_icmp_alive(self):
+        # ICMP «жив» (входной alive=True), но TCP до 443 не проходит:
+        # timeout → rc=1 у обеих целей → гейт срезает живость
+        run = _fake_runner([
+            (("timeout",), _R(1, "")),
+            (("getent",), _R(0, "2606:4700:4700::1111 STREAM")),
+        ])
+        alive, detail = v6a._probe_v6_egress(True, "жив (ответ)", runner=run)
+        self.assertFalse(alive)
+        self.assertIn("TCP-egress", detail)
+
+    def test_aaaa_blocked_overrides_icmp_alive(self):
+        # TCP ходит, но AAAA не резолвится узловым DNS (aaaa_disabled):
+        # UseIPv6v4 бессмыслен — гейт срезает живость (дословно кейс EE)
+        run = _fake_runner([
+            (("timeout",), _R(0, "")),
+            (("getent",), _R(0, "")),
+        ])
+        alive, detail = v6a._probe_v6_egress(True, "жив (ответ)", runner=run)
+        self.assertFalse(alive)
+        self.assertIn("AAAA", detail)
+
+    def test_tcp_and_aaaa_ok_keeps_alive(self):
+        run = _fake_runner([
+            (("timeout",), _R(0, "")),
+            (("getent",), _R(0, "2606:4700:4700::1111 STREAM")),
+        ])
+        alive, detail = v6a._probe_v6_egress(True, "жив (ответ)", runner=run)
+        self.assertTrue(alive)
+        self.assertEqual(detail, "жив (ответ)")
 
 
 # ── 2-4. run_once: контракт и откаты ────────────────────────────────────────
@@ -249,13 +294,79 @@ class TestRunOnce(_Isolated):
 
     def test_switch_up_when_v6_alive(self):
         # КЕЙС хостера: v6 ожил после починки хостера → UseIPv4 → UseIPv6v4
+        # (streak-гистерезис: посев SWITCH_STREAK-1, последняя живая проба
+        # доводит серию до SWITCH_STREAK — иначе действие streak-hold)
         self._set_state({"strategy": ""})
         self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         rep, _ = self._run(probe=(True, "жив"))
         self.assertEqual(rep["action"], "switched")
         self.assertEqual(rep["to"], "UseIPv6v4")
         cfg = json.loads(self.cfg_f.read_text())
         self.assertEqual(cfg["dns"]["queryStrategy"], "UseIPv6v4")
+
+    def test_streak_hold_on_first_alive(self):
+        # кейс-2 13.12: одиночная живая проба НЕ поднимает UseIPv6v4 —
+        # streak-hold, рестарта нет, streak пишется в файл
+        self._set_state({"strategy": ""})
+        self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        rep, m_restart = self._run(probe=(True, "жив"))
+        self.assertEqual(rep["action"], "streak-hold")
+        self.assertEqual(rep["v6_live_streak"], 1)
+        m_restart.assert_not_called()
+        streak = json.loads(self.streak_f.read_text())
+        self.assertEqual(streak["v6_live_streak"], 1)
+        self.mock_tg.assert_not_called()
+
+    def test_streak_reached_switches_up(self):
+        # SWITCH_STREAK-1 живых подряд + очередная живая → switch наверх
+        self._set_state({"strategy": ""})
+        self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
+        rep, _ = self._run(probe=(True, "жив"))
+        self.assertEqual(rep["action"], "switched")
+        self.assertEqual(rep["to"], "UseIPv6v4")
+
+    def test_dead_resets_live_streak(self):
+        # мёртвая проба обнуляет live-streak — флап не копит серию
+        self._set_state({"strategy": ""})
+        self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps({"v6_live_streak": 2}))
+        rep, _ = self._run(probe=(False, "egress мёртв"))
+        self.assertEqual(rep["action"], "noop")   # цель UseIPv4 == конфиг
+        streak = json.loads(self.streak_f.read_text())
+        self.assertEqual(streak["v6_live_streak"], 0)
+        self.assertEqual(streak["v6_dead_streak"], 1)
+
+    def test_fall_to_useipv4_is_immediate(self):
+        # спад на UseIPv4 — БЕЗ гистерезиса (v4 работает всегда):
+        # конфиг на UseIPv6v4 + первая мёртвая проба → сразу switched
+        self._set_state({"strategy": ""})
+        self._set_cfg(_cfg_xray(qs="UseIPv6v4", ds="UseIPv6v4"))
+        rep, m_restart = self._run(probe=(False, "egress мёртв"))
+        self.assertEqual(rep["action"], "switched")
+        self.assertEqual(rep["to"], "UseIPv4")
+        m_restart.assert_called_once()
+
+    def test_egress_gate_blocks_rise(self):
+        # ICMP «жив», но egress-гейт срезает (TCP мёртв) → цель UseIPv4
+        # (конфиг уже UseIPv4 → noop, рестарта нет)
+        self._set_state({"strategy": ""})
+        self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        with patch.object(v6a, "_probe_v6",
+                          return_value=(True, "жив (ответ)")), \
+             patch.object(v6a, "_probe_v6_egress",
+                          return_value=(False, "ICMP ok, но TCP-egress мёртв")), \
+             patch.object(v6a, "_xray_test_ok", return_value=True), \
+             patch.object(v6a, "_safe_restart", return_value=True) as m_r:
+            rep = v6a.run_once(apply=True)
+        self.assertEqual(rep["action"], "noop")
+        m_r.assert_not_called()
+        streak = json.loads(self.streak_f.read_text())
+        self.assertEqual(streak["v6_live_streak"], 0)
+        self.assertEqual(streak["v6_dead_streak"], 1)
 
     def test_auto_value_accepted(self):
         # "auto" в state — тоже адаптив (либеральный приём)
@@ -298,6 +409,8 @@ class TestRunOnce(_Isolated):
         # служебный freedom xray-stats-api не получает domainStrategy
         self._set_state({"strategy": ""})
         self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         self._run(probe=(True, "жив"))
         cfg = json.loads(self.cfg_f.read_text())
         stats = [o for o in cfg["outbounds"]
@@ -308,6 +421,8 @@ class TestRunOnce(_Isolated):
         # xray -test провален → конфиг откачен байт-в-байт, НЕТ рестарта
         self._set_state({"strategy": ""})
         self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         before = self.cfg_f.read_text()
         rep, m_restart = self._run(probe=(True, "жив"), test_ok=False)
         self.assertEqual(rep["action"], "rollback-validate")
@@ -319,6 +434,8 @@ class TestRunOnce(_Isolated):
         # рестарт не удался → текст возвращён + повторный рестарт на старом
         self._set_state({"strategy": ""})
         self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         before = self.cfg_f.read_text()
         rep, m_restart = self._run(probe=(True, "жив"), restart=False)
         self.assertEqual(rep["action"], "rollback-restart")
@@ -330,8 +447,12 @@ class TestRunOnce(_Isolated):
     def test_dry_run_does_not_touch_config(self):
         self._set_state({"strategy": ""})
         self._set_cfg(_cfg_xray(qs="UseIPv4", ds="UseIPv4"))
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         before = self.cfg_f.read_text()
-        with patch.object(v6a, "_probe_v6", return_value=(True, "жив")):
+        with patch.object(v6a, "_probe_v6", return_value=(True, "жив")), \
+             patch.object(v6a, "_probe_v6_egress",
+                          side_effect=lambda a, d: (a, d)):
             rep = v6a.run_once(apply=False)
         self.assertEqual(rep["action"], "dry-run")
         self.assertEqual(rep["target"], "UseIPv6v4")
@@ -345,6 +466,8 @@ class TestRunOnce(_Isolated):
         for i in range(v6a.BACKUP_KEEP + 3):
             (self._tmp / f"config.json.v6adapt-20261103-10000{i}.bak") \
                 .write_text("{}", encoding="utf-8")
+        self.streak_f.write_text(json.dumps(
+            {"v6_live_streak": v6a.SWITCH_STREAK - 1}))
         self._run(probe=(True, "жив"))
         baks = list(self._tmp.glob("config.json.v6adapt-*.bak"))
         self.assertEqual(len(baks), v6a.BACKUP_KEEP)

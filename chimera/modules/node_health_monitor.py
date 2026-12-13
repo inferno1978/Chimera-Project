@@ -36,6 +36,7 @@ CRON_FILE        = Path("/etc/cron.d/xray-node-health")
 CHECK_SCRIPT     = Path("/usr/local/bin/xray-node-health-check.sh")
 DEFAULT_INTERVAL = 5   # минут
 TCP_TIMEOUT      = 5   # секунд
+SLOW_MS          = 2000.0  # мс: full-path зонд выше — slow-DNS-сигнал (норма ≈ 3-4×RTT)
 
 # ── Цвета ─────────────────────────────────────────────────────────────────────
 GREEN  = "\033[32m"
@@ -469,9 +470,21 @@ def check_nodes_once() -> list[dict]:
 
         key    = f"{host}:{port}"
 
+        # slow-DNS-детектор (живой кейс 13.12.2026, выходная нода vds9903):
+        # full-path зонд = туннель + DNS-резолв домена на exit; норма ≈
+        # 3-4×RTT. Нода UP с зондом в секунды (мёртвый dns-server в
+        # dns.servers xray с 4-с таймаутами, aaaa_disabled + UseIPv6v4 и
+        # т.п.) = домены через exit резолвятся секунды: клиентский DNS
+        # деградирован, входной роутер с коротким check_timeout валит
+        # цепь, а UP/DOWN-статус этого НЕ видит (6 дней тихой деградации).
+        slow_dns = bool(up) and ms > SLOW_MS and (
+            rtt is None or ms > 8.0 * rtt)
+
         prev_up      = prev_state.get(key, {}).get("up", None)
         changed      = (prev_up is not None) and (prev_up != up)
         first_seen   = (prev_up is None)
+        prev_slow    = prev_state.get(key, {}).get("slow", False)
+        slow_changed = (prev_up is not None) and (prev_slow != slow_dns)
 
         new_state[key] = {
             "up":          up,
@@ -480,6 +493,7 @@ def check_nodes_once() -> list[dict]:
             "ms":          round(ms, 1),
             "rtt":         rtt,
             "reason":      down_reason,
+            "slow":        slow_dns,
             "host":        host,
             "port":        port,
         }
@@ -487,6 +501,7 @@ def check_nodes_once() -> list[dict]:
         results.append({
             "host": host, "port": port, "sni": sni,
             "up": up, "ms": ms, "rtt": rtt, "changed": changed,
+            "slow": slow_dns,
             "reason": down_reason,
         })
 
@@ -496,7 +511,30 @@ def check_nodes_once() -> list[dict]:
             # причина рядом с вердиктом: DOWN без объяснения выглядит
             # ложью при живом ICMP (кейс №9: узел пинговался руками)
             status_str += f" - {down_reason}"
-        _log(f"[{key}] {status_str}" + (" [CHANGED]" if changed else ""))
+        _log(f"[{key}] {status_str}" + (" [SLOW-DNS]" if slow_dns else "")
+             + (" [CHANGED]" if changed else ""))
+
+        # TG-сигнал о slow-DNS — независимо от UP/DOWN: нода жива, но
+        # домены через неё ходят секундами (кейс EE 07-13.12.2026: 6 дней
+        # тихой деградации, входной роутер ушёл в таймаут-фейловер-шторм,
+        # статус ноды при этом честно «up»). Сигналим по смене slow-флага,
+        # не по статусу — чтобы не дублировать UP/DOWN-уведомления.
+        if slow_changed and up:
+            node_lbl = _node_label(key)
+            _rtt_t = f" / RTT {rtt:.0f} мс" if rtt else ""
+            if slow_dns:
+                msg = (f"📡 <b>[{_server_header()}]</b> Exit-нода деградирована — медленный DNS\n"
+                       f"🟡 <code>{node_lbl}</code> — зонд {ms:.0f} мс{_rtt_t}\n"
+                       f"Жива, но домены через неё резолвятся секундами. Проверьте "
+                       f"dns.servers xray на exit (мёртвый порт / aaaa_disabled).\n"
+                       f"<i>{ts}</i>")
+                _log(f"TG: slow-DNS начался {key} ({ms:.0f}мс)")
+            else:
+                msg = (f"📡 <b>[{_server_header()}]</b> Медленный DNS на exit нормализовался\n"
+                       f"🟢 <code>{node_lbl}</code> — зонд {ms:.0f} мс\n"
+                       f"<i>{ts}</i>")
+                _log(f"TG: slow-DNS нормализовался {key} ({ms:.0f}мс)")
+            _tg_send(msg)
 
         # Telegram уведомление только при изменении статуса (не при первой проверке)
         if changed and not first_seen:

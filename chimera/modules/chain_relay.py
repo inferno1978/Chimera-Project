@@ -835,7 +835,8 @@ def _probe_ladder(socks_port: int, t_domain: int, t_fast: int = 8,
     """Лестница HTTP-проб через socks-цепочку (различает отказы).
 
     P1  http  generate_204 — порт 80 + DNS на exit (с ретраями rc=7,
-          пока xray не поднялся — вместо слепого sleep);
+          пока xray не поднялся — вместо слепого sleep); таймаут капится
+          8-ю сек — медленный DNS на exit не съедает бюджет раунда;
     P2  https generate_204 — порт 443 + DNS (exit может резать 80-й);
           ДВЕ попытки (вторая щедрее по таймауту): медленная цепь
           (живой кейс окт. 2026: ~400 мс RTT) не должна
@@ -855,10 +856,16 @@ def _probe_ladder(socks_port: int, t_domain: int, t_fast: int = 8,
     res = {"delivered": False, "domain_ok": False, "code": "", "ms": None,
            "port80_blocked": False, "ip_only": False}
 
-    # P1: http 204 (порт 80 + DNS), с ожиданием старта socks
+    # P1: http 204 (порт 80 + DNS), с ожиданием старта socks. t_domain
+    # капится 8-ю секундами: доменная проба дольше 8с — патология (медленный/
+    # мёртвый DNS на exit; живой кейс 13.12.2026, выходная нода: каждый зонд
+    # 6.5-7.5с при RTT 28мс, 6 дней), её итог всё равно даст P2 (та же
+    # доменная цепь, 443, две попытки), а 20-секундный P1 съедал весь
+    # бюджет раунда watchdog.
+    t_d = min(t_domain, 8)
     deadline = time.time() + retry_startup
     while True:
-        rc, code, ms = _curl_socks(socks_port, _PROBE_HTTP_204, t_domain)
+        rc, code, ms = _curl_socks(socks_port, _PROBE_HTTP_204, t_d)
         if code and code != "000":
             res.update(delivered=True, domain_ok=True, code=code, ms=ms)
             return res
