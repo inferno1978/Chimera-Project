@@ -177,6 +177,35 @@ class TestTokenPatterns(unittest.TestCase):
         self.assertTrue(any("tg-bot-token" in w for _, w in leaks))
 
 
+class TestInfraIdentifiers(unittest.TestCase):
+    """Идентификаторы инфраструктуры (санитизация 2026-12): VDS-ID
+    хостера (5+ цифр) и домены нод проекта — LEAK; нейтральные
+    маркеры-замены vds99xx (4 цифры) и git-домен сервера — чисто.
+    """
+
+    def test_vds_hoster_id_leak(self):
+        leaks = _scan("кейс vds55555, 2026-09-21")[0]  # leak-guard-sample
+        self.assertTrue(any("vds-id" in w for _, w in leaks))
+
+    def test_vds_neutral_markers_clean(self):
+        for tok in ("vds9901", "vds9902", "vds9903"):
+            leaks, warns = _scan(f"кейс {tok}, 2026-12-08")
+            self.assertEqual((leaks, warns), ([], []), tok)
+
+    def test_node_domains_leak(self):
+        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        self.assertTrue(any("домен ноды" in w for _, w in leaks))
+        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        self.assertTrue(any("домен ноды" in w for _, w in leaks))
+        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        self.assertTrue(any("домен ноды" in w for _, w in leaks))
+
+    def test_git_server_domain_clean(self):
+        leaks, warns = _scan(
+            "git clone https://git.chimeraprodvpn.online/chimera.git")
+        self.assertEqual((leaks, warns), ([], []))
+
+
 class TestSshPassInline(unittest.TestCase):
     """ssh-pass-inline: код-получатели пароля — не LEAK, литерал — LEAK."""
 

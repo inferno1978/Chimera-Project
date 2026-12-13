@@ -69,7 +69,7 @@ def awgs_backup_create(label: str = "") -> Path | None:
              f"Восстановление state: AWG-меню → пункт 9")
     else:
         # FIX 16.11.2026: СТАБ — файл есть, но installed нет при живом
-        # awg0.conf (RMW-писатель поверх потери; живые RU1/RU2 10.11).
+        # awg0.conf (RMW-писатель поверх потери; живые каскады 1/2 10.11).
         # Раньше backup молча упаковывал стаб как настоящий state.
         try:
             from .awg_state import awgs_state_loss_reason

@@ -2219,7 +2219,7 @@ strange Client Hello», конфигом не отключается). mihomo п
 ВЫРЕЗАЕТ MLKEM768 «for the old reality server», а в utls-форке mihomo
 MLKEM768 есть ТОЛЬКО в HelloChrome_Auto (133). Живой тест на флоте
 (2026-09-10): mihomo 1.19.30 `chrome + support-x25519mlkem768: true`
-→ RU1 ✓ / RU2 ✓ / PL (старое ядро) ✓; firefox в любом виде → RU ✗.
+→ каскад-1 ✓ / каскад-2 ✓ / PL (старое ядро) ✓; firefox в любом виде → RU ✗.
 Юзер выбрал рецепт B (остаёмся на свежих ядрах, правим клиентов).
 
 **Сделано (генераторы mihomo-конфигов — рецепт B):**

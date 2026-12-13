@@ -141,7 +141,7 @@ def tg_send(msg: str, token: str = "", chat_id: str = "") -> bool:
 
     Прокси: необязательный ключ "proxy" в telegram.json — curl -x
     (напр. "http://127.0.0.1:25181", локальный mieru-прокси; кейс
-    RU-3 — хостовый инжектор рвёт прямые TG-потоки, 2026-10-08).
+    каскад-3 — хостовый инжектор рвёт прямые TG-потоки, 2026-10-08).
     """
     cfg = tg_load()
     if not token or not chat_id:
@@ -218,7 +218,7 @@ def tg_notify_event(event: str, detail: str = "") -> None:
       <ts>
 
     server_header — «server_name · домен · IP» (node_identity):
-    имя из telegram.json → server_name (напр. «RU1»), домен установки
+    имя из telegram.json → server_name (напр. «каскад-1»), домен установки
     из state.json → domain, IP из telegram.json → server_ip. Части
     опциональны; без них — фолбэк на hostname (обратная
     совместимость со старыми конфигами).
@@ -628,7 +628,7 @@ from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
-# IPv4-first (инцидент 08.10.2026, RU-2): мёртвый IPv6-маршрут убивал
+# IPv4-first (инцидент 08.10.2026, каскад-2): мёртвый IPv6-маршрут убивал
 # urllib-поллинг (Errno 101 Network is unreachable) — urllib, в отличие
 # от curl, не умеет happy-eyeballs. Принудительно предпочитаем A-записи;
 # если их нет — прежний резолв (поведение не меняется).
@@ -708,7 +708,7 @@ def _api_connect(sock_timeout):
 
 # Персистентное keep-alive соединение (фикс 13.10.2026, медленные ответы
 # ботов): urllib открывал новое TCP+CONNECT+TLS на каждый вызов (~230 мс,
-# замер RU-3), при флапе mieru — вис до 30 с на попытку. Keep-alive: ~56 мс.
+# замер каскад-3), при флапе mieru — вис до 30 с на попытку. Keep-alive: ~56 мс.
 _API_CONN = {{"conn": None}}
 
 def api(method, **params):
@@ -1961,7 +1961,7 @@ def _node_label(host, port, aliases):
 def _tcp_ping_ms(host, port, timeout=3.0):
     """TCP-ping (время connect) до host:port — мс, None = недоступна.
     Ровно то, что видит клиент каскада при установке VLESS-соединения.
-    _socket уже с IPv4-first обёрткой (инцидент 08.10.2026, RU-2)."""
+    _socket уже с IPv4-first обёрткой (инцидент 08.10.2026, каскад-2)."""
     try:
         t0 = time.monotonic()
         s = _socket.create_connection((host, int(port) or 443),

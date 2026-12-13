@@ -651,7 +651,7 @@ import http.client
 from pathlib import Path
 from datetime import datetime, timezone
 
-# IPv4-first (инцидент 08.10.2026, RU-2): мёртвый IPv6-маршрут убивал
+# IPv4-first (инцидент 08.10.2026, каскад-2): мёртвый IPv6-маршрут убивал
 # urllib-поллинг (Errno 101 Network is unreachable) — urllib, в отличие
 # от curl, не умеет happy-eyeballs. Принудительно предпочитаем A-записи;
 # если их нет — прежний резолв (поведение не меняется).
@@ -1237,7 +1237,7 @@ def _generate_qr_png(text, out_path):
 # ── Telegram Bot API: персистентное keep-alive соединение ─────────────────────
 # Было (жалоба на медленный /menu, 13.10.2026): urllib + ProxyHandler
 # открывал НОВОЕ TCP-соединение к прокси + CONNECT-туннель + полный
-# TLS-хендшейк на КАЖДЫЙ вызов (замер RU-3: ~230 мс/вызов), а при флапе
+# TLS-хендшейк на КАЖДЫЙ вызов (замер каскад-3: ~230 мс/вызов), а при флапе
 # mieru — вис до 30 с на попытку, 3 попытки подряд. Замер keep-alive: ~56 мс.
 _API_CONN = {{"conn": None}}
 

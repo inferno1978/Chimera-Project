@@ -649,7 +649,7 @@ def awgs_install_dkms() -> bool:
 
                 tmp_path.chmod(0o644)
                 # copy, не replace: /tmp часто tmpfs — rename через
-                # устройства падает EXDEV (кейс EE 27.11.2026:
+                # устройства падает EXDEV (кейс выходной ноды 27.11.2026:
                 # fresh-установка exit без keyring роняла всю DKMS-ветку
                 # в userspace-фолбэк с нерабочим awg-quick)
                 import shutil
@@ -2722,7 +2722,7 @@ def do_manage_awg_standalone() -> None:
             # но панель врала «Не установлен»). Отличаем состояния.
             # FIX 16.11.2026: добавлено состояние СТАБ — файл state есть,
             # JSON валиден, но installed отсутствует при живом awg0.conf
-            # (RMW-писатель поверх потери; живые RU1/RU2 10.11). Раньше
+            # (RMW-писатель поверх потери; живые каскады 1/2 10.11). Раньше
             # такой случай показывал голое «Не установлен» и прятал потерю.
             from .awg_state import awgs_state_loss_reason
             _loss = awgs_state_loss_reason()

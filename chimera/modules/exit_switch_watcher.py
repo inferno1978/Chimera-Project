@@ -585,7 +585,7 @@ def _ew_labels(chain_nodes: list) -> dict:
 
 
 def _ew_server_header() -> str:
-    """Заголовок сервера для шаблонов ({host}): «RU1 · домен · IP»
+    """Заголовок сервера для шаблонов ({host}): «каскад-1 · домен · IP»
     (node_identity.server_header; фолбэк — короткое имя хоста)."""
     try:
         from chimera.modules.node_identity import server_header

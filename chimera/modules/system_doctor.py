@@ -464,7 +464,7 @@ _NETPLAN_SECTION_RE = re.compile(
     r"^\s{2,}(ethernets|bonds|bridges|vlans|wifis|modems|tunnels):\s*$")
 _NETPLAN_IFACE_RE = re.compile(r"^\s{4,}([A-Za-z0-9._-]+):\s*(#.*)?$")
 # ключи ВНУТРИ описания интерфейса, которые парсер не должен принимать
-# за имя интерфейса (кейс RU-2: 'match:' в ens3 дал ложный фантом)
+# за имя интерфейса (кейс каскад-2: 'match:' в ens3 дал ложный фантом)
 _NETPLAN_IFACE_KEYWORDS = {
     "match", "set-name", "wakeonlan", "optional", "mtu", "addresses",
     "routes", "routing-policy", "nameservers", "dhcp4", "dhcp6",

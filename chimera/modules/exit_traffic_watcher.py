@@ -262,7 +262,7 @@ DEFAULTS = {
     "min_gap_min":      10,        # анти-спам: мин. пауза между уведами типа
     "quiet_hours":      {"from": "", "to": ""},   # "" = нет тихих часов
     "chat_id_override": "",        # "" = chat_id из telegram.json
-    "aliases":          {},        # host:port → имя в уведах ("RU1")
+    "aliases":          {},        # host:port → имя в уведах ("каскад-1")
     "include_percent":  True,      # % в дайджесте
     "include_bytes":    True,      # байты в дайджесте
     # Разбор по пользователям (кто через какую ноду; access.log, loglevel=info)
@@ -1588,7 +1588,7 @@ def _tw_awg_source() -> dict | None:
     # awg2..awgN снесены lb_deactivate, игнорируем. Неактивные exit-ы
     # счётчиков не получают вовсе: приписывать им байты awg1 — фантомный
     # «трафик» у физически не подключённых нод (ломает доминирование и
-    # метки last_traffic_ts; живой кейс RU2 — failover, активный de).
+    # метки last_traffic_ts; живой кейс каскад-2 — failover, активный de).
     ifaces: list = []
     for tag, nd in nodes.items():
         iface = ""
@@ -1796,7 +1796,7 @@ def _hostname() -> str:
 
 
 def _tw_server_header() -> str:
-    """Заголовок сервера для шаблонов ({host}): «RU1 · домен · IP»
+    """Заголовок сервера для шаблонов ({host}): «каскад-1 · домен · IP»
     (node_identity.server_header; фолбэк — короткое имя хоста)."""
     try:
         from chimera.modules.node_identity import server_header

@@ -73,12 +73,12 @@ normal ≥ 50% базлайна, degraded ≥ 20%, ниже — critical. Лов
   • port_mbps задаётся в TUI (вопрос при установке + Настройки[6])
     в Mbps или с суффиксом: «1000», «1g», «2.5G», «500m»; 0 = не задан.
 
-Честность пробы (кейс №17, EE 08.11.2026: 6 проб подряд 0.0 Mbps [critical]
+Честность пробы (кейс №17, выходная нода 08.11.2026: 6 проб подряд 0.0 Mbps [critical]
 при живом v4 — curl -4 качал 240 Mbps): три независимых корня, все в
 параллельном пути скачивания:
   • cachefly-WAF стал отдавать без User-Agent 7-байтный HTML «100mb\r\n»
     (content-type: text/html) вместо файла → проба шлёт PROBE_USER_AGENT;
-  • у хостера сломан v6-егресс, а getaddrinfo отдаёт AAAA первыми (на EE —
+  • у хостера сломан v6-егресс, а getaddrinfo отдаёт AAAA первыми (на выходной ноде —
     только их) → http.client виснет на connect; соединение строим сами,
     IPv4 вперёд (_https_connect), TLS/SNI поверх нашего сокета;
   • мусорный ответ (42 байта на 6 потоков) принимался за «рабочий источник»
@@ -208,7 +208,7 @@ PORT_STREAM_MBPS_BIG   = 500.0   # планировочная ёмкость п�
 PORT_STREAM_MBPS_LIGHT = 1000.0  # лёгкой пробы (лёгкая — проверка живости)
 MAX_PARALLEL_STREAMS   = 16      # потолок потоков (как Ookla CLI)
 
-# Честность пробы (кейс EE 08.11.2026: 6 проб подряд 0.0 Mbps при живом v4)
+# Честность пробы (кейс выходной ноды 08.11.2026: 6 проб подряд 0.0 Mbps при живом v4)
 PROBE_USER_AGENT       = "curl/8.5.0"  # cachefly-WAF без UA отдаёт 7-байтный
                                        # HTML «100mb\r\n» вместо файла
 MIN_VALID_PROBE_BYTES  = 1_000_000     # < 1 MB = страница-ошибка CDN, а не
@@ -556,10 +556,10 @@ def _steady_and_peak(events: list, t0: float, duration: float,
 
 
 def _https_connect(host: str, timeout: float) -> HTTPSConnection:
-    """HTTPSConnection с IPv4-приоритетом (кейс EE 08.11.2026).
+    """HTTPSConnection с IPv4-приоритетом (кейс выходной ноды 08.11.2026).
 
     У части хостеров сломан v6-егресс, а getaddrinfo отдаёт AAAA первыми
-    (на EE — вообще только их): потоки python виснут на connect и проба
+    (на выходной ноде — вообще только их): потоки python виснут на connect и проба
     пишет 0.0 Mbps при живом v4. curl такие сети переживает
     happy-eyeballs'ом, http.client — нет. Поэтому соединение строим сами:
     сначала AF_INET, затем UNSPEC-фолбэк; TLS-обёртка http.client поверх

@@ -344,7 +344,7 @@ def awgs_recover_state(apply: bool = False) -> dict:
     # Теперь: читаем ВСЕ слоты awg1..awgN (существующие конфиги),
     # дедуп по endpoint:port (держим низший слот — повторный endpoint
     # бывает после переключения failover-ом awg1 на уже существующий
-    # exit, живой кейс RU2: awg1=de, awg2=de, awg3=nl1), каждому
+    # exit, живой кейс каскад-2: awg1=de, awg2=de, awg3=nl1), каждому
     # восстановленному exit'у — его ФИЗИЧЕСКИЙ слот в lb.slots_snapshot.
     cascade_role = ""
     cascade_exits: list = []

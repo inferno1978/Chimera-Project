@@ -204,7 +204,7 @@ def _fo_node_labels(nodes: list) -> list:
 
 
 def _fo_hdr_prefix() -> str:
-    """Префикс заголовка «[RU1 · домен · IP] » для watchdog-увед
+    """Префикс заголовка «[каскад-1 · домен · IP] » для watchdog-увед
     (node_identity.server_header). Вшивается при генерации: скрипт не
     читает telegram.json в рантайме (токен/chat уже запечены — единый
     стиль генератора). node_identity недоступен → без заголовка
@@ -379,7 +379,7 @@ sys.exit(0 if prev.get('status') == '$STATUS' else 1)
         }}
 
         # Метки нод (вшиты генератором — bash не умеет DNS/алиасы) и
-        # заголовок сервера «[RU1 · домен · IP] » (node_identity; пусто —
+        # заголовок сервера «[каскад-1 · домен · IP] » (node_identity; пусто —
         # уведа без заголовка, прежний вид)
         NODE_LABELS=({_labels_bash})
         HDR_PREFIX={_hdr_prefix_bash}

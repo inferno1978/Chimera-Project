@@ -3839,7 +3839,7 @@ def awg_multinode_watchdog_install() -> None:
         log()   {{ echo "[$(ts)] $*" | tee -a "$LOG"; }}
         flog()  {{ echo "[$(ts)] $*" | tee -a "$FAILOVER_LOG" >> "$LOG"; }}
 
-        # Заголовок сервера «RU1 · домен · IP» (канон node_identity.
+        # Заголовок сервера «каскад-1 · домен · IP» (канон node_identity.
         # server_header): читается из telegram.json/state.json при каждом
         # вызове — как токен/прокси в tg-отправке ниже (стиль v2-скриптов).
         srv_header() {{

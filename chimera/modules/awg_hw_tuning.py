@@ -49,7 +49,7 @@ def awgs_sysctl_set(key: str, value) -> bool:
         # Удаляем старые строки с этим ключом. ВАЖНО: сам writer пишет
         # «key = value» (с пробелами вокруг =), а исторические строки могли
         # быть и в формате «key=value» — матчим оба варианта, иначе в файле
-        # плодятся дубли (поймано на RU-1: rmem_default дважды в файле).
+        # плодятся дубли (поймано на каскад-1: rmem_default дважды в файле).
         _pat = re.compile(rf"^\s*{re.escape(key)}\s*=")
         new_lines = [l for l in existing.splitlines() if not _pat.match(l)]
         new_lines.append(f"{key} = {value}")

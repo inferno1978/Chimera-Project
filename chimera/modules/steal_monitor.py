@@ -29,7 +29,7 @@ TCP-relay (Mieru) терпит. Отчёт классифицирует ноду
   2. send_daily_report()  — дневной отчёт (cron H:M, по умолчанию 23:50):
        • шапка: монитор-нода — канонический заголовок server_header
          («имя · домен · IP», node_identity) + сводка флота с ярлыками
-         нод: «Флот: 🔴 1 (NL) | 🟢 5 (RU-1, RU-2, ...)»;
+         нод: «Флот: 🔴 1 (NL) | 🟢 5 (каскад-1, каскад-2, ...)»;
        • per-node: «NL · node-nl.example.com [203.0.113.40] — КРИТИЧНО —
          есть проблемы» (метка node_label; IP/hostname не дублируются,
          если уже входят в метку), avg/p95/пик, busy, per-core разброс
@@ -130,7 +130,7 @@ DEFAULT_CONFIG: dict = {
     "extra_peers": [],               # [{host,user,port,name}] — свой список
     "peer_filter": [],               # [] = все; имена/хосты для выборки
     "peer_timeout_s": SSH_TIMEOUT,
-    "node_label": "",                # имя локальной ноды в отчётах (напр. "RU-1");
+    "node_label": "",                # имя локальной ноды в отчётах (напр. "каскад-1");
                                      # пусто = hostname (криптичные vm134610 и т.п.)
     "node_ip": "",                   # публичный IP локальной ноды; пусто = автодетект
     "alerts_enabled": True,          # мгновенные алерты при серии ≥ crit_peak
@@ -674,7 +674,7 @@ def _tg_send(msg: str, event: str = "") -> bool:
     "http://127.0.0.1:25181" — локальный mieru-HTTP-прокси). Нужен на
     нодах, откуда api.telegram.org недоступен напрямую даже через
     xray-цепь (хостовый инжектор рвёт потоки к TG-подсетям по conntrack
-    original-dst — кейс RU-3, 2026-10-08): через прокси цель
+    original-dst — кейс каскад-3, 2026-10-08): через прокси цель
     уезжает внутрь CONNECT-запроса и локального TG-потока не возникает.
     Ключ отсутствует → поведение прежнее (напрямую curl).
     """
@@ -814,7 +814,7 @@ def _record_node_sample(node: str, host: str, cur: dict, load1: Optional[float],
 
     ident ("label"/"ip"/"hostname"; label — канон node_identity, волна-4)
     пишется в сэмпл — отчёт показывает ноду как «NL · node-nl.example.com
-    [203.0.113.40]» (peer) или «RU1 · node-ru1.example.com · 203.0.113.10»
+    [203.0.113.40]» (peer) или «каскад-1 · node-ru1.example.com · 203.0.113.10»
     (локальная), а не «local (vm134610)».
     """
     prev = prev_store.get(node)
@@ -1114,7 +1114,7 @@ def _display_title(ident: Optional[dict], node: str, host: str) -> str:
     домен [IP]» для peer) уже несёт адрес — IP/hostname рядом не
     дублируются (паттерн _ident_extra_parts). Простые/старые метки →
     «label · IP · hostname» как раньше: «NL · 203.0.113.30 · vm134610»,
-    «RU-2 · 203.0.113.20». Старые сэмплы без ident → «local (srv45)».
+    «каскад-2 · 203.0.113.20». Старые сэмплы без ident → «local (srv45)».
     """
     ident = ident or {}
     label = str(ident.get("label") or "").strip() or node
@@ -1323,7 +1323,7 @@ def _ticket_block(node: str, host: str, stats: dict, level: str,
 
 
 def _fleet_summary_line(node_data: list) -> str:
-    """«Флот: 🔴 1 (NL) | 🟡 1 (RU-3) | 🟢 5 (RU-1, RU-2, DE, PL, EE)».
+    """«Флот: 🔴 1 (NL) | 🟡 1 (каскад-3) | 🟢 5 (каскад-1, каскад-2, DE, PL, EE)».
 
     Ярлыки problem-нод показываем всегда; для ok-нод — если строка не
     разрастается (иначе только счётчик). Канонические метки (волна-4,

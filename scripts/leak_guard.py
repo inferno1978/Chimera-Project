@@ -11,7 +11,9 @@
 Классы находок:
     LEAK  — публичный IPv4 вне allowlist; токены/ключи/креды
             (glpat-, ghp_, gho_, xox, AKIA, PRIVATE KEY, JWT,
-             Telegram-бот токен, SSH-пароль в конфиг-форме).
+             Telegram-бот токен, SSH-пароль в конфиг-форме;
+             VDS-ID хостера (vds + 5 и более цифр); домены нод
+             проекта).
             Код возврата 1 — коммит/пуш ЗАПРЕЩЁН.
     WARN  — UUID (возможно фикстура, возможно прод-ключ), домен вне
             известного публичного списка. Код возврата 0, но список
@@ -264,6 +266,9 @@ TOKEN_PATTERNS = [
         r")[^\s\"'<>{ }()=]{8,}")),
     ("ssh-user-host", re.compile(
         r"\b(?:ssh|scp|sftp)\s+(?:-\S+\s+)*[A-Za-z0-9_.-]+@\s*\d{1,3}(?:\.\d{1,3}){3}")),
+    # VDS-ID хостера (санитизация 2026-12): реальные ID несут 5+
+    # цифр; нейтральные маркеры-замены vds99xx (4 цифры) не матчатся
+    ("vds-id", re.compile(r"\bvds\d{5,}\b")),
 ]
 
 IP_RE = re.compile(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])")
@@ -289,6 +294,20 @@ DOMAIN_KNOWN = {
     "quad9.net",
     "adguard.com", "nginx.org", "adguard.net", "serverfault.com",
     "stackoverflow.com", "superuser.com", "wikipedia.org",
+    # git-сервер проекта (git-URL клонирования + источник установки
+    # bootstrap-скриптов) — функционален, НЕ домен ноды
+    "chimeraprodvpn.online",
+}
+
+
+# Домены нод проекта (зеркала установки / публичные фронты) — LEAK:
+# идентификаторы нашей инфраструктуры, а не публичные сервисы.
+# Собраны конкатенацией, чтобы определение не содержало сами домены
+# (полный аудит сканирует и исходник сканера — приём как у SAMPLE_MARK).
+NODE_DOMAINS = {
+    "chimeraprodcdn" + ".online",
+    "chimeravpn" + ".online",
+    "chimeravpn" + ".pro",
 }
 
 
@@ -355,6 +374,10 @@ def _scan_line(line: str, origin: str, leaks: list, warns: list,
         d = m.group(0).lower().lstrip(".")
         sld = ".".join(d.split(".")[-2:])
         base = d.removeprefix("www.")
+        if base in NODE_DOMAINS or sld in NODE_DOMAINS:
+            leaks.append((origin, f"домен ноды {d} — "
+                              f"идентификатор инфраструктуры"))
+            continue
         if base not in DOMAIN_KNOWN and sld not in DOMAIN_KNOWN:
             if not base.endswith(".example.com") and ".example." not in base:
                 warns.append((origin, f"домен {d} вне публичного списка"))

@@ -169,7 +169,7 @@ def _fw_hostname() -> str:
 
 
 def _srv_header() -> str:
-    """Заголовок сервера «RU1 · домен · IP» (канон node_identity.
+    """Заголовок сервера «каскад-1 · домен · IP» (канон node_identity.
     server_header, волна-3; фолбэк — короткое имя хоста, как раньше)."""
     try:
         from chimera.modules.node_identity import server_header

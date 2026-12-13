@@ -930,7 +930,7 @@ def pk_follow_port(new_port: int, old_port: int) -> bool:
     _core._release_prev_vless_port() при полной переустановке со сменой
     порта. Раньше state port_knocking.json оставался на СТАРОМ порте:
     стук принимался на мёртвый порт (бесполезен), новый порт оставался
-    без knocking-защиты (кейс RU-1: enabled=true, ports=[9443] при xray
+    без knocking-защиты (кейс каскад-1: enabled=true, ports=[9443] при xray
     на 443, при том что живые цепочки вообще отсутствовали).
 
     Что делает (только если knocking ВКЛЮЧЁН и old_port есть в ports):

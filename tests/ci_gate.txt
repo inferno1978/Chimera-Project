@@ -327,9 +327,9 @@
 # вставка в блоки с X-Robots-Tag без HSTS, бэкап + nginx -t гейт +
 # rollback, идемпотентность, dry-run; флотовый rollout-инструмент).
 # v15: 329 = 328 + test_awg_state_stub_guard (инцидент 16.11 «стаб-
-# перезапись поверх потери state»: живые RU1/RU2 10.11 — оба state
+# перезапись поверх потери state»: живые каскады 1/2 10.11 — оба state
 # сброшены в 535-байтные стабы без installed/peers одной минутой,
-# у RU2 — {"cascade_exits":[{"name":"1.2.3.4"}]} от add-exit поверх
+# у каскад-2 — {"cascade_exits":[{"name":"1.2.3.4"}]} от add-exit поверх
 # потери; гард awgs_state_save (отказ стаба при живом awg0.conf),
 # честный awgs_state_update/set_protocol_version, вид потери stub в
 # awgs_state_loss_reason + меню/диагностика/backup, env-изоляция

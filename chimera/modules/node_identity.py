@@ -23,8 +23,8 @@ node_identity.py — единая точка человекочитаемых и
     кэшем /var/lib/xray-installer/node_dns_cache.json (TTL 6 ч,
     негативный — 30 мин) + in-memory кэш на процесс;
   • заголовок сервера (server_header) — telegram.json → server_name
-    (ручное имя, напр. «RU1») + state.json → domain + telegram.json →
-    server_ip: «RU1 · node-ru1.example.com · 203.0.113.10».
+    (ручное имя, напр. «каскад-1») + state.json → domain + telegram.json →
+    server_ip: «каскад-1 · node-ru1.example.com · 203.0.113.10».
 
 Точки применения (все TG-пути, все каскады; продолжение cc00f25):
   • tg_bot — заголовок всех событий + меню [8];
@@ -58,7 +58,7 @@ node_identity.py — единая точка человекочитаемых и
     alias_for(host, port)          → str
     node_label(alias, host, port)  → str   («alias · домен [IP]»)
     key_label(key)                 → str   (метка по «host:port»)
-    server_header(tg_cfg=None)     → str   («RU1 · домен · IP»)
+    server_header(tg_cfg=None)     → str   («каскад-1 · домен · IP»)
     ru_plural(n, one, few, many)   → str   (рус. множественное число)
 """
 from __future__ import annotations

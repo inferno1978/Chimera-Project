@@ -188,7 +188,7 @@ def _node_label(key: str) -> str:
 
 
 def _server_header(tg_cfg: dict | None = None) -> str:
-    """Заголовок сервера «RU1 · домен · IP» (node_identity; фолбэк —
+    """Заголовок сервера «каскад-1 · домен · IP» (node_identity; фолбэк —
     короткое имя хоста). tg_cfg — уже загруженный telegram.json."""
     try:
         from chimera.modules.node_identity import server_header
@@ -515,7 +515,7 @@ def check_nodes_once() -> list[dict]:
              + (" [CHANGED]" if changed else ""))
 
         # TG-сигнал о slow-DNS — независимо от UP/DOWN: нода жива, но
-        # домены через неё ходят секундами (кейс EE 07-13.12.2026: 6 дней
+        # домены через неё ходят секундами (кейс выходной ноды 07-13.12.2026: 6 дней
         # тихой деградации, входной роутер ушёл в таймаут-фейловер-шторм,
         # статус ноды при этом честно «up»). Сигналим по смене slow-флага,
         # не по статусу — чтобы не дублировать UP/DOWN-уведомления.

@@ -984,7 +984,7 @@ def _probe_slot(info: dict, lb: dict) -> dict:
     alive = handshake свежий (≤300с, keepalive 25с + RejectAfterTime) ИЛИ
     ping ок — двухступенчатая защита от ложных (как failover_check).
     alive_via — ПОЧЕМУ слот считается живым (самодокументация
-    телеметрии, живой кейс RU1 11.11: все три слота alive=true при
+    телеметрии, живой кейс каскад-1 11.11: все три слота alive=true при
     loss_pct=100/ping_ok=false — exit-сторона режет ICMP в туннеле,
     свежий handshake честно говорит «туннель жив», но без alive_via
     запись lb.probes выглядела противоречивой): 'handshake+ping' |
