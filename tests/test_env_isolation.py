@@ -14,6 +14,15 @@
   3. shutil.which не находит бинаррь под префиксом (os.access → False).
   4. sitecustomize (tests/_ci_site) активирует изоляцию в сабпроцессах.
   5. Границы: сам префикс и дети изолированы, соседние пути — нет.
+  6. АВТО-РЕЖИМ tests/__init__.py (инцидент 13.12.2026, каскадная
+     entry-нода: «голый» pytest без env-переменной слал реальные
+     TG-уведомления с фикстурным контентом): раннер → изоляция встаёт
+     сама и экспортирует переменную; «0» блокирует; без раннера —
+     ничего не меняется.
+  7. Репо-щадящий режим изоляции (тот же инцидент): чтение собственного
+     дерева репо под изоляцией разрешено (канон CI — раннер видит чекаут
+     целиком), запись — ENOENT; действует только когда репо лежит под
+     изолируемым префиксом (живая нода), на чистом раннере — no-op.
 """
 import json
 import os
@@ -268,6 +277,102 @@ class TestEnvIsolation(unittest.TestCase):
         rc, out = self._run(code, extra_env={"CHIMERA_TEST_ISOLATE_PREFIXES": ""})
         self.assertEqual(rc, 0, out)
         self.assertIn("OK-DEFAULTS", out)
+
+    # ── 9. авто-режим tests/__init__.py (инцидент 13.12: голый прогон) ────
+    def _import_tests_pkg(self, isolate_env, fake_runner):
+        """Сабпроцесс: import tests (пакет) с/без фейкового раннера.
+        isolate_env: None / "0" / "1" — что стоит в CHIMERA_TEST_ISOLATE.
+        Возвращает (rc, stdout+stderr)."""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["CHIMERA_TEST_ISOLATE_PREFIXES"] = str(self._prod)
+        if isolate_env is None:
+            env.pop("CHIMERA_TEST_ISOLATE", None)
+        else:
+            env["CHIMERA_TEST_ISOLATE"] = isolate_env
+        prelude = ""
+        if fake_runner:
+            prelude = ("import types\n"
+                       "sys.modules['pytest'] = types.ModuleType('pytest')\n")
+        code = (
+            "import os, sys\n"
+            + prelude +
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "import tests\n"
+            "from tests._env_isolation import is_active\n"
+            "print('ACTIVE', is_active())\n"
+            "print('ENV', os.environ.get('CHIMERA_TEST_ISOLATE'))\n"
+            "import pathlib\n"
+            f"print('VISIBLE', pathlib.Path({str(self._file)!r}).exists())\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code],
+                           capture_output=True, text=True, env=env,
+                           cwd=str(REPO_ROOT), timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_auto_isolation_under_runner(self):
+        """Регрессия инцидента 13.12: раннер без env-переменной —
+        изоляция обязана встать САМА (прод-дерево невидимо), а
+        переменная — экспортироваться для сабпроцессов."""
+        rc, out = self._import_tests_pkg(isolate_env=None, fake_runner=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ACTIVE True", out)
+        self.assertIn("ENV 1", out)
+        self.assertIn("VISIBLE False", out)
+
+    def test_auto_isolation_explicit_zero_wins(self):
+        """CHIMERA_TEST_ISOLATE=0 — явный opt-out блокирует авто-режим."""
+        rc, out = self._import_tests_pkg(isolate_env="0", fake_runner=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ACTIVE False", out)
+        self.assertIn("ENV 0", out)
+        self.assertIn("VISIBLE True", out)
+
+    def test_no_auto_without_runner(self):
+        """Без раннера import tests ничего не включает (сторонние
+        процессы, импортирующие tests-пакет, остаются нетронутыми)."""
+        rc, out = self._import_tests_pkg(isolate_env=None, fake_runner=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ACTIVE False", out)
+        self.assertIn("ENV None", out)
+        self.assertIn("VISIBLE True", out)
+
+    # ── 10. репо-щадящий режим: чтение OK, запись ENOENT (инцидент 13.12) ──
+    def test_repo_tree_reads_spared_writes_blocked(self):
+        """Source-интроспекция тестов (проводка меню, stdlib-only,
+        tests_index) обязана жить под изоляцией — канон CI: раннер видит
+        собственный чекаут целиком. Читаем файл своего пакета (работает
+        на любом раннере); запись в репо — ENOENT, но только если репо
+        реально под изолируемым префиксом (на чистом раннере — no-op)."""
+        self_file = REPO_ROOT / "tests" / "_env_isolation.py"
+        code = (
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "import tests\n"
+            "from tests import _env_isolation as ei\n"
+            "assert ei.is_active(), 'изоляция должна быть активна'\n"
+            f"p = pathlib.Path({str(self_file)!r})\n"
+            "assert p.exists(), 'файл собственного репо должен быть виден'\n"
+            "txt = p.read_text(encoding='utf-8')\n"
+            "assert 'is_active' in txt, 'чтение должно вернуть реальный исходник'\n"
+            f"if ei._is_isolated({str(self_file)!r}):\n"
+            "    try:\n"
+            "        p.write_text('x')\n"
+            "        raise SystemExit('запись в репо обязана падать ENOENT')\n"
+            "    except FileNotFoundError:\n"
+            "        pass\n"
+            "print('OK-REPO-SPARE')\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["CHIMERA_TEST_ISOLATE"] = "1"
+        env.pop("CHIMERA_TEST_ISOLATE_PREFIXES", None)  # дефолтные префиксы
+        r = subprocess.run([sys.executable, "-c", code],
+                           capture_output=True, text=True, env=env,
+                           cwd=str(REPO_ROOT), timeout=60)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("OK-REPO-SPARE", out)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -89,6 +89,15 @@ from chimera.modules.box_renderer import (
 MODULE_PATH      = Path(__file__).resolve()
 CHECK_CRON_FILE  = Path("/etc/cron.d/chimera-update-check")
 
+# Канонический корень установки флота: все системные обвязки (cron,
+# wrappers, сервисы) ссылаются на /opt/chimera. Инцидент 13.12.2026:
+# sync-запуск модуля из ВРЕМЕННОГО клона репо (санитизация истории)
+# прописал в /etc/cron.d/chimera-update-check путь темп-клона — после
+# удаления клона почасовая проверка обновлений молча умерла (cron
+# запускал несуществующий путь). Cron-файл переживает процесс и
+# обязан указывать на долгоживущий экземпляр.
+CANONICAL_ROOT   = Path("/opt/chimera")
+
 # Ключ настроек в общем кэше апдейтера (updater.CACHE_FILE)
 SCHED_KEY        = "schedule"
 
@@ -353,14 +362,40 @@ def interval_human(minutes: int) -> str:
 
 
 # ── Cron-файлы ───────────────────────────────────────────────────────────────
+def _cron_module_path(module_file: Path) -> Optional[Path]:
+    """Путь модуля для cron-команды: долгоживущий экземпляр.
+
+    Приоритет: канонический /opt/chimera (если жив) → сам module_file.
+    Путь во временном каталоге (/tmp, /var/tmp) без живого канона —
+    None: лучше не писать cron, чем написать мёртвый (инцидент
+    13.12.2026 — см. CANONICAL_ROOT). В тестах (CHIMERA_TEST_ISOLATE)
+    канон невидим → возвращается module_file, как раньше — ассерты
+    на MODULE_PATH не меняются.
+    """
+    try:
+        mod = Path(module_file)
+        canon = CANONICAL_ROOT / "chimera" / "modules" / mod.name
+        if canon.is_file():
+            return canon
+    except Exception:
+        pass
+    s = str(module_file)
+    if s.startswith("/tmp/") or s.startswith("/var/tmp/"):
+        return None
+    return Path(module_file)
+
+
 def _write_cron_file(path: Path, expr: str, flag: str, comment: str) -> bool:
     """Атомарная запись cron-файла (tmp + rename, паттерн _write_cache)."""
+    mod = _cron_module_path(MODULE_PATH)
+    if mod is None:
+        return False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".cron.tmp")
         tmp.write_text(
             f"# {comment} — Chimera Project\n"
-            f"{expr} root {sys.executable} {MODULE_PATH} {flag}"
+            f"{expr} root {sys.executable} {mod} {flag}"
             f" >/dev/null 2>&1\n",
             encoding="utf-8")
         tmp.replace(path)
@@ -405,8 +440,11 @@ def manage_apply_cron(enable: bool) -> bool:
             path.unlink(missing_ok=True)
             return True
         expr = apply_cron_expr(sched_settings())
+        mod = _cron_module_path(updater.MODULE_PATH)
+        if mod is None:
+            return False
         content = (f"# Chimera auto-update (git pull --ff-only) — updater.py\n"
-                   f"{expr} root {sys.executable} {updater.MODULE_PATH} --cron"
+                   f"{expr} root {sys.executable} {mod} --cron"
                    f" >/dev/null 2>&1\n")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".cron.tmp")

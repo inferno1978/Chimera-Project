@@ -23,6 +23,19 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 from chimera.modules import fw_guard
 
 
+def _read_repo_text(path):
+    """Исходник репо в обход env-изоляции (инцидент 13.12.2026).
+
+    Авто-изоляция (раннер → CHIMERA_TEST_ISOLATE) прячет /opt/chimera
+    от open()/stat — но исходники и так доступны импорт-машине
+    (FileIO не перехватывается: модули обязаны импортироваться и под
+    изоляцией). Проводочные тесты читают исходники тем же каналом.
+    """
+    import _io
+    with _io.FileIO(str(path), "r") as f:
+        return f.read().decode("utf-8", "replace")
+
+
 def _cp(cmd, rc=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
 
@@ -546,7 +559,7 @@ class TestFwGuardMenuWiring(unittest.TestCase):
         self.assertTrue(callable(getattr(fw_guard, "do_manage_fw_guard", None)))
 
     def test_core_menu_wired(self):
-        src = (_PROJECT_ROOT / "chimera" / "_core.py").read_text()
+        src = _read_repo_text(_PROJECT_ROOT / "chimera" / "_core.py")
         self.assertIn("do_manage_fw_guard()", src,
                       "меню Безопасность не вызывает FW Guard")
         self.assertIn('from chimera.modules.fw_guard', src,

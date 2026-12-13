@@ -29,12 +29,35 @@ os/io/builtins так, что ЛЮБОЕ обращение к изолируе�
 Эффект идентичен запуску в чистой среде — потому что «чистая среда» и есть
 «прод-путей нет». Прод-код (chimera/) НЕ трогается вовсе.
 
+ИСКЛЮЧЕНИЕ — собственное репо-дерево тестов (инцидент 13.12.2026): на
+CI раннер чекаутит репо в workspace — он ВИДЕН целиком, изоляция прячет
+только прод-деревья НОДЫ. Прогон на живой ноде «из самого репо» (/opt/
+chimera) прятал и тестируемое дерево — падала source-интроспекция
+тестов (проводка меню по исходникам _core.py/main.py, stdlib-only
+проверки, tests_index): класс «репо-интроспекция vs изоляция».
+Правило (= канон CI): ЧТЕНИЯ из собственного репо-корня (родитель
+пакета tests/) проходят свободно; ЗАПИСИ туда же — по-прежнему ENOENT
+(тест не может изменить код репо); прод-данные (/var/lib/xray-
+installer, /etc/xray, /usr/local/etc/xray, /etc/letsencrypt и пр.)
+остаются невидимыми как раньше.
+
 ПОДКЛЮЧЕНИЕ
 ───────────
   • tests/__init__.py — при import tests.* (основной процесс);
   • tests/_ci_site/sitecustomize.py — в САБПРОЦЕССАХ тестов (inner-скрипты
     tg-бота и пр.): ci_suite.sh добавляет каталог в PYTHONPATH, env var
     наследуется → sitecustomize ставит ту же изоляцию.
+
+РЕЖИМЫ (инцидент 13.12.2026, каскадная entry-нода: «голый» pytest на
+живой ноде БЕЗ изоляции — тестовые сценарии users_watchdog/fw_guard
+отправили РЕАЛЬНЫЕ TG-уведомления с фикстурным контентом в чат
+владельца; класс «прогон без изоляции»):
+  CHIMERA_TEST_ISOLATE=1 — принудительно вкл (канон CI);
+  CHIMERA_TEST_ISOLATE=0 — принудительно выкл (явный opt-out);
+  не задано             — АВТО: tests/__init__.py включает изоляцию
+                          сам, если тесты запущены раннером
+                          (pytest/unittest в sys.modules), и
+                          экспортирует переменную для сабпроцессов.
 
 ОТЛАДКА
 ───────
@@ -44,6 +67,7 @@ CHIMERA_TEST_ISOLATE_PREFIXES="/a:/b" — переопределить спис�
 """
 import errno
 import os
+from pathlib import Path
 
 # ─── изолируемые префиксы (прод-деревья живой ноды) ─────────────────────────
 _DEFAULT_PREFIXES = (
@@ -79,6 +103,41 @@ _DEFAULT_PREFIXES = (
 )
 
 _installed = False
+
+# Собственное репо-дерево тестов: ЧТЕНИЯ не изолируются (канон CI — см.
+# МЕХАНИЗМ выше). Вычисляется в install() ДО установки перехватчиков.
+_REPO_ROOT = None
+
+
+def _is_repo_read(path) -> bool:
+    """True — путь внутри собственного репо-дерева тестов (чтение OK)."""
+    if not _REPO_ROOT:
+        return False
+    try:
+        p = os.fspath(path)
+    except TypeError:
+        return False
+    if not isinstance(p, str) or not p.startswith("/"):
+        return False
+    return p == _REPO_ROOT or p.startswith(_REPO_ROOT + "/")
+
+
+def _is_write_mode(mode) -> bool:
+    """Режим open() — запись? (w/a/x/+ — запись; fail-closed на мусоре.)"""
+    try:
+        m = str(mode or "r")
+    except Exception:
+        return True
+    return any(c in m for c in ("w", "a", "x", "+"))
+
+
+def _is_write_flags(flags) -> bool:
+    """Флаги os.open() — запись? (O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND)."""
+    try:
+        return bool(int(flags) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT |
+                                  os.O_TRUNC | os.O_APPEND))
+    except Exception:
+        return True
 
 
 def _prefixes():
@@ -145,12 +204,16 @@ def _bind(target, name, fn):
 def install():
     """Устанавливает перехватчики. Идемпотентно; без CHIMERA_TEST_ISOLATE=1
     — no-op (возвращает False)."""
-    global _installed
+    global _installed, _REPO_ROOT
     if _installed:
         return True
     if os.environ.get("CHIMERA_TEST_ISOLATE", "") != "1":
         return False
     _installed = True
+    try:
+        _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+    except Exception:
+        _REPO_ROOT = None
 
     wrappers = {}
 
@@ -158,12 +221,12 @@ def install():
     _stat, _lstat = os.stat, os.lstat
 
     def stat(path, *args, **kwargs):
-        if _is_isolated(path):
+        if _is_isolated(path) and not _is_repo_read(path):
             raise _enoent(path)
         return _stat(path, *args, **kwargs)
 
     def lstat(path, *args, **kwargs):
-        if _is_isolated(path):
+        if _is_isolated(path) and not _is_repo_read(path):
             raise _enoent(path)
         return _lstat(path, *args, **kwargs)
 
@@ -174,7 +237,7 @@ def install():
     _access = os.access
 
     def access(path, mode, *args, **kwargs):
-        if _is_isolated(path):
+        if _is_isolated(path) and not _is_repo_read(path):
             return False
         return _access(path, mode, *args, **kwargs)
 
@@ -188,11 +251,17 @@ def install():
 
     def fopen(file, mode="r", *args, **kwargs):
         if _is_isolated(file):
+            # чтение из собственного репо — канон CI (см. докстринг);
+            # запись в репо — как и любой другой изолированный путь — ENOENT
+            if _is_repo_read(file) and not _is_write_mode(mode):
+                return _bio_open(file, mode, *args, **kwargs)
             raise _enoent(file)
         return _bio_open(file, mode, *args, **kwargs)
 
     def fio_open(file, mode="r", *args, **kwargs):
         if _is_isolated(file):
+            if _is_repo_read(file) and not _is_write_mode(mode):
+                return _io_open(file, mode, *args, **kwargs)
             raise _enoent(file)
         return _io_open(file, mode, *args, **kwargs)
 
@@ -201,6 +270,8 @@ def install():
 
     def fos_open(path, flags, mode=0o777, *args, **kwargs):
         if _is_isolated(path):
+            if _is_repo_read(path) and not _is_write_flags(flags):
+                return _os_open(path, flags, mode, *args, **kwargs)
             raise _enoent(path)
         return _os_open(path, flags, mode, *args, **kwargs)
 
@@ -211,12 +282,12 @@ def install():
     _listdir = os.listdir
 
     def scandir(path="."):
-        if _is_isolated(path):
+        if _is_isolated(path) and not _is_repo_read(path):
             raise _enoent(path)
         return _scandir(path)
 
     def listdir(path="."):
-        if _is_isolated(path):
+        if _is_isolated(path) and not _is_repo_read(path):
             raise _enoent(path)
         return _listdir(path)
 

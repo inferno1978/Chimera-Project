@@ -41,6 +41,19 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 
 from chimera.modules import users_watchdog as uw
 
+
+def _read_repo_text(path):
+    """Исходник репо в обход env-изоляции (инцидент 13.12.2026).
+
+    Авто-изоляция (раннер → CHIMERA_TEST_ISOLATE) прячет /opt/chimera
+    от open()/stat — но исходники и так доступны импорт-машине
+    (FileIO не перехватывается: модули обязаны импортироваться и под
+    изоляцией). Проводочные тесты читают исходники тем же каналом.
+    """
+    import _io
+    with _io.FileIO(str(path), "r") as f:
+        return f.read().decode("utf-8", "replace")
+
 UUID1 = "6071d0fe-9dbe-4115-9d49-d10ab0c913ae"
 UUID2 = "1fa9bc73-030c-440a-9d6b-014ba0861f07"
 UUID3 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -766,12 +779,12 @@ class TestUnits(unittest.TestCase):
 # ─────────────────────────────────────────────────────────────────────────────
 class TestWiring(unittest.TestCase):
     def test_main_py_cli(self):
-        src = (_PROJECT_ROOT / "main.py").read_text()
+        src = _read_repo_text(_PROJECT_ROOT / "main.py")
         self.assertIn("--users-watchdog-run", src)
         self.assertIn("users_watchdog_run", src)
 
     def test_core_menu_item(self):
-        src = (_PROJECT_ROOT / "chimera" / "_core.py").read_text()
+        src = _read_repo_text(_PROJECT_ROOT / "chimera" / "_core.py")
         self.assertIn("do_manage_users_watchdog", src)
         self.assertIn('"UW"', src)
         self.assertIn("from chimera.modules.users_watchdog import", src)
@@ -781,7 +794,7 @@ class TestWiring(unittest.TestCase):
         даже если ядро сломано (его и защищаем от этого)."""
         import ast as _ast
         tree = _ast.parse(
-            (_PROJECT_ROOT / "chimera" / "modules" / "users_watchdog.py").read_text())
+            _read_repo_text(_PROJECT_ROOT / "chimera" / "modules" / "users_watchdog.py"))
         for node in tree.body:
             if isinstance(node, _ast.Import):
                 for a in node.names:
