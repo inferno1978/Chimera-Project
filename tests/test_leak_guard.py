@@ -193,11 +193,11 @@ class TestInfraIdentifiers(unittest.TestCase):
             self.assertEqual((leaks, warns), ([], []), tok)
 
     def test_node_domains_leak(self):
-        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        leaks = _scan("фронт chimeravpn" + ".pro:9743")[0]  # leak-guard-sample
         self.assertTrue(any("домен ноды" in w for _, w in leaks))
-        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        leaks = _scan("фронт chimeravpn" + ".online:9743")[0]  # leak-guard-sample
         self.assertTrue(any("домен ноды" in w for _, w in leaks))
-        leaks = _scan("фронт [домен]:9743")[0]  # leak-guard-sample
+        leaks = _scan("фронт chimeraprodcdn" + ".online:9743")[0]  # leak-guard-sample
         self.assertTrue(any("домен ноды" in w for _, w in leaks))
 
     def test_git_server_domain_clean(self):
