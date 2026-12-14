@@ -13,9 +13,30 @@ chimera/modules/autoban.py
   • _autoban_load()/_save(data)    — чтение/запись state autoban.json
   • _autoban_get_chain_ips()       — IP нод каскада для автоматического whitelist
   • _fw_ban/_fw_unban (private)    — блокировка/разблокировка через ufw/iptables
+  • _autoban_ipset_add/del/...     — зеркало банов в ipset xray_autoban (см. ниже)
   • _autoban_run_once()            — CLI entry point для --autoban
   • _autoban_install_cron(t, w)    — установка cron-задачи (1 мин)
   • do_manage_autoban()            — интерактивное меню управления
+
+ИНТЕГРАЦИЯ С PORT KNOCKING (bug 1.1, дек.2026 — архитектурный конфликт):
+  Баны AutoBan жили как `ufw insert 1 deny` (ufw-user-input) /
+  `iptables -I INPUT 1 -j DROP` — т.е. ВНУТРИ ufw-цепочек или ниже их.
+  Port Knocking ставит терминальный ACCEPT для xray_knocked В INPUT ВЫШЕ
+  переходов в ufw-цепочки → забаненный сканер, сделав 2+ SYN-ретраев,
+  попадал в xray_knocked и получал ACCEPT на TCP 443, не доходя до бана.
+  Решение (структурное, переживает re-apply PK / reboot):
+    • каждый бан дублируется в ipset `xray_autoban` (hash:ip, без timeout);
+      контейнер создаёт port_knocking при install, здесь — add/del +
+      сверка сета с state (reconcile) на каждом прогоне (TUI и cron) —
+      самовосстановление после reboot/ручного flush;
+    • PK ставит `-m set --match-set xray_autoban src -j DROP` ВЫШЕ
+      wl/knocked-ACCEPT → бан немедленно действует на защищённых портах;
+    • ufw/iptables-правило бана сохраняется как основной механизм
+      (все прочие порты) — сет строго вспомогательный, best-effort;
+    • после мутаций сета обновляется /etc/iptables/ipset-boot.conf
+      (sync_ipset_boot_conf) — при reboot сеты восстанавливаются ДО
+      iptables-restore, иначе restore падает на --match-set и правила
+      PK теряются целиком (кейс окт.2026 №10).
 
 Точки входа из _core.py:
     from chimera.modules.autoban import (
@@ -70,6 +91,12 @@ from chimera.modules.cdn_ranges import (
 _BAN_THRESHOLD_DEFAULT   = 10   # ошибок за период
 _BAN_WINDOW_MINUTES      = 10   # минут для подсчёта
 _BAN_WHITELIST_DEFAULT   = ["127.0.0.1", "::1"]
+
+# Интеграционный ipset для port knocking (bug 1.1 — см. шапку): зеркало
+# активных банов. Контейнер создаёт port_knocking.py при своей установке
+# (create -exist здесь — на случай, когда PK ещё не ставили/сняли);
+# наполняем/чистим мы. Правило DROP по сету стоит в PK ВЫШЕ wl/knocked.
+_AUTOBAN_IPSET = "xray_autoban"
 
 # (_asn_cache / _lookup_asn / _fmt_asn_short вынесены в
 #  chimera.modules.asn_cache; импорт — в верхней секции _core.py.)
@@ -449,6 +476,11 @@ def _fw_ban(ip: str) -> bool:
     (Cloudflare и др.) не баним НИКОГДА — домен/подписки за CF-прокси,
     бан edge-IP = self-DoS при недостижимом реальном атакующем.
     Возврат False без единого вызова ufw/iptables.
+
+    bug 1.1: помимо FW-правила бан дублируется в ipset xray_autoban —
+    иначе port knocking (терминальный ACCEPT для xray_knocked ВЫШЕ
+    ufw-цепочек) пускал бы забаненного на защищённый порт после 2+
+    SYN-ретраев. Зеркало best-effort: сбой сета не роняет бан.
     """
     if ip_in_cdn(ip):
         return False
@@ -460,12 +492,18 @@ def _fw_ban(ip: str) -> bool:
         r = _run(["ufw", "insert", "1", "deny", "from", ip, "to", "any",
                   "comment", "xray-autoban"],
                  check=False, quiet=True)
-        return r.returncode == 0
+        if r.returncode == 0:
+            _autoban_ipset_add(ip)
+            return True
+        return False
     # Fallback: iptables (Debian 13 / nftables системы без ufw)
     r = _run(["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP",
               "-m", "comment", "--comment", "xray-autoban"],
              check=False, quiet=True)
-    return r.returncode == 0
+    if r.returncode == 0:
+        _autoban_ipset_add(ip)
+        return True
+    return False
 
 
 def _fw_unban(ip: str) -> bool:
@@ -483,16 +521,110 @@ def _fw_unban(ip: str) -> bool:
         r = _run(["ufw", "delete", "deny", "from", ip, "to", "any"],
                  check=False, quiet=True)
         if r.returncode == 0:
+            _autoban_ipset_del(ip)
             return True
         # правило могло быть создано с comment (ufw матчит по полному
         # синтаксису) — пробуем и такой вариант
         r = _run(["ufw", "delete", "deny", "from", ip, "to", "any",
                   "comment", "xray-autoban"], check=False, quiet=True)
-        return r.returncode == 0
+        if r.returncode == 0:
+            _autoban_ipset_del(ip)
+            return True
+        return False
     r = _run(["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP",
               "-m", "comment", "--comment", "xray-autoban"],
              check=False, quiet=True)
-    return r.returncode == 0
+    if r.returncode == 0:
+        _autoban_ipset_del(ip)
+        return True
+    return False
+
+
+# ── Зеркало банов в ipset xray_autoban (bug 1.1, интеграция с PK) ───────────
+def _autoban_ipset_add(ip: str) -> None:
+    """Добавляет IP в ipset xray_autoban (best-effort, для port knocking).
+
+    Основной механизм бана — ufw/iptables-правило (см. _fw_ban); сет нужен,
+    чтобы бан НЕ обходился через port knocking на защищённых портах: PK
+    дропает xray_autoban ВЫШЕ wl/knocked-ACCEPT. create -exist — на случай,
+    когда PK ещё не устанавливался (сет появится — баны подхватятся при
+    следующем reconcile). Ошибки глотаем: сбой зеркала не должен ронять бан.
+    """
+    try:
+        core = _core_module()
+        _run = core._run
+        _run(["ipset", "create", _AUTOBAN_IPSET, "hash:ip",
+              "family", "inet", "maxelem", "65536", "-exist"],
+             check=False, quiet=True)
+        _run(["ipset", "add", _AUTOBAN_IPSET, ip, "-exist"],
+             check=False, quiet=True)
+    except Exception:
+        pass
+
+
+def _autoban_ipset_del(ip: str) -> None:
+    """Убирает IP из ipset xray_autoban (best-effort, зеркально _autoban_ipset_add)."""
+    try:
+        core = _core_module()
+        core._run(["ipset", "del", _AUTOBAN_IPSET, ip],
+                  check=False, quiet=True)
+    except Exception:
+        pass
+
+
+def _autoban_ipset_reconcile(banned: dict) -> int:
+    """Сверяет ipset xray_autoban со state (banned) — self-healing.
+
+    Добавляет отсутствующие баны, убирает лишние (разбаненные пока сет не
+    чистился — иначе разбан не снимал бы блокировку на PK-портах). Одна
+    пакетная операция `ipset restore` вместо N вызовов по-IP (урок кейса
+    vds9902: 199 IP × по-одному = минуты). Вызывается из TUI-прогона
+    (_autoban_run_once); cron-скрипт делает ту же сверку автономно.
+
+    Возвращает число IP, добавленных в сет (0 — расхождений не было).
+    """
+    try:
+        core = _core_module()
+        _run = core._run
+        have: set = set()
+        r = _run(["ipset", "list", _AUTOBAN_IPSET], check=False,
+                 quiet=True, capture=True)
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                line = line.strip()
+                if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", line):
+                    have.add(line)
+        want = set(banned.keys())
+        lines = [f"create {_AUTOBAN_IPSET} hash:ip family inet "
+                 f"maxelem 65536 -exist"]
+        added = 0
+        for ip in sorted(want - have):
+            lines.append(f"add {_AUTOBAN_IPSET} {ip} -exist")
+            added += 1
+        for ip in sorted(have - want):
+            lines.append(f"del {_AUTOBAN_IPSET} {ip}")
+        if len(lines) > 1:
+            _run(["ipset", "restore", "-!"], check=False, quiet=True,
+                 input_text="\n".join(lines) + "\n")
+        return added
+    except Exception:
+        return 0
+
+
+def _autoban_ipset_persist() -> None:
+    """Обновляет /etc/iptables/ipset-boot.conf после мутаций xray_autoban.
+
+    При reboot telemt-iptables.service восстанавливает сеты ДО iptables-
+    restore; без свежего снапшота баны в сете терялись бы до ближайшего
+    прогона cron, а при отсутствующем сете restore упал бы на --match-set
+    и ВСЕ правила PK потерялись целиком (кейс окт.2026 №10). Best-effort:
+    ipset_boot_sync — модуль только на stdlib, безопасный ленивый импорт.
+    """
+    try:
+        from chimera.modules.ipset_boot_sync import sync_ipset_boot_conf
+        sync_ipset_boot_conf()
+    except Exception:
+        pass
 
 
 # ufw хранит пользовательские правила в iptables-save-формате;
@@ -741,24 +873,41 @@ def _fw_unban_batch(ips) -> int:
     Несколько → батч: правка /etc/ufw/user.rules + ОДИН reload (кейс
     vds9902: 199 IP по-одному = ~5 минут, каждый ufw-вызов ре-апплит
     ruleset). ufw нет → iptables-режим по-IP (kernel-only, быстро).
+
+    bug 1.1: каждый разбан чистит зеркало xray_autoban (_fw_unban),
+    после батча — ОДИН persist ipset-boot.conf (снапшот перечитывает
+    все сеты — по-IP было бы расточительно).
+
     Возвращает число снятых FW-правил (0 — правил не было).
     """
     ips = list(dict.fromkeys(ips))
     if not ips:
         return 0
     if len(ips) == 1:
-        return 1 if _fw_unban(ips[0]) else 0
+        n = 1 if _fw_unban(ips[0]) else 0
+        _autoban_ipset_persist()
+        return n
 
     core = _core_module()
     _run = core._run
     import shutil as _shutil
     if not _shutil.which("ufw"):
-        return sum(1 for ip in ips if _fw_unban(ip))
+        n = sum(1 for ip in ips if _fw_unban(ip))
+        _autoban_ipset_persist()
+        return n
 
     n = _ufw_remove_rules_file(ips, _run)
     if n is not None:
+        # файловый батч снимает ufw-правила, но не трогает зеркало
+        # xray_autoban — чистим сет и персистим одним пакетом (bug 1.1:
+        # иначе разбан не снимал бы блокировку на PK-защищённых портах)
+        for ip in ips:
+            _autoban_ipset_del(ip)
+        _autoban_ipset_persist()
         return n
-    return _fw_unban_cli_batch(ips)
+    n = _fw_unban_cli_batch(ips)   # _fw_unban внутри чистит сет по-IP
+    _autoban_ipset_persist()
+    return n
 
 
 def _fw_repair_order_cli(banned: dict, _run) -> int:
@@ -1012,7 +1161,29 @@ def _autoban_run_once() -> int:
 
     cfg["banned"] = banned
     _autoban_save(cfg)
+
+    # bug 1.1: сверяем зеркало xray_autoban со state и обновляем
+    # ipset-boot.conf — баны не обходят port knocking и переживают reboot.
+    # Reconcile закрывает и баны, поставленные до появления сета, и
+    # «осиротевшие» записи (разбан через старые пути без чистки сета).
+    _autoban_ipset_reconcile(banned)
+    _autoban_ipset_persist()
+
     return new_bans
+
+
+def _installer_path_cron() -> str:
+    """Каталог установки chimera — для sys.path в cron-обёртке (bug 1.1).
+
+    Как в user_ip_whitelist.install_cron: cron-скрипт запускается с
+    произвольным cwd — без явного sys.path импорт chimera не резолвится.
+    Делегирует cold_boot_restore._find_installer_path, фолбэк /opt/chimera.
+    """
+    try:
+        from chimera.modules.cold_boot_restore import _find_installer_path
+        return _find_installer_path()
+    except Exception:
+        return "/opt/chimera"
 
 
 def _autoban_install_cron(threshold: int, window: int) -> None:
@@ -1076,14 +1247,27 @@ def fw_ban(ip):
     # и не срабатывает для открытых портов (first-match-wins).
     #  CDN-ГАРД (инцидент 2026-10-29): edge-IP прокси-сетей не баним —
     # self-DoS за CF-прокси. _in_cdn определён ниже по коду скрипта.
+    #  bug 1.1: бан дублируется в ipset xray_autoban — иначе port knocking
+    # (терминальный ACCEPT для xray_knocked ВЫШЕ ufw-цепочек) пускал бы
+    # забаненного на защищённый порт после 2+ SYN-ретраев.
     if _in_cdn(ip):
         return False
+    _ok = False
     if shutil.which('ufw'):
-        return subprocess.run(['ufw','insert','1','deny','from',ip,'to','any','comment','xray-autoban'],
+        _ok = subprocess.run(['ufw','insert','1','deny','from',ip,'to','any','comment','xray-autoban'],
             capture_output=True).returncode == 0
-    return subprocess.run(['iptables','-I','INPUT','-s',ip,'-j','DROP',
-        '-m','comment','--comment','xray-autoban'],
-        capture_output=True).returncode == 0
+    else:
+        _ok = subprocess.run(['iptables','-I','INPUT','-s',ip,'-j','DROP',
+            '-m','comment','--comment','xray-autoban'],
+            capture_output=True).returncode == 0
+    if _ok:
+        try:
+            subprocess.run(['ipset','create','xray_autoban','hash:ip','family','inet',
+                'maxelem','65536','-exist'], capture_output=True)
+            subprocess.run(['ipset','add','xray_autoban',ip,'-exist'], capture_output=True)
+        except Exception:
+            pass
+    return _ok
 
 #  FIX (кейс vds9902, 2026-09-20): ASN/Провайдер/Организация в истории
 #  банов и отчёте. Cron-скрипт не может импортировать
@@ -1307,6 +1491,32 @@ def _in_cdn(ip):
             continue
     return False
 
+#  bug 1.1: сверка ipset xray_autoban со state — баны не обходят port
+# knocking (PK дропает сет ВЫШЕ wl/knocked-ACCEPT) и снимаются при
+# разбане/CDN-хиле. Одна пакетная операция ipset restore вместо N
+# вызовов по-IP. Автономная версия _autoban_ipset_reconcile (скрипт
+# не импортирует chimera); вызывается до sys.exit(0) и в конце прогона.
+def _ab_set_sync():
+    try:
+        _have = set()
+        _r = subprocess.run(['ipset','list','xray_autoban'], capture_output=True, text=True)
+        if _r.returncode == 0:
+            for _ln in (_r.stdout or '').splitlines():
+                _ln = _ln.strip()
+                if re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _ln):
+                    _have.add(_ln)
+        _want = set(banned.keys())
+        _lines = ['create xray_autoban hash:ip family inet maxelem 65536 -exist']
+        for _ip in sorted(_want - _have):
+            _lines.append('add xray_autoban %s -exist' % _ip)
+        for _ip in sorted(_have - _want):
+            _lines.append('del xray_autoban %s' % _ip)
+        if len(_lines) > 1:
+            subprocess.run(['ipset','restore','-!'], input='\\n'.join(_lines)+'\\n',
+                text=True, capture_output=True)
+    except Exception:
+        pass
+
 #  АВТО-ХИЛ: снимаем баны CDN-сетей, поставленные старыми версиями
 # (инцидент 2026-10-29). До sys.exit(0) при отсутствии error.log и с
 # немедленной записью state — хил не должен теряться на раннем выходе.
@@ -1344,6 +1554,12 @@ if _cdn_banned:
     except Exception:
         pass
     tg(f'CDN-heal: <b>{{len(_cdn_banned)}}</b> IP прокси-сетей (Cloudflare) разбанено автоматически — баны CDN больше не ставятся')
+
+#  bug 1.1: сверка сета до раннего выхода — баны из state продолжают
+# блокировать PK-порты даже когда error.log ещё/уже не существует
+# (например, сразу после reboot — сет восстановлен из ipset-boot.conf
+# лишь в объёме последнего снапшота).
+_ab_set_sync()
 
 error_log = Path('/var/log/xray/error.log')
 if not error_log.exists(): sys.exit(0)
@@ -1437,8 +1653,26 @@ if 'enabled' not in cfg:
 BAN_STATE.parent.mkdir(parents=True,exist_ok=True)
 BAN_STATE.write_text(json.dumps(cfg,indent=2,ensure_ascii=False))
 BAN_STATE.chmod(0o600)
+
+#  bug 1.1: финальная сверка сета (учла новые баны этого прогона) —
+# зеркально TUI-пути _autoban_run_once.
+_ab_set_sync()
 """
-    lines = ["#!/bin/bash", "python3 - <<'PYEOF'"] + py_body.splitlines() + ["PYEOF"]
+    # bug 1.1: после python-тела — обновление /etc/iptables/ipset-boot.conf
+    # (баны в xray_autoban переживают reboot: telemt-iptables.service
+    # восстанавливает сеты ДО iptables-restore, иначе restore падает на
+    # --match-set и правила PK теряются целиком). Паттерн cron-обёртки
+    # user_ip_whitelist (sys.path + импорт chimera); репо переехал/модуля
+    # нет → || true, молча (сет жив, снапшот обновится с TUI-стороны).
+    _installer = _installer_path_cron()
+    lines = (["#!/bin/bash", "python3 - <<'PYEOF'"]
+             + py_body.splitlines()
+             + ["PYEOF",
+                f"python3 -c 'import sys; "
+                f"sys.path.insert(0, \"{_installer}\"); "
+                f"from chimera.modules.ipset_boot_sync import "
+                f"sync_ipset_boot_conf; "
+                f"sync_ipset_boot_conf()' >/dev/null 2>&1 || true"])
     sh.write_text("\n".join(lines) + "\n")
     sh.chmod(0o750)
     _XRAY_BAN_CRON.write_text(
@@ -1604,6 +1838,22 @@ def do_manage_autoban() -> None:
         #  CDN-защита (инцидент 2026-10-29): всегда активна — IP прокси-сетей
         # (Cloudflare) не баним никогда; старые баны снимает авто-хил/меню [C].
         _box_row(f"  CDN-защита:    {GREEN}АКТИВНА{NC} {DIM}— {cdn_providers_label()} не банится никогда{NC}")
+        #  bug 1.1: видимость зеркала банов — баны не обходят port knocking
+        # (PK дропает ipset xray_autoban ВЫШЕ wl/knocked-ACCEPT на
+        # защищённых портах). Сет может отсутствовать, если PK не ставили.
+        try:
+            _ab_mirror = 0
+            _r_ab = subprocess.run(["ipset", "list", _AUTOBAN_IPSET],
+                                   capture_output=True, text=True, timeout=5)
+            if _r_ab.returncode == 0:
+                _ab_mirror = sum(
+                    1 for _ln in (_r_ab.stdout or "").splitlines()
+                    if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$",
+                                _ln.strip()))
+            _box_row(f"  PK-guard:      {CYAN}{_ab_mirror}{NC} IP в "
+                     f"{_AUTOBAN_IPSET} {DIM}(зеркало для port knocking){NC}")
+        except Exception:
+            pass
 
         if banned:
             _box_row(f"  {BOLD}Забаненные IP:{NC}")

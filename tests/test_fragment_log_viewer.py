@@ -180,5 +180,157 @@ class TestPatterns(unittest.TestCase):
                 self.assertEqual(len(pat), 4)
 
 
+class TestRstClassification(unittest.TestCase):
+    """Баг 1.3: ложные ✗ RST на подстроке firstLen.
+
+    Прежний паттерн `connection reset|rst|connection.*refused|broken
+    pipe|eof` матчит ПОДСТРОКИ без границ слова: «rst» внутри слова
+    firstLen (штатная [Info]-строка Xray «proxy/vless/inbound:
+    firstLen = …») светилась красным как ✗ RST. Теперь — границы слова
+    (\b…\b) + явный guard: строки с firstLen никогда не RST.
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+
+    def _classify(self, body: str) -> dict:
+        from chimera.modules.fragment_log_viewer import _parse_log_line
+        entry = _parse_log_line(f"2026/07/10 12:00:00 {body}")
+        self.assertIsNotNone(entry)
+        return entry
+
+    def test_firstlen_line_is_not_rst(self):
+        """Штатная [Info]-строка Xray с firstLen — НЕ RST (Info/dim)."""
+        entry = self._classify("proxy/vless/inbound: firstLen = 123")
+        self.assertNotEqual(entry["icon"], "✗ RST")
+        self.assertNotEqual(entry["color"], "red")
+        self.assertEqual(entry["icon"], "ℹ Info")
+
+    def test_firstlen_counts_unchanged(self):
+        """Счётчик ✗ RST не растёт от firstLen-строк (counts строятся
+        по color из _parse_log_line — строка не должна попасть в red)."""
+        lines = [
+            "proxy/vless/inbound: firstLen = 123",
+            "proxy/vless/inbound: firstLen = 456",
+            "proxy/vless/outbound: firstLen = 789",
+        ]
+        red = sum(
+            1 for l in lines
+            if self._classify(l)["color"] == "red"
+        )
+        self.assertEqual(red, 0,
+                         "firstLen-строки не должны классифицироваться как RST")
+
+    def test_firstlen_guard_defense_in_depth(self):
+        """Guard: строка с firstLen НЕ RST, даже если в ней есть
+        легитимная RST-подстрока (defense in depth по баг-репорту 1.3)."""
+        entry = self._classify("proxy/vless/inbound: firstLen = 1 connection reset")
+        self.assertNotEqual(entry["color"], "red")
+        self.assertNotEqual(entry["icon"], "✗ RST")
+
+    def test_real_connection_reset_still_rst(self):
+        entry = self._classify("connection reset by peer")
+        self.assertEqual(entry["icon"], "✗ RST")
+        self.assertEqual(entry["color"], "red")
+
+    def test_read_connection_reset_still_rst(self):
+        """Реальная ошибка Xray/Go: «read: connection reset by peer»."""
+        entry = self._classify("proxy/vless/outbound: read tcp 192.0.2.10:1->192.0.2.20:443: read: connection reset by peer")
+        self.assertEqual(entry["icon"], "✗ RST")
+        self.assertEqual(entry["color"], "red")
+
+    def test_standalone_rst_word_still_matches(self):
+        """Отдельное слово RST (границы слова) — матчится."""
+        entry = self._classify("RST received from peer")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_rst_stream_boundary_case(self):
+        """RST_STREAM (HTTP/2): \brst\b НЕ матчит (подчёркивание — word
+        char), отдельная альтернатива \brst_stream\b — матчится."""
+        entry = self._classify("http2: stream error: RST_STREAM frame")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_reset_by_peer_boundary_case(self):
+        entry = self._classify("outbound: stream aborted: reset by peer")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_connection_refused_still_rst(self):
+        entry = self._classify("dial tcp 192.0.2.1:443: connect: connection refused")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_broken_pipe_still_rst(self):
+        entry = self._classify("write tcp: broken pipe")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_standalone_eof_still_rst(self):
+        """Одиночный eof (границы слова) — матчится; в конце строки тоже."""
+        entry = self._classify("proxy/vless/inbound: connection closed: eof")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_eof_uppercase_matches(self):
+        entry = self._classify("transport: EOF while reading handshake")
+        self.assertEqual(entry["icon"], "✗ RST")
+
+    def test_rst_inside_other_words_not_matched(self):
+        """Подстрока rst/eof внутри других слов — НЕ RST (главный сценарий
+        бага 1.3: firstLen; плюс защита от прочих ложных срабатываний)."""
+        for body in ("firstLength exceeded",
+                     "burst mode enabled",
+                     "restructure complete"):
+            entry = self._classify(body)
+            self.assertNotEqual(entry["color"], "red",
+                                f"ложный RST на: {body!r}")
+            self.assertNotEqual(entry["icon"], "✗ RST",
+                                f"ложный RST на: {body!r}")
+
+
+class TestOtherPatternBoundaries(unittest.TestCase):
+    """Баг 1.3 (сопутствующее): проверка прочих классов на
+    substring-boundary болезнь — семантика реальных строк не меняется."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+
+    def _classify(self, body: str) -> dict:
+        from chimera.modules.fragment_log_viewer import _parse_log_line
+        entry = _parse_log_line(f"2026/07/10 12:00:00 {body}")
+        self.assertIsNotNone(entry)
+        return entry
+
+    def test_fragment_event_still_matches(self):
+        """«fragment applied…» — по-прежнему ⚡ Frag (обратная совместимость)."""
+        entry = self._classify("fragment applied to request")
+        self.assertEqual(entry["icon"], "⚡ Frag")
+        self.assertEqual(entry["color"], "cyan")
+
+    def test_fragmentation_word_still_matches(self):
+        """«fragmentation» (граница слева) — валидное событие фрагментации."""
+        entry = self._classify("tcp fragmentation of ClientHello")
+        self.assertEqual(entry["icon"], "⚡ Frag")
+
+    def test_handshake_ok_still_tls_ok(self):
+        entry = self._classify("tls: handshake ok")
+        self.assertEqual(entry["icon"], "✓ TLS OK")
+
+    def test_ok_inside_broker_not_tls_ok(self):
+        """«ok» внутри broker/lookup — НЕ TLS OK (было: handshake.*ok
+        матчило «handshake to broker failed» как успех)."""
+        entry = self._classify("handshake to broker failed")
+        self.assertNotEqual(entry["icon"], "✓ TLS OK")
+
+    def test_new_connection_still_accept(self):
+        entry = self._classify("inbound: new connection from 192.0.2.1")
+        self.assertEqual(entry["icon"], "↓ Accept")
+
+    def test_renewed_connection_not_accept(self):
+        """«new» внутри renewed — НЕ Accept (границы слова)."""
+        entry = self._classify("lease renewed connection pool")
+        self.assertNotEqual(entry["icon"], "↓ Accept")
+
+    def test_accepted_still_accept(self):
+        entry = self._classify("accepted tcp:192.0.2.1:54321")
+        self.assertEqual(entry["icon"], "↓ Accept")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

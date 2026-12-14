@@ -591,26 +591,28 @@ class TestFlow(unittest.TestCase):
 
     def test_full_flow_applies_choice(self):
         changes, reh, cache = self._flow(["y", "1", "y", ""], active=True)
-        changes.assert_called_once_with("162.159.192.6:2408")
+        # bug 1.4: применение передаёт RTT кандидата (для сообщения
+        # «RTT-кандидат найден»); живость проверяет handshake-проба внутри.
+        changes.assert_called_once_with("162.159.192.6:2408", rtt_ms=57.0)
         reh.assert_called_once()          # туннель был активен → ре-хендшейк
         cache.assert_called_once()        # топ-5 в кэш Endpoint Manager
 
     def test_fast_mode_no_probes(self):
         changes, reh, _ = self._flow(["n", "2", "y", ""])
-        changes.assert_called_once_with("188.114.96.68:2408")
+        changes.assert_called_once_with("188.114.96.68:2408", rtt_ms=58.0)
         reh.assert_not_called()
 
     def test_p_key_fills_columns_without_rescan(self):
         # n → таблица без данных → P → проба по тем же строкам → выбор
         changes, reh, cache = self._flow(["n", "p", "1", "y", ""], active=True)
-        changes.assert_called_once_with("162.159.192.6:2408")
+        changes.assert_called_once_with("162.159.192.6:2408", rtt_ms=57.0)
         reh.assert_called_once()          # прод был активен — ре-хендшейк
         cache.assert_called_once()        # кэш от скана, не от пробы
 
     def test_p_key_ru_layout(self):
         # «з» — та же физическая клавиша P на русской раскладке
         changes, _, _ = self._flow(["n", "з", "1", "y", ""])
-        changes.assert_called_once_with("162.159.192.6:2408")
+        changes.assert_called_once_with("162.159.192.6:2408", rtt_ms=57.0)
 
     def test_p_ignored_after_probe(self):
         # после пробы P в промпте нет; «p» трактуется как неверный номер

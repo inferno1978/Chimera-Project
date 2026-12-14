@@ -18,6 +18,11 @@ chimera/modules/tg_client_bot.py
     попадают в текст ответов. Только то, что нужно клиенту для подключения.
   • Rate-limit: 1 команда / 2 сек на пользователя (защита от спама QR).
 
+Баг 1.2 (c): cleanup_dead_bindings() вычищает из tg_client_bot_map.json
+привязки-трупы (uuid/email удалённого пользователя либо больше не
+разрешающиеся в users.json) — вызывается при удалении пользователя
+(users_manager) и при обновлении списка привязок/меню бота.
+
 Команды бота:
   /start [token]  — приветствие + привязка аккаунта (один раз)
   /config         — список ссылок для всех активных протоколов + inline-кнопки
@@ -159,6 +164,64 @@ def client_map_save(data: dict) -> None:
     _CLIENT_MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CLIENT_MAP_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False))
     _CLIENT_MAP_FILE.chmod(0o600)
+
+
+def cleanup_dead_bindings(dead_uuids: Optional[set] = None,
+                           dead_emails: Optional[set] = None) -> int:
+    """
+    Удаляет из карты привязок записи-трупы (баг 1.2).
+
+    Удаление пользователя VLESS оставляло в tg_client_bot_map.json
+    висячие привязки: бот (lookup_user_by_tg_id → _find_user_by_uuid в
+    users.json) всё равно отвечает «вы не зарегистрированы», но запись
+    вечно висела в списке привязок и в счётчике меню. Критерий мёртвой
+    записи (любое из):
+      • uuid записи входит в dead_uuids (явно переданные удалённые uuid);
+      • email записи входит в dead_emails;
+      • uuid/email записи больше не разрешаются в users.json (только если
+        users.json читается и НЕ пуст — при временно недоступной базе
+        карту не вычищаем целиком).
+
+    Перепривязка TG-аккаунта на чужого пользователя НЕ выполняется —
+    это была бы подмена учётки; пользователь привяжется заново
+    invite-токеном (админ выдаёт новый через меню TC → 4).
+
+    Возвращает число удалённых записей. Идемпотентно: повторный вызов
+    возвращает 0. Вызывается при удалении пользователя
+    (users_manager.rebind_after_user_delete) и при обновлении списка
+    привязок в меню (баг 1.2c).
+    """
+    data = client_map_load()
+    if not data:
+        return 0
+    dead_uuids = {str(u) for u in (dead_uuids or set()) if u}
+    dead_emails = {str(e).strip().lower() for e in (dead_emails or set()) if e}
+    users = _read_users()
+    live_uuids = {str(u.get("uuid", "") or "") for u in users}
+    live_emails = {str(u.get("email", "") or "").strip().lower() for u in users}
+    removed = 0
+    for tg_id in list(data.keys()):
+        info = data.get(tg_id)
+        if not isinstance(info, dict):
+            continue
+        b_uuid = str(info.get("uuid", "") or "")
+        b_email = str(info.get("email", "") or "").strip().lower()
+        dead = False
+        if b_uuid and b_uuid in dead_uuids:
+            dead = True
+        elif b_email and b_email in dead_emails:
+            dead = True
+        elif b_uuid and live_uuids and b_uuid not in live_uuids:
+            dead = True
+        elif b_email and live_emails and b_email not in live_emails:
+            dead = True
+        if dead:
+            del data[tg_id]
+            removed += 1
+    if removed:
+        client_map_save(data)
+        _log("INFO", f"cleanup_dead_bindings: удалено записей-трупов: {removed}")
+    return removed
 
 
 def client_bot_running() -> bool:
@@ -1921,6 +1984,16 @@ def do_tg_client_bot_menu() -> None:
         rate_s    = cfg.get("rate_limit_seconds", 2)
         invites   = cfg.get("invite_tokens", {})
         active_invites = {k: v for k, v in invites.items() if not v.get("used")}
+        # Баг 1.2 (c): чистим привязки-трупы при обновлении меню — иначе
+        # счётчик «Привязано TG» врёт, а записи удалённых пользователей
+        # висят вечно (вызов идемпотентен, при отсутствии изменений — no-op).
+        try:
+            _dead_removed = cleanup_dead_bindings()
+            if _dead_removed:
+                _info(f"Удалено устаревших привязок: {_dead_removed} "
+                      "(пользователь больше не существует)")
+        except Exception:
+            pass
         mapping   = client_map_load()
 
         configured = bool(token and admin_id)
@@ -2154,9 +2227,21 @@ def _menu_client_invite(cfg: dict) -> None:
 
 
 def _menu_client_list_bindings() -> None:
-    """Показывает список привязок TG user_id -> VLESS user."""
+    """Показывает список привязок TG user_id -> VLESS user.
+
+    Баг 1.2 (c): это экран-обновление карты — перед показом чистим
+    привязки-трупы (пользователь удалён), чтобы админ видел только
+    живые связки.
+    """
     os.system("clear")
     print()
+    try:
+        _removed = cleanup_dead_bindings()
+        if _removed:
+            _info(f"Удалено устаревших привязок: {_removed} "
+                  "(пользователь больше не существует)")
+    except Exception:
+        pass
     mapping = client_map_load()
     _box_top("👥  Привязанные TG-аккаунты")
     if not mapping:
@@ -2220,6 +2305,7 @@ __all__ = [
     "client_bot_save",
     "client_map_load",
     "client_map_save",
+    "cleanup_dead_bindings",
     "issue_invite_token",
     "bind_telegram_user",
     "lookup_user_by_tg_id",

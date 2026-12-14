@@ -12,10 +12,31 @@ Unit-тесты для chimera/modules/warp.py.
   5. _score_probe — скоринг probe-результата
   6. _detect_ssh_client_ip — определение IP SSH-клиента
   7. _warp_is_installed — проверка установки
+  8. BUG 1.4 — авторитетная handshake-проба Endpoint (UDP, не TCP):
+     _probe_endpoint_handshake (alive/dead/unverified, wg set/set-restore
+     последовательность, восстановление исходного endpoint + allowed-ips +
+     keepalive, подъём/остановка сервиса при опущенном туннеле, деградация
+     без wg-утилиты/ключей, никакой TCP-пробы), _pick_best_endpoint
+     (живость текущего по свежести runtime-handshake, не TCP),
+     _change_warp_endpoint (handshake-гейт ДО изменений, идемпотентность,
+     точные причины отказа: запись конфига / wg-quick / handshake-timeout,
+     откат с восстановлением бэкапа).
+  9. BUG 1.4 — SELECTIVE-диагностика Google AI: _diagnose_selective_target
+     (классы endpoint_dead / not_routed / service_blocked / ok),
+     _selective_diag_advice (разделение «эндпоинт мёртв» ≠ «сервис
+     отвергает выходной IP Cloudflare»), _selective_diag_targets.
+ 10. BUG 1.4 — резолвер SELECTIVE: _doh_resolve_domain (DoH-первым, все
+     A-записи, fallback), _resolve_domains_detailed (честные отказы),
+     _warp_apply_selective_mode (полный/частичный отказ резолва — явные
+     предупреждения, не тихий «успех»), _standalone_sync (лог действий,
+     консервативность: полный отказ — маршруты не трогаем, частичный — не
+     снимаем старые).
 """
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -231,6 +252,909 @@ class TestWarpIsInstalled(unittest.TestCase):
         self._cfg.write_text("x")
         with self._patch():
             self.assertTrue(_warp_is_installed())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  BUG 1.4 — авторитетная handshake-проба Endpoint (UDP, не TCP)
+# ═════════════════════════════════════════════════════════════════════════════
+WG_CONF_KEYS = (
+    "[Interface]\n"
+    "PrivateKey = PRIVKEYBASE64\n"
+    "Address = 172.16.0.2/32\n"
+    "Table = off\n\n"
+    "[Peer]\n"
+    "PublicKey = PUBKEY\n"
+    "Endpoint = 162.159.192.1:2408\n"
+    "AllowedIPs = 0.0.0.0/0, ::/0\n"
+    "PersistentKeepalive = 25\n"
+)
+
+
+class _FakeTime:
+    """Контроль времени для handshake-пробы: sleep двигает часы (poll-циклы
+    пролетают мгновенно), time() предсказуем."""
+
+    def __init__(self, start=1_700_000_000.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, s):
+        self.sleeps.append(float(s))
+        self.now += float(s)
+
+    def strftime(self, fmt, *a):  # на случай случайных вызовов
+        import time as _t
+        return _t.strftime(fmt, *_a)
+
+
+class WgRunner:
+    """Мок warp._run для handshake-пробы: сценарные ответы по подстроке
+    (первое совпадение в порядке вставки — конкретные ключи раньше общих),
+    журнал всех вызовов argv-строками, последовательные значения
+    latest-handshakes (по одному на вызов, дальше default)."""
+
+    def __init__(self, iface_up=True, endpoint="162.159.192.1:2408",
+                 allowed=("0.0.0.0/0", "::/0"), handshake_seq=(),
+                 handshake_default=0, set_rc=0, set_err="",
+                 iface_after_start=False):
+        self.iface_up = iface_up
+        self.endpoint = endpoint
+        self.allowed = list(allowed)
+        self.handshake_seq = list(handshake_seq)
+        self.handshake_default = handshake_default
+        self.set_rc = set_rc
+        self.set_err = set_err
+        self.iface_after_start = iface_after_start
+        self.calls: list[str] = []
+        self.wg_sets: list[str] = []
+        self._hs_calls = 0
+
+    def _cp(self, cmd, rc=0, stdout="", stderr=""):
+        return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+
+    def __call__(self, cmd, capture=False, check=False, quiet=False,
+                 cwd=None, env=None):
+        cmd = [str(a) for a in cmd]
+        j = " ".join(cmd)
+        self.calls.append(j)
+        # порядок сопоставления: специфичные ключи РАНЬШЕ общих
+        if "wg show wg-warp latest-handshakes" in j:
+            idx = self._hs_calls
+            self._hs_calls += 1
+            val = (self.handshake_seq[idx] if idx < len(self.handshake_seq)
+                   else self.handshake_default)
+            return self._cp(cmd, 0, stdout=f"PUBKEY\t{val}\n")
+        if "wg show wg-warp endpoints" in j:
+            return self._cp(cmd, 0, stdout=f"PUBKEY\t{self.endpoint}\n")
+        if "wg show wg-warp allowed-ips" in j:
+            return self._cp(cmd, 0, stdout="PUBKEY\t" + "\t".join(self.allowed) + "\n")
+        if "wg show wg-warp peers" in j:
+            return self._cp(cmd, 0, stdout="PUBKEY\n")
+        if "wg show interfaces" in j:
+            return self._cp(cmd, 0, stdout=("wg-warp\n" if self.iface_up else ""))
+        if j.startswith("wg set"):
+            self.wg_sets.append(j)
+            return self._cp(cmd, self.set_rc, stderr=self.set_err)
+        if "systemctl is-active" in j:
+            return self._cp(cmd, 0, stdout="active\n")
+        if "systemctl start" in j and self.iface_after_start:
+            self.iface_up = True
+            return self._cp(cmd, 0)
+        return self._cp(cmd, 0)
+
+
+class _ProbeCase(unittest.TestCase):
+    """База для handshake-пробы: fake _core, tmp-конфиг с ключами, время."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.modules["chimera._core"].STATE_FILE = self.tmp / "state.json"
+        import chimera.modules.warp as w
+        self.warp = w
+        self._patches = [
+            patch.object(w, "WG_CONFIG", self.tmp / "wg-warp.conf"),
+            patch.object(w, "WG_CONFIG_ENDPOINT_BACKUP",
+                         self.tmp / "wg-warp.conf.endpoint-backup"),
+            patch.object(w, "command_exists", return_value=True),
+            patch.object(w, "info"),
+            patch.object(w, "success"),
+            patch.object(w, "warn"),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "wg-warp.conf").write_text(WG_CONF_KEYS)
+        self.addCleanup(self._rmtree)
+
+    def _rmtree(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestProbeEndpointHandshake(_ProbeCase):
+    """_probe_endpoint_handshake — авторитетная UDP-handshake-проба (bug 1.4)."""
+
+    def test_alive_and_original_endpoint_restored(self):
+        """Handshake появился → alive; исходный endpoint/allowed-ips/keepalive
+        ГАРАНТИРОВАННО восстановлены ( wg set ... endpoint <исходный> после
+        пробы кандидата)."""
+        runner = WgRunner(handshake_seq=[1_700_000_000, 1_700_000_006,
+                                         1_700_000_008])
+        fake_time = _FakeTime()
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", fake_time):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "alive")
+        self.assertIn("162.159.192.7:2408", res["reason"])
+
+        sets = runner.wg_sets
+        # кандидат: remove → re-add с endpoint=кандидат, keepalive=1
+        self.assertTrue(any(
+            "peer PUBKEY remove" in s for s in sets), msg=sets)
+        cand_set = [s for s in sets if "endpoint 162.159.192.7:2408" in s
+                    and "persistent-keepalive 1" in s]
+        self.assertEqual(len(cand_set), 1, msg=sets)
+        self.assertIn("allowed-ips 0.0.0.0/0,::/0", cand_set[0])
+        # восстановление: исходный endpoint + allowed-ips + keepalive=1,
+        # затем штатный keepalive=25 из конфига
+        restore = [s for s in sets if "endpoint 162.159.192.1:2408" in s]
+        self.assertEqual(len(restore), 2, msg=sets)  # keepalive=1 и keepalive=25
+        self.assertIn("allowed-ips 0.0.0.0/0,::/0", restore[0])
+        self.assertIn("persistent-keepalive 1", restore[0])
+        self.assertIn("persistent-keepalive 25", restore[1])
+        # восстановление — ПОСЛЕ установки кандидата
+        self.assertLess(sets.index(cand_set[0]), sets.index(restore[0]))
+        # конфиг не тронут (runtime-only проба)
+        self.assertEqual((self.tmp / "wg-warp.conf").read_text(), WG_CONF_KEYS)
+
+    def test_dead_no_handshake_bounded_wait(self):
+        """Handshake не появился за ENDPOINT_HANDSHAKE_WAIT_SEC → dead (не
+        unverified!), ожидание bounded: ровно wait/poll итераций."""
+        runner = WgRunner(handshake_seq=[0], handshake_default=0)
+        fake_time = _FakeTime()
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", fake_time):
+            res = self.warp._probe_endpoint_handshake("162.159.193.7:500")
+        self.assertEqual(res["status"], "dead")
+        self.assertIn("handshake", res["reason"])
+        self.assertIn("не проходит", res["reason"])
+        # bounded: 5.0 c / 0.5 c = 10 poll-итераций
+        self.assertEqual(len(fake_time.sleeps), 10, msg=fake_time.sleeps)
+        # исходный endpoint всё равно восстановлен
+        restore = [s for s in runner.wg_sets
+                   if "endpoint 162.159.192.1:2408" in s]
+        self.assertEqual(len(restore), 2, msg=runner.wg_sets)
+
+    def test_no_tcp_probe_used(self):
+        """Проба НЕ использует TCP-коннект — только wg set/show (сам баг 1.4:
+        UDP-only WireGuard нельзя проверять TCP)."""
+        runner = WgRunner(handshake_seq=[0, 1_700_000_005])
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", _FakeTime()), \
+             patch.object(self.warp, "_tcp_probe") as m_tcp, \
+             patch.object(self.warp, "_icmp_probe") as m_icmp:
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "alive")
+        m_tcp.assert_not_called()
+        m_icmp.assert_not_called()
+
+    def test_unverified_no_wg_binary(self):
+        """Нет утилиты wg → ЧЕСТНАЯ деградация «не можем проверить», не ложное
+        «эндпоинт не отвечает»; ни одной команды не выполняется."""
+        runner = WgRunner()
+        with patch.object(self.warp, "command_exists", return_value=False), \
+             patch.object(self.warp, "_run", runner):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "unverified")
+        self.assertIn("wg", res["reason"])
+        self.assertEqual(runner.calls, [])
+
+    def test_unverified_no_keys(self):
+        """Конфиг без ключей → unverified «нет ключей», без ложного отказа."""
+        (self.tmp / "wg-warp.conf").write_text("[Interface]\nPrivateKey = x\n")
+        runner = WgRunner()
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", _FakeTime()):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "unverified")
+        self.assertIn("нет ключей", res["reason"])
+
+    def test_unverified_bad_endpoint_format(self):
+        for bad in ("noport", "162.159.192.7:notaport", "nonexistent.invalid:2408"):
+            with patch.object(self.warp, "_run", WgRunner()), \
+                 patch.object(self.warp, "time", _FakeTime()), \
+                 patch.object(self.warp.socket, "gethostbyname",
+                              side_effect=OSError("no dns")):
+                res = self.warp._probe_endpoint_handshake(bad)
+            self.assertEqual(res["status"], "unverified", msg=bad)
+
+    def test_unverified_wg_set_rejected_but_peer_restored(self):
+        """wg set отклонил кандидата (rc≠0) → unverified с причиной, НО пир
+        уже был удалён — восстановление исходного endpoint обязательно."""
+        runner = WgRunner(set_rc=1, set_err="Invalid endpoint",
+                          handshake_seq=[1_700_000_000])
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", _FakeTime()):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "unverified")
+        self.assertIn("wg set", res["reason"])
+        restore = [s for s in runner.wg_sets
+                   if "endpoint 162.159.192.1:2408" in s]
+        self.assertEqual(len(restore), 2, msg=runner.wg_sets)
+
+    def test_down_tunnel_started_and_stopped_by_probe(self):
+        """Туннель опущен → проба поднимает сервис на время проверки и
+        ОСТАНАВЛИВАЕТ обратно (состояние системы не меняется)."""
+        runner = WgRunner(iface_up=False, iface_after_start=True,
+                          handshake_seq=[0, 0, 1_700_000_020])
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", _FakeTime()):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "alive")
+        self.assertIn("systemctl start wg-quick@wg-warp", runner.calls)
+        self.assertIn("systemctl stop wg-quick@wg-warp", runner.calls)
+        # stop — после восстановления пира
+        self.assertLess(runner.calls.index("systemctl stop wg-quick@wg-warp"),
+                        len(runner.calls))
+
+    def test_iface_never_ups_unverified_and_stopped(self):
+        """Интерфейс не поднимается → unverified; сервис, поднятый пробой,
+        останавливается обратно (не оставляем полусостояние)."""
+        runner = WgRunner(iface_up=False)  # start не помогает
+        fake_time = _FakeTime()
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "time", fake_time):
+            res = self.warp._probe_endpoint_handshake("162.159.192.7:2408")
+        self.assertEqual(res["status"], "unverified")
+        self.assertIn("не поднимается", res["reason"])
+        self.assertIn("systemctl stop wg-quick@wg-warp", runner.calls)
+
+
+class TestChangeWarpEndpoint(_ProbeCase):
+    """_change_warp_endpoint — handshake-гейт, точные причины, идемпотентность."""
+
+    def _apply_env(self, mode="selective"):
+        """Окружение применения: state-геттеры, применение режима,
+        пост-верификация (handshake OK, нода не в ЧС, Telegram 5/5)."""
+        state = {"WARP_MODE": mode, "WARP_SSH_CLIENT_IP": "203.0.113.77",
+                 "WARP_CUSTOM_IPS": [], "WARP_CUSTOM_DOMAINS": []}
+        runner = WgRunner()
+        return state, runner
+
+    def test_dead_endpoint_rejected_before_any_change(self):
+        """Мёртвый кандидат (handshake не проходит) отклоняется ДО записи
+        конфига/рестарта — прежний endpoint сохранён (класс отказа №1)."""
+        runner = WgRunner()
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: d), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "dead",
+                                        "reason": "handshake с 162.159.192.7:2408 "
+                                                  "не проходит в течение 5 с"}) as m_probe, \
+             patch.object(self.warp, "warn") as m_warn:
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408", rtt_ms=57.0)
+        self.assertFalse(ok)
+        m_probe.assert_called_once_with("162.159.192.7:2408")
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("Эндпоинт недоступен: WireGuard handshake не проходит"
+                            in t for t in warn_texts), msg=warn_texts)
+        self.assertTrue(any("другой эндпоинт/порт из пула" in t
+                            for t in warn_texts), msg=warn_texts)
+        # конфиг не тронут, рестартов не было
+        self.assertEqual((self.tmp / "wg-warp.conf").read_text(), WG_CONF_KEYS)
+        self.assertFalse(any("systemctl" in c for c in runner.calls))
+
+    def test_alive_applies_writes_config_and_verifies(self):
+        """Живой кандидат: handshake подтверждён → конфиг записан → рестарт →
+        пост-верификация → успех, бэкап удалён."""
+        state, runner = self._apply_env()
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: state.get(k, d)), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "alive", "reason": "ok"}), \
+             patch.object(self.warp, "_verify_warp_handshake",
+                          return_value=(True, True)) as m_verify, \
+             patch.object(self.warp, "_apply_mode") as m_apply, \
+             patch.object(self.warp, "_fetch_trace_meta",
+                          return_value=("AMS", "NL", True)), \
+             patch.object(self.warp, "_colo_blacklist", return_value=[]), \
+             patch.object(self.warp, "_ext_state_save"), \
+             patch.object(self.warp, "_endpoint_history_add") as m_hist, \
+             patch.object(self.warp, "_state_set"), \
+             patch.object(self.warp, "_warp_state_save_autonomously"), \
+             patch.object(self.warp, "info") as m_info, \
+             patch.object(self.warp, "success"), \
+             patch.object(self.warp, "warn"), \
+             patch("chimera.modules.warp_telegram_probe.probe_all_dcs",
+                   return_value={"warp_up": True, "ok": True}) as m_tg, \
+             patch("chimera.modules.warp_telegram_probe.telegram_status_str",
+                   return_value="Telegram: 5/5"):
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408", rtt_ms=57.0)
+        self.assertTrue(ok)
+        m_verify.assert_called_once()
+        m_apply.assert_called_once()
+        m_hist.assert_called_once_with("162.159.192.7:2408")
+        m_tg.assert_called_once()
+        conf = (self.tmp / "wg-warp.conf").read_text()
+        self.assertIn("Endpoint = 162.159.192.7:2408", conf)
+        self.assertNotIn("162.159.192.1", conf)
+        # формат остального конфига сохранён
+        self.assertIn("PrivateKey = PRIVKEYBASE64", conf)
+        self.assertIn("PersistentKeepalive = 25", conf)
+        self.assertFalse((self.tmp / "wg-warp.conf.endpoint-backup").exists())
+        # этапные сообщения: RTT-кандидат → handshake-проверка → жив
+        info_texts = [c.args[0] for c in m_info.call_args_list]
+        self.assertTrue(any("RTT-кандидат найден" in t and "57.0" in t
+                            for t in info_texts), msg=info_texts)
+        self.assertTrue(any("handshake-проверка" in t for t in info_texts),
+                        msg=info_texts)
+
+    def test_unverified_probe_proceeds_with_postverify(self):
+        """Проба недоступна (нет wg/ключей) → честное «не можем проверить» и
+        применение ПРОДОЛЖАЕТСЯ — страховка: пост-примен верификация."""
+        state, runner = self._apply_env()
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: state.get(k, d)), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "unverified",
+                                        "reason": "утилита wg не найдена"}), \
+             patch.object(self.warp, "_verify_warp_handshake",
+                          return_value=(True, True)), \
+             patch.object(self.warp, "_apply_mode"), \
+             patch.object(self.warp, "_fetch_trace_meta",
+                          return_value=(None, None, True)), \
+             patch.object(self.warp, "_colo_blacklist", return_value=[]), \
+             patch.object(self.warp, "_ext_state_save"), \
+             patch.object(self.warp, "_endpoint_history_add"), \
+             patch.object(self.warp, "_state_set"), \
+             patch.object(self.warp, "_warp_state_save_autonomously"), \
+             patch.object(self.warp, "info") as m_info, \
+             patch.object(self.warp, "success"), \
+             patch.object(self.warp, "warn"), \
+             patch("chimera.modules.warp_telegram_probe.probe_all_dcs",
+                   return_value={"warp_up": True, "ok": True}), \
+             patch("chimera.modules.warp_telegram_probe.telegram_status_str",
+                   return_value="Telegram: 5/5"):
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408")
+        self.assertTrue(ok)
+        info_texts = [c.args[0] for c in m_info.call_args_list]
+        self.assertTrue(any("Предварительная handshake-проверка недоступна"
+                            in t and "утилита wg не найдена" in t
+                            for t in info_texts), msg=info_texts)
+        self.assertIn("Endpoint = 162.159.192.7:2408",
+                      (self.tmp / "wg-warp.conf").read_text())
+
+    def test_idempotent_same_endpoint_noop(self):
+        """Повторное применение того же Endpoint — no-op с True, проба и
+        рестарт не выполняются."""
+        runner = WgRunner()
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake") as m_probe:
+            ok = self.warp._change_warp_endpoint("162.159.192.1:2408")
+        self.assertTrue(ok)
+        m_probe.assert_not_called()
+        self.assertFalse(any("systemctl" in c for c in runner.calls))
+        self.assertEqual((self.tmp / "wg-warp.conf").read_text(), WG_CONF_KEYS)
+
+    def test_handshake_timeout_after_apply_rolls_back(self):
+        """Рестарт OK, но handshake не проходит ПОСЛЕ применения → точная
+        причина (класс №1) + откат бэкапа + переприменение режима."""
+        state, runner = self._apply_env()
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: state.get(k, d)), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "alive", "reason": "ok"}), \
+             patch.object(self.warp, "_verify_warp_handshake",
+                          return_value=(False, False)), \
+             patch.object(self.warp, "_restore_endpoint_backup") as m_restore, \
+             patch.object(self.warp, "_apply_mode") as m_apply, \
+             patch.object(self.warp, "warn") as m_warn:
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408")
+        self.assertFalse(ok)
+        m_restore.assert_called_once()
+        m_apply.assert_called_once()
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("Смена Endpoint не удалась" in t
+                            for t in warn_texts), msg=warn_texts)
+        self.assertTrue(any("WireGuard handshake не проходит" in t
+                            for t in warn_texts), msg=warn_texts)
+
+    def test_wgquick_error_precise_reason(self):
+        """Рестарт упал → точная причина «wg-quick не смог перезапустить»,
+        не безликое «не подтверждено»."""
+        state, runner = self._apply_env()
+
+        class _RestartFail(WgRunner):
+            def __call__(self, cmd, **kw):
+                cp = super().__call__(cmd, **kw)
+                if "systemctl restart" in " ".join(str(a) for a in cmd):
+                    return subprocess.CompletedProcess(
+                        [str(a) for a in cmd], 1, stdout="",
+                        stderr="Job for wg-quick@wg-warp.service failed")
+                return cp
+
+        runner = _RestartFail()
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: state.get(k, d)), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "alive", "reason": "ok"}), \
+             patch.object(self.warp, "_restore_endpoint_backup"), \
+             patch.object(self.warp, "_apply_mode"), \
+             patch.object(self.warp, "warn") as m_warn:
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408")
+        self.assertFalse(ok)
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("wg-quick не смог перезапустить" in t
+                            and "failed" in t for t in warn_texts),
+                        msg=warn_texts)
+
+    def test_config_write_error_precise_reason(self):
+        """Запись конфига упала → точная причина «Не удалось записать конфиг»,
+        бэкап удалён, прежний endpoint сохранён."""
+        state, runner = self._apply_env()
+        cfg = MagicMock()
+        cfg.exists.return_value = True
+        cfg.read_text.return_value = WG_CONF_KEYS
+        cfg.write_text.side_effect = OSError("read-only file system")
+        with patch.object(self.warp, "WG_CONFIG", cfg), \
+             patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: state.get(k, d)), \
+             patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp, "_probe_endpoint_handshake",
+                          return_value={"endpoint": "162.159.192.7:2408",
+                                        "status": "alive", "reason": "ok"}), \
+             patch.object(self.warp, "_restore_endpoint_backup") as m_restore, \
+             patch.object(self.warp, "warn") as m_warn:
+            ok = self.warp._change_warp_endpoint("162.159.192.7:2408")
+        self.assertFalse(ok)
+        m_restore.assert_not_called()  # конфиг не изменился — рестартать нечего
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("Не удалось записать конфиг" in t
+                            and "read-only" in t for t in warn_texts),
+                        msg=warn_texts)
+        self.assertFalse(
+            (self.tmp / "wg-warp.conf.endpoint-backup").exists())
+
+    def test_no_tcp_gate_in_source(self):
+        """Контракт исходника: в _change_warp_endpoint больше нет TCP-гейта
+        (bug 1.4 — корень ложных «эндпоинт не отвечает (TCP)»)."""
+        src = (_PROJECT_ROOT / "chimera" / "modules" / "warp.py").read_text(
+            encoding="utf-8")
+        body = src.split("def _change_warp_endpoint")[1].split("\ndef ")[0]
+        self.assertNotIn("tcp_ok", body)
+        self.assertNotIn("не отвечает (TCP)", src)
+
+
+class TestPickBestEndpoint(_ProbeCase):
+    """_pick_best_endpoint — живость текущего по runtime-handshake, не TCP."""
+
+    CAND = [{"endpoint": "162.159.192.7:2408", "tcp_ok": True,
+             "icmp_ok": False, "rtt_ms": 40.0}]
+
+    def test_current_dead_by_handshake_recommends_best(self):
+        """Текущий без свежего handshake → рекомендован лучший кандидат,
+        даже если у него нет ICMP (UDP-эндпоинты TCP/ICMP-зондам не доверяют)."""
+        with patch.object(self.warp, "_get_warp_endpoint_full",
+                          return_value="162.159.192.1:2408"), \
+             patch.object(self.warp, "_tunnel_handshake_fresh",
+                          return_value=False):
+            best, reason = self.warp._pick_best_endpoint(self.CAND)
+        self.assertEqual(best, "162.159.192.7:2408")
+        self.assertIn("не подтверждён живым", reason)
+
+    def test_current_alive_rtt_unmeasurable_keeps_current(self):
+        """Туннель жив, но RTT текущего TCP-зондом не меряется (типичный кейс
+        бага 1.4: TCP к портам WARP дропается) — «мёртвым» не объявляется."""
+        with patch.object(self.warp, "_get_warp_endpoint_full",
+                          return_value="162.159.192.1:2408"), \
+             patch.object(self.warp, "_tunnel_handshake_fresh",
+                          return_value=True), \
+             patch.object(self.warp, "_probe_single_endpoint",
+                          return_value={"tcp_ok": False, "icmp_ok": False,
+                                        "rtt_ms": None}):
+            best, reason = self.warp._pick_best_endpoint(self.CAND)
+        self.assertIsNone(best)
+        self.assertIn("не измеряется", reason)
+
+    def test_current_alive_faster_candidate_recommended(self):
+        with patch.object(self.warp, "_get_warp_endpoint_full",
+                          return_value="162.159.192.1:2408"), \
+             patch.object(self.warp, "_tunnel_handshake_fresh",
+                          return_value=True), \
+             patch.object(self.warp, "_probe_single_endpoint",
+                          return_value={"tcp_ok": True, "icmp_ok": True,
+                                        "rtt_ms": 100.0}):
+            best, reason = self.warp._pick_best_endpoint(self.CAND)
+        self.assertEqual(best, "162.159.192.7:2408")
+        self.assertIn("быстрее", reason)
+
+    def test_current_alive_small_gain_keeps_current(self):
+        with patch.object(self.warp, "_get_warp_endpoint_full",
+                          return_value="162.159.192.1:2408"), \
+             patch.object(self.warp, "_tunnel_handshake_fresh",
+                          return_value=True), \
+             patch.object(self.warp, "_probe_single_endpoint",
+                          return_value={"tcp_ok": True, "icmp_ok": True,
+                                        "rtt_ms": 50.0}):
+            best, _ = self.warp._pick_best_endpoint(self.CAND)
+        self.assertIsNone(best)
+
+    def test_empty_candidates(self):
+        best, reason = self.warp._pick_best_endpoint([])
+        self.assertIsNone(best)
+        self.assertIn("пуст", reason)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  BUG 1.4 — SELECTIVE-диагностика (Google AI / Gemini)
+# ═════════════════════════════════════════════════════════════════════════════
+class TestSelectiveDiagnostics(_ProbeCase):
+    """_diagnose_selective_target — классификация отказов SELECTIVE-целей."""
+
+    def _diag(self, target="ai.example", service_active=True,
+              handshake=None, trace=("AMS", "NL", True), resolve=None,
+              route_get="203.0.113.10 dev wg-warp src 172.16.0.2",
+              curl_rc=0, curl_stdout="404", curl_stderr=""):
+        hs = handshake if handshake is not None else 1_700_000_000
+        runner = WgRunner(handshake_default=hs)
+
+        def fake_run(cmd, **kw):
+            j = " ".join(str(a) for a in cmd)
+            if j.startswith("curl"):
+                return subprocess.CompletedProcess(
+                    [str(a) for a in cmd], curl_rc, stdout=curl_stdout,
+                    stderr=curl_stderr)
+            return runner(cmd, **kw)
+
+        resolve = resolve if resolve is not None else (["203.0.113.10"], None)
+        with patch.object(self.warp, "_warp_service_active",
+                          return_value=service_active), \
+             patch.object(self.warp, "_wg_latest_handshake", return_value=hs), \
+             patch.object(self.warp, "_fetch_trace_meta", return_value=trace), \
+             patch.object(self.warp, "_resolve_domain_ipv4",
+                          return_value=resolve), \
+             patch.object(self.warp, "_route_get", return_value=route_get), \
+             patch.object(self.warp, "_run", fake_run), \
+             patch.object(self.warp, "time", _FakeTime()):
+            return self.warp._diagnose_selective_target(target)
+
+    def test_class_endpoint_dead_service_inactive(self):
+        res = self._diag(service_active=False)
+        self.assertEqual(res["class"], "endpoint_dead")
+        self.assertIn("не активен", res["detail"])
+
+    def test_class_endpoint_dead_no_handshake(self):
+        res = self._diag(handshake=0)
+        self.assertEqual(res["class"], "endpoint_dead")
+        self.assertIn("handshake", res["detail"])
+
+    def test_class_endpoint_dead_stale_handshake(self):
+        fake_time = _FakeTime(start=1_700_000_000.0 + 10_000)
+        with patch.object(self.warp, "_warp_service_active", return_value=True), \
+             patch.object(self.warp, "_wg_latest_handshake",
+                          return_value=1_700_000_000), \
+             patch.object(self.warp, "time", fake_time):
+            res = self.warp._diagnose_selective_target("ai.example")
+        self.assertEqual(res["class"], "endpoint_dead")
+        self.assertIn("несвежий", res["detail"])
+
+    def test_class_endpoint_dead_trace_off(self):
+        """trace-курл сам не прошёл (warp=off) → первый класс отказа."""
+        res = self._diag(trace=(None, None, False))
+        self.assertEqual(res["class"], "endpoint_dead")
+        self.assertIn("warp=off", res["detail"])
+
+    def test_class_not_routed_resolve_failure(self):
+        """Цель не резолвится — SELECTIVE-правила не могут её покрыть."""
+        res = self._diag(resolve=([], "gaierror: Name or service not known"))
+        self.assertEqual(res["class"], "not_routed")
+        self.assertIn("не резолвится", res["detail"])
+
+    def test_class_not_routed_route_outside_tunnel(self):
+        """Туннель жив, но ip route get уводит мимо wg-warp (ротация IP)."""
+        res = self._diag(route_get="203.0.113.10 via 192.0.2.1 dev ens3")
+        self.assertEqual(res["class"], "not_routed")
+        self.assertIn("мимо wg-warp", res["detail"])
+
+    def test_class_ok_on_404(self):
+        """404 — сервис ГОВОРИТ с нами через туннель (путь жив)."""
+        res = self._diag(curl_stdout="404")
+        self.assertEqual(res["class"], "ok")
+        self.assertIn("404", res["detail"])
+
+    def test_class_service_blocked_on_403(self):
+        """Туннель жив (warp=on), но 403 — выходной IP Cloudflare отвергнут."""
+        res = self._diag(curl_stdout="403")
+        self.assertEqual(res["class"], "service_blocked")
+        self.assertIn("туннель жив", res["detail"])
+        self.assertIn("403", res["detail"])
+
+    def test_class_service_blocked_on_connect_error(self):
+        """connect/TLS-ошибка при живом trace (warp=on) → второй класс, НЕ
+        «эндпоинт недоступен»."""
+        res = self._diag(curl_rc=7, curl_stdout="",
+                         curl_stderr="curl: (7) Failed to connect to "
+                                    "ai.example port 443: Connection reset")
+        self.assertEqual(res["class"], "service_blocked")
+        self.assertIn("Connection reset", res["detail"])
+
+
+class TestSelectiveDiagAdvice(_ProbeCase):
+    """_selective_diag_advice — тексты классов РАЗДЕЛЕНЫ (bug 1.4)."""
+
+    def test_endpoint_dead_advice(self):
+        headline, advice = self.warp._selective_diag_advice(
+            {"class": "endpoint_dead", "detail": "handshake нет"})
+        self.assertIn("Эндпоинт недоступен: WireGuard handshake не проходит",
+                      headline)
+        self.assertTrue(any("другой эндпоинт/порт из пула" in a for a in advice))
+
+    def test_service_blocked_advice(self):
+        headline, advice = self.warp._selective_diag_advice(
+            {"class": "service_blocked", "detail": "HTTP 403"})
+        self.assertIn("Туннель жив (handshake OK, warp=on)", headline)
+        self.assertIn("выходной IP Cloudflare", headline)
+        self.assertTrue(any("сменить эндпоинт" in a for a in advice))
+        self.assertTrue(any("для Google AI (Gemini) пулы WARP часто непригодны"
+                            in a for a in advice))
+        self.assertTrue(any("AdGuard Home" in a for a in advice))
+
+    def test_not_routed_advice(self):
+        headline, advice = self.warp._selective_diag_advice(
+            {"class": "not_routed", "detail": "мимо wg-warp"})
+        self.assertIn("не маршрутизируется", headline)
+        self.assertTrue(any("SELECTIVE" in a for a in advice))
+
+    def test_ok_advice_no_warning(self):
+        headline, advice = self.warp._selective_diag_advice(
+            {"class": "ok", "detail": "HTTP 200"})
+        self.assertIn("работает через WARP", headline)
+        self.assertEqual(advice, [])
+
+
+class TestSelectiveDiagTargets(_ProbeCase):
+    """_selective_diag_targets — Google AI список первым, без хардкода."""
+
+    def test_google_ai_list_first_then_custom(self):
+        with patch.object(self.warp, "get_enabled_list_domains",
+                          return_value=["ai-one.example", "ai-two.example"]), \
+             patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None:
+                          {"WARP_CUSTOM_DOMAINS": ["mine.example"]}.get(k, d)):
+            targets = self.warp._selective_diag_targets()
+        self.assertEqual(targets, ["ai-one.example", "mine.example"])
+
+    def test_custom_only_when_list_disabled(self):
+        with patch.object(self.warp, "get_enabled_list_domains",
+                          return_value=[]), \
+             patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None:
+                          {"WARP_CUSTOM_DOMAINS": ["mine.example",
+                                                   "other.example"]}.get(k, d)):
+            targets = self.warp._selective_diag_targets()
+        self.assertEqual(targets, ["mine.example"])
+
+    def test_empty_when_nothing(self):
+        with patch.object(self.warp, "get_enabled_list_domains",
+                          return_value=[]), \
+             patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: d):
+            self.assertEqual(self.warp._selective_diag_targets(), [])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  BUG 1.4 — резолвер SELECTIVE (DoH-первым, честные отказы, лог синка)
+# ═════════════════════════════════════════════════════════════════════════════
+class TestResolveHardening(_ProbeCase):
+    """DoH-резолв + честные отказы вместо тихих пустых правил."""
+
+    def _curl_runner(self, doh_answers):
+        """doh_answers: {подстрока URL: (rc, stdout)}; всё остальное rc=0."""
+
+        class _R:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, cmd, **kw):
+                j = " ".join(str(a) for a in cmd)
+                self.calls.append(j)
+                for key, (rc, out) in doh_answers.items():
+                    if key in j:
+                        return subprocess.CompletedProcess(
+                            [str(a) for a in cmd], rc, stdout=out, stderr="")
+                return subprocess.CompletedProcess(
+                    [str(a) for a in cmd], 0, stdout="", stderr="")
+
+        return _R()
+
+    def test_doh_all_a_records(self):
+        body = json.dumps({"Status": 0, "Answer": [
+            {"type": 1, "data": "203.0.113.10"},
+            {"type": 1, "data": "203.0.113.11"},
+            {"type": 5, "data": "cname.example"},  # CNAME — не A
+        ]})
+        runner = self._curl_runner({"1.1.1.1/dns-query": (0, body)})
+        with patch.object(self.warp, "_run", runner):
+            ips = self.warp._doh_resolve_domain("ai.example")
+        self.assertEqual(ips, ["203.0.113.10", "203.0.113.11"])
+
+    def test_doh_second_provider_used(self):
+        """Cloudflare DoH недоступен → Google 8.8.8.8 отдаёт ответ."""
+        body = json.dumps({"Status": 0,
+                           "Answer": [{"type": 1, "data": "203.0.113.20"}]})
+        runner = self._curl_runner({"8.8.8.8/resolve": (0, body)})
+        with patch.object(self.warp, "_run", runner):
+            ips = self.warp._doh_resolve_domain("ai.example")
+        self.assertEqual(ips, ["203.0.113.20"])
+
+    def test_doh_dead_falls_back_to_getaddrinfo(self):
+        """Оба DoH недоступны → системный резолвер (лучше так, чем никак)."""
+        runner = self._curl_runner({})  # все curl rc=0, пустой stdout
+        gai = [(2, 1, 6, "", ("203.0.113.30", 0))]
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp.socket, "getaddrinfo", return_value=gai):
+            ips, err = self.warp._resolve_domain_ipv4("ai.example")
+        self.assertEqual(ips, ["203.0.113.30"])
+        self.assertIsNone(err)
+
+    def test_resolve_failure_reported(self):
+        """DoH мертвы + getaddrinfo gaierror → честная причина отказа."""
+        runner = self._curl_runner({})
+        with patch.object(self.warp, "_run", runner), \
+             patch.object(self.warp.socket, "getaddrinfo",
+                          side_effect=OSError("Name or service not known")):
+            ips, err = self.warp._resolve_domain_ipv4("ai.example")
+        self.assertEqual(ips, [])
+        self.assertIn("Name or service not known", err)
+
+    def test_detailed_resolution_collects_failures(self):
+        body = json.dumps({"Status": 0,
+                           "Answer": [{"type": 1, "data": "203.0.113.10"}]})
+        runner = self._curl_runner({"ai.example": (0, body)})
+
+        def resolve(domain):
+            if domain == "ai.example":
+                return ["203.0.113.10"], None
+            return [], "gaierror: fail"
+
+        with patch.object(self.warp, "_resolve_domain_ipv4",
+                          side_effect=resolve):
+            cidrs, failed = self.warp._resolve_domains_detailed(
+                ["ai.example", "bad.example"])
+        self.assertEqual(cidrs, ["203.0.113.10/32"])
+        self.assertEqual(failed, [("bad.example", "gaierror: fail")])
+
+
+class TestApplySelectiveModeHardening(_ProbeCase):
+    """_warp_apply_selective_mode — отказы резолва НЕ тихие (bug 1.4)."""
+
+    def _apply(self, resolved, failed, domains=("ai.example",)):
+        with patch.object(self.warp, "_clear_active_routes"), \
+             patch.object(self.warp, "_add_route") as m_add, \
+             patch.object(self.warp, "_manage_cron") as m_cron, \
+             patch.object(self.warp, "_warp_state_save_autonomously"), \
+             patch.object(self.warp, "get_enabled_curated_domains",
+                          return_value=[]), \
+             patch.object(self.warp, "_resolve_domains_detailed",
+                          return_value=(resolved, failed)) as m_res, \
+             patch.object(self.warp, "info"), \
+             patch.object(self.warp, "success") as m_ok, \
+             patch.object(self.warp, "warn") as m_warn:
+            self.warp._warp_apply_selective_mode([], list(domains))
+        return m_add, m_cron, m_ok, m_warn
+
+    def test_full_resolve_failure_warns_no_success(self):
+        """Ни один домен не разрешён → предупреждение, «успеха» НЕТ."""
+        m_add, m_cron, m_ok, m_warn = self._apply([], [("ai.example", "gaierror")])
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("Ни один из 1 доменов SELECTIVE не разрешён" in t
+                            for t in warn_texts), msg=warn_texts)
+        self.assertTrue(any("МИМО туннеля" in t for t in warn_texts),
+                        msg=warn_texts)
+        m_ok.assert_not_called()
+        m_cron.assert_called_once_with(True)  # cron остаётся — повторит резолв
+
+    def test_partial_failure_warns_but_applies(self):
+        m_add, m_cron, m_ok, m_warn = self._apply(
+            ["203.0.113.10/32"], [("bad.example", "gaierror")],
+            domains=("ai.example", "bad.example"))
+        warn_texts = [c.args[0] for c in m_warn.call_args_list]
+        self.assertTrue(any("Не разрешены 1 из 2 доменов" in t
+                            for t in warn_texts), msg=warn_texts)
+        m_ok.assert_called_once()
+        added = [c.args[0] for c in m_add.call_args_list]
+        self.assertIn("203.0.113.10/32", added)
+
+    def test_all_good_plain_success(self):
+        m_add, m_cron, m_ok, m_warn = self._apply(["203.0.113.10/32"], [])
+        m_ok.assert_called_once()
+        m_warn.assert_not_called()
+
+
+class TestStandaloneSyncHardening(_ProbeCase):
+    """_standalone_sync — лог действий, консервативность при отказе резолва."""
+
+    def _state_file(self, routes, domains=("ai.example",), ips=()):
+        state = {"warp_mode": "selective",
+                 "warp_custom_domains": list(domains),
+                 "warp_custom_ips": list(ips),
+                 "warp_active_routes": list(routes)}
+        (self.tmp / "state.json").write_text(json.dumps(state))
+        return self.tmp / "state.json"
+
+    def _sync(self, resolved, failed):
+        runner = WgRunner()
+        logs = []
+        core = sys.modules["chimera._core"]
+        with patch.object(core, "log_to_file",
+                          side_effect=lambda lvl, msg: logs.append((lvl, msg))), \
+             patch.object(self.warp, "get_enabled_curated_domains",
+                          return_value=[]), \
+             patch.object(self.warp, "_resolve_domains_detailed",
+                          return_value=(resolved, failed)), \
+             patch.object(self.warp, "_run", runner):
+            self.warp._standalone_sync()
+        return runner, logs
+
+    def test_full_resolve_failure_keeps_routes_and_logs(self):
+        """Полный отказ резолва: маршруты НЕ трогаем (последний известный
+        рабочий набор), WARN в лог — cron больше не молчит."""
+        sf = self._state_file(routes=["203.0.113.10/32"])
+        runner, logs = self._sync([], [("ai.example", "gaierror: fail")])
+        self.assertFalse(any("ip route del" in c for c in runner.calls),
+                         msg=runner.calls)
+        self.assertFalse(any("ip route add" in c for c in runner.calls),
+                         msg=runner.calls)
+        state = json.loads(sf.read_text())
+        self.assertEqual(state["warp_active_routes"], ["203.0.113.10/32"])
+        self.assertTrue(any(lvl == "WARN" and "резолв не удался" in msg
+                            for lvl, msg in logs), msg=logs)
+
+    def test_partial_failure_keeps_old_routes_adds_new(self):
+        """Частичный отказ: старые маршруты НЕ снимаются, новые добавляются."""
+        sf = self._state_file(routes=["198.51.100.5/32"], ips=("203.0.113.99",))
+        runner, logs = self._sync(["203.0.113.10/32"],
+                                  [("bad.example", "gaierror")], )
+        self.assertIn("ip route add 203.0.113.10/32 dev wg-warp", runner.calls)
+        self.assertIn("ip route add 203.0.113.99/32 dev wg-warp", runner.calls)
+        self.assertNotIn("ip route del 198.51.100.5/32 dev wg-warp", runner.calls)
+        state = json.loads(sf.read_text())
+        self.assertIn("203.0.113.10/32", state["warp_active_routes"])
+        self.assertIn("203.0.113.99/32", state["warp_active_routes"])
+        self.assertTrue(any(lvl == "WARN" and "не разрешаются" in msg
+                            for lvl, msg in logs), msg=logs)
+
+    def test_no_failure_rotates_routes_and_logs(self):
+        """Обычная ротация (без отказов): и снятие, и добавление, INFO-лог о
+        том, что сделано."""
+        sf = self._state_file(routes=["198.51.100.5/32"])
+        runner, logs = self._sync(["203.0.113.10/32"], [])
+        self.assertIn("ip route del 198.51.100.5/32 dev wg-warp", runner.calls)
+        self.assertIn("ip route add 203.0.113.10/32 dev wg-warp", runner.calls)
+        self.assertTrue(any(lvl == "INFO" and "маршруты обновлены" in msg
+                            for lvl, msg in logs), msg=logs)
+        state = json.loads(sf.read_text())
+        self.assertEqual(state["warp_active_routes"], ["203.0.113.10/32"])
+
+    def test_no_changes_no_kernel_touch(self):
+        sf = self._state_file(routes=["203.0.113.10/32"])
+        runner, logs = self._sync(["203.0.113.10/32"], [])
+        self.assertFalse(any("ip route" in c for c in runner.calls),
+                         msg=runner.calls)
 
 
 if __name__ == "__main__":

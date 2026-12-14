@@ -60,6 +60,10 @@ finalmask целиком). См. build_stream_finalmask_noise().
         build_fragment_sockopt,
         generate_fragment_client_config,
         do_fragment_config_menu,
+        resolve_generation_uuid,        # баг 1.2: валидация/выбор живого UUID
+        fragment_configs_summary,       # баг 2.2: сводка по fragment_configs/
+        render_fragment_configs_summary,
+        fragment_configs_status_line,
     )
 ───────────────────────────────────────────────────────────────────────────────
 """
@@ -123,6 +127,19 @@ from chimera.modules.box_renderer import (
 # ── Константы ─────────────────────────────────────────────────────────────
 _STATE_FILE       = Path("/var/lib/xray-installer/state.json")
 _FRAGMENT_DIR     = Path("/var/lib/xray-installer/fragment_configs")
+# Баг 1.2: живой сервер для валидации UUID из state.json. Канонические
+# пути config.json как XRAY_CONFIG_PATHS в xhttp_extra/pq_vless/mtproto
+# (CONFIG_DIR/config.json — основной, /usr/local/etc/xray/config.json —
+# в режиме B симлинк на него). users.json — единая база пользователей
+# (режим B; CANON: USERS_FILE = CONFIG_DIR / "users.json" в _core.py).
+_XRAY_CONFIG_PATHS: tuple[Path, ...] = (
+    Path("/etc/xray/config.json"),
+    Path("/usr/local/etc/xray/config.json"),
+)
+_USERS_FILE       = Path("/etc/xray/users.json")
+# Плейсхолдер, который _users_apply_to_config ставит при полном отключении
+# пользователей — живым клиентом НЕ является.
+_PLACEHOLDER_UUID = "00000000-0000-0000-0000-000000000000"
 _FRAGMENT_PRESETS = {
     "aggressive": {
         "packets":  "1-3",
@@ -161,6 +178,432 @@ _FRAGMENT_PRESETS = {
 def _effective_fp(state: dict, override: Optional[str] = None) -> str:
     from chimera.modules.fingerprint_manager import resolve_client_fp
     return resolve_client_fp(state, override)
+
+
+# ═════════════════════════════════════════════════════════════════════════
+#  Баг 1.2: валидация UUID из state.json перед генерацией конфигов
+# ═════════════════════════════════════════════════════════════════════════
+# Инцидент: после установки state.json['uuid'] указывает на дефолтного
+# пользователя; админ создаёт реальных пользователей и удаляет дефолтного
+# из users.json/config.json — а генераторы [F1]/[F2]/[F4]/[F] продолжали
+# читать state.json['uuid'] вслепую. Все 19 файлов (11 frag_* + 8 fuzz_*)
+# создавались с несуществующим UUID → в клиентах EOF на URL-тесте, Xray
+# рвёт соединение: proxy/vless/encoding: invalid request user id.
+#
+# Решение: единый валидатор resolve_generation_uuid() — источник истины
+# «живой uuid» = clients живого config.json Xray (то, что ядро фактически
+# примет). Мёртвый uuid → интерактивный выбор живого пользователя (выбор
+# пишется обратно в state.json — фикс персистентен) либо отказ; файлы с
+# мёртвым UUID не создаются ни при каких условиях (fail-safe).
+
+def _uuid_short(u: str) -> str:
+    """Короткая запись UUID для сообщений: 'a1b2c3d4…' (пустой → '—')."""
+    u = (u or "").strip()
+    return (u[:8] + "…") if len(u) > 8 else (u or "—")
+
+
+def _is_interactive() -> bool:
+    """TUI-контекст: и stdin, и stdout — терминалы. В тестах/скриптах —
+    False → валидатор работает в fail-safe режиме (без промптов)."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+def _read_live_clients() -> dict:
+    """
+    Живые клиенты Xray из серверного config.json → {uuid: email}.
+
+    Сканирует ВСЕ inbounds первого найденного конфига (канонические пути
+    _XRAY_CONFIG_PATHS, как _users_get_config/_unified_load_users в
+    users_manager.py): uuid, присутствующий хотя бы в одном clients[],
+    Xray фактически примет. Плейсхолдер (все пользователи отключены)
+    живым не считается.
+
+    Пустой dict = конфиг не найден/не читается ИЛИ клиентов нет —
+    валидация невозможна (генераторы падают в legacy-режим: state uuid
+    как есть, без промптов — не ломаем свежие/частичные установки и
+    тестовые окружения без сервера).
+    """
+    for cfg_path in _XRAY_CONFIG_PATHS:
+        try:
+            if not cfg_path.exists():
+                continue
+            cfg = json.loads(cfg_path.read_text())
+        except Exception:
+            continue
+        clients: dict = {}
+        for inb in cfg.get("inbounds", []) or []:
+            settings = inb.get("settings", {}) or {}
+            for cl in settings.get("clients", []) or []:
+                uid = str(cl.get("id", "") or "").strip()
+                if not uid or uid == _PLACEHOLDER_UUID:
+                    continue
+                clients.setdefault(uid, str(cl.get("email", "") or ""))
+        if clients:
+            return clients
+    return {}
+
+
+def live_users_for_generation() -> list:
+    """
+    Живые пользователи для выбора в генераторах: [{"uuid", "email"}].
+
+    Основа — clients живого config.json (что Xray фактически примет);
+    email уточняется из users.json (режим B: там канонические email/имена
+    пользователей). Порядок стабилен — порядок следования clients в
+    конфиге. Пустой список = живых пользователей нет/конфиг недоступен.
+    """
+    clients = _read_live_clients()
+    users_emails: dict = {}
+    try:
+        if _USERS_FILE.exists():
+            for u in json.loads(_USERS_FILE.read_text()) or []:
+                if isinstance(u, dict):
+                    uid = str(u.get("uuid", "") or "").strip()
+                    email = str(u.get("email", "") or "").strip()
+                    if uid and email:
+                        users_emails.setdefault(uid, email)
+    except Exception:
+        pass
+    out = []
+    for uid, cl_email in clients.items():
+        email = users_emails.get(uid) or cl_email or f"{uid[:8]}@xray"
+        out.append({"uuid": uid, "email": email})
+    return out
+
+
+def _save_state_uuid(new_uuid: str, note: str) -> bool:
+    """
+    Перепривязывает state.json['uuid'] (остальные ключи state сохраняет).
+
+    Баг 1.2: выбранного при генерации пользователя пишем обратно в
+    state.json — фикс персистентен для всех последующих генераций
+    ([F1]/[F2]/[F4]/[F] и дефолтного экспорта). note — человекочитаемое
+    пояснение (ключ state['uuid_note']).
+    """
+    st: dict = {}
+    if _STATE_FILE.exists():
+        try:
+            st = json.loads(_STATE_FILE.read_text())
+        except Exception:
+            st = {}
+        if not isinstance(st, dict):
+            st = {}
+    old_uuid = str(st.get("uuid", "") or "")
+    st["uuid"] = new_uuid
+    st["uuid_note"] = note
+    try:
+        _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _STATE_FILE.write_text(json.dumps(st, indent=2, ensure_ascii=False))
+        _log("INFO", f"state.json['uuid'] перепривязан: "
+                     f"{_uuid_short(old_uuid)} → {_uuid_short(new_uuid)} ({note})")
+        return True
+    except Exception as e:
+        _warn(f"Не удалось записать state.json: {e}")
+        return False
+
+
+def _select_live_user_interactive(live: list) -> Optional[dict]:
+    """
+    Интерактивный выбор живого пользователя: список email + короткий UUID,
+    ввод по номеру, 0/пустой ввод/неверный ввод — отмена.
+
+    Возвращает dict {"uuid","email"} или None (отмена). Вызывается только
+    в TUI-контексте (см. _is_interactive).
+    """
+    print()
+    _warn("UUID из state.json отсутствует среди живых клиентов Xray — "
+          "конфиги с ним нерабочие (Xray рвёт соединение: "
+          "«invalid request user id»).")
+    print()
+    print(f"  {BOLD}Живые пользователи:{NC}")
+    for i, u in enumerate(live, 1):
+        print(f"  {GREEN}{i}.{NC} {CYAN}{u['email']}{NC}  "
+              f"{DIM}({_uuid_short(u['uuid'])}){NC}")
+    print(f"  {DIM}0 — отмена генерации{NC}")
+    try:
+        raw = input(f"{CYAN}Под каким пользователем генерировать конфиги? "
+                    f"[1-{len(live)}, 0=отмена]:{NC} ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return None
+    if not raw.isdigit() or not (1 <= int(raw) <= len(live)):
+        return None
+    return live[int(raw) - 1]
+
+
+def resolve_generation_uuid(state: dict,
+                            interactive: Optional[bool] = None) -> Optional[str]:
+    """
+    Валидирует UUID из state.json перед генерацией клиентских конфигов.
+
+    Единая точка правды для всех генераторов фрагментации (баг 1.2):
+    [F1] generate_fragment_client_config, [F2] fragment_fuzzer,
+    [F4] fragment_presets, [F] fragment_link.
+
+    Семантика:
+      • uuid жив (есть среди clients живого config.json) → uuid как есть,
+        БЕЗ промптов и записи state.json (обратная совместимость);
+      • uuid мёртв/пуст, есть живые пользователи:
+          - интерактивно (TUI): выбор живого пользователя из списка →
+            выбранный uuid пишется обратно в state.json (персистентный
+            фикс, ключ uuid_note) и возвращается;
+          - неинтерактивно (скрипты/тесты): ОТКАЗ — None с actionable-
+            сообщением; файлы с мёртвым UUID не создаются (fail-safe);
+      • живой config.json недоступен (сервер не установлен/клиентов нет)
+        → валидация невозможна: прежнее поведение (state uuid как есть) —
+        не ломаем частичные установки и окружения без сервера.
+
+    Мутирует state["uuid"] при успешной перепривязке (вызывающий код
+    работает с консистентным state). Возвращает строку-uuid или None.
+    """
+    state_uuid = str((state or {}).get("uuid", "") or "").strip()
+    live = live_users_for_generation()
+    if not live:
+        # Живой config.json недоступен — валидировать нечем: legacy-режим.
+        return state_uuid or None
+    live_uuids = {u["uuid"] for u in live}
+    if state_uuid and state_uuid in live_uuids:
+        return state_uuid
+
+    # ── state uuid мёртвый/пустой → выбор живого пользователя ──────────
+    if interactive is None:
+        interactive = _is_interactive()
+    if not interactive:
+        _warn(f"UUID из state.json ({_uuid_short(state_uuid)}) отсутствует "
+              f"среди живых клиентов Xray (живых пользователей: {len(live)}). "
+              "Генерация отменена — файлы с мёртвым UUID не создаются.")
+        _warn("Запустите генератор в интерактивном меню (TUI) и выберите "
+              "живого пользователя, либо исправьте state.json['uuid'] "
+              "вручную на uuid из /etc/xray/config.json (clients).")
+        return None
+    chosen = _select_live_user_interactive(live)
+    if chosen is None:
+        _warn("Выбор отменён — конфиги не сгенерированы "
+              "(файлы с мёртвым UUID не создаются).")
+        return None
+    from datetime import datetime, timezone
+    note = ("перепривязан генератором конфигов с фрагментацией: мёртвый "
+            f"{_uuid_short(state_uuid)} → {chosen['email']} "
+            f"({datetime.now(timezone.utc).isoformat(timespec='seconds')})")
+    if _save_state_uuid(chosen["uuid"], note):
+        _success(f"UUID перепривязан на {chosen['email']} "
+                 f"({_uuid_short(chosen['uuid'])}) — записан в state.json, "
+                 "действует для всех генераторов конфигов")
+    else:
+        # state.json не записался (read-only и т.п.) — генерируем с
+        # выбранным uuid всё равно: он живой, файл будет рабочим.
+        _warn("state.json недоступен для записи — перепривязка не "
+              "сохранится, конфиг сгенерирован с выбранным живым UUID")
+    state["uuid"] = chosen["uuid"]
+    return chosen["uuid"]
+
+
+# ═════════════════════════════════════════════════════════════════════════
+#  Баг 2.2: сводка по папке fragment_configs/
+# ═════════════════════════════════════════════════════════════════════════
+# [F4] (11 frag_*.json) и [F2] (8 fuzz_*.json) складывают файлы в общую
+# папку _FRAGMENT_DIR без предварительной сводки: сколько конфигов уже
+# создано, от каких модулей, валиден ли их UUID относительно config.json,
+# нужно ли пересоздавать. Сводка показывается ДО генерации; компактный
+# статус — в меню [F] (fragment_link).
+
+# Атрибуция файла по имени: frag_* → пресеты [F4], fuzz_* → fuzzer [F2],
+# остальное (fragment_* от [F1], fragment_recommended от победителя
+# fuzzer'а и пр.) → «прочие».
+_SUMMARY_MODULES = {
+    "presets": "пресеты [F4]",
+    "fuzzer":  "fuzzer [F2]",
+    "other":   "прочие",
+}
+
+
+def _extract_config_uuid(cfg_data: dict) -> Optional[str]:
+    """
+    UUID из сгенерированного клиентского конфига: первый vless-outbound →
+    settings.vnext[0].users[0].id (формат всех генераторов Химеры:
+    proxy-outbound идёт первым в outbounds).
+    """
+    for ob in (cfg_data or {}).get("outbounds", []) or []:
+        if not isinstance(ob, dict) or ob.get("protocol") != "vless":
+            continue
+        try:
+            vnext = (ob.get("settings", {}) or {}).get("vnext", []) or []
+            users = (vnext[0] or {}).get("users", []) or []
+            uid = str((users[0] or {}).get("id", "") or "").strip()
+            if uid:
+                return uid
+        except Exception:
+            continue
+    return None
+
+
+def fragment_configs_summary() -> dict:
+    """
+    Сводка по папке fragment_configs/ (баг 2.2).
+
+    Сканирует _FRAGMENT_DIR/*.json и возвращает:
+        {
+          "dir":      str,                    # путь папки
+          "total":    int,                    # всего файлов
+          "files":    [{"name", "module",     # module: presets/fuzzer/other
+                        "uuid",               # uuid из файла (может None)
+                        "valid"}],            # True/False/None (неизвестно)
+          "by_module": {"presets": n, "fuzzer": n, "other": n},
+          "valid":     int,                   # uuid живой
+          "stale":     int,                   # uuid мёртвый
+          "unknown":   int,                   # uuid нет/валидность не проверить
+          "live_clients_readable": bool,      # живой config.json доступен
+          "live_users": int,                  # живых клиентов в config.json
+        }
+
+    valid=None (unknown) — живой config.json недоступен: валидность UUID
+    проверить нельзя. Идемпотентна, при отсутствии папки — пустая сводка.
+    """
+    files = []
+    by_module = {"presets": 0, "fuzzer": 0, "other": 0}
+    valid = stale = unknown = 0
+    live = _read_live_clients()
+    live_readable = bool(live)
+    live_uuids = set(live)
+    if _FRAGMENT_DIR.exists():
+        for f in sorted(_FRAGMENT_DIR.glob("*.json")):
+            if f.name.startswith("frag_"):
+                mod = "presets"
+            elif f.name.startswith("fuzz_"):
+                mod = "fuzzer"
+            else:
+                mod = "other"
+            by_module[mod] += 1
+            uuid_val = None
+            try:
+                uuid_val = _extract_config_uuid(json.loads(f.read_text()))
+            except Exception:
+                uuid_val = None
+            if not uuid_val:
+                # без uuid (битый/чужой файл) валидность не определима
+                validity = None
+            elif not live_readable:
+                validity = None
+            elif uuid_val in live_uuids:
+                validity = True
+            else:
+                validity = False
+            if validity is True:
+                valid += 1
+            elif validity is False:
+                stale += 1
+            else:
+                unknown += 1
+            files.append({
+                "name":   f.name,
+                "module": mod,
+                "uuid":   uuid_val,
+                "valid":  validity,
+            })
+    return {
+        "dir":     str(_FRAGMENT_DIR),
+        "total":   len(files),
+        "files":   files,
+        "by_module": dict(by_module),
+        "valid":   valid,
+        "stale":   stale,
+        "unknown": unknown,
+        "live_clients_readable": live_readable,
+        "live_users": len(live_uuids),
+    }
+
+
+def render_fragment_configs_summary(summary: Optional[dict] = None) -> None:
+    """
+    Печатает сводку fragment_configs в box-стиле репо (баг 2.2).
+
+    Формат: «Сводка fragment_configs: 19 файлов — 11 frag_* (пресеты
+    [F4]), 8 fuzz_* (fuzzer [F2]); UUID валиден: 11, устарел: 8 —
+    рекомендуется пересоздание». Используется генераторами [F2]/[F4] до
+    генерации и пунктом «Полная сводка» меню [F] (fragment_link).
+    """
+    s = summary if summary is not None else fragment_configs_summary()
+    _box_top("📦  СВОДКА FRAGMENT_CONFIGS")
+    if s["total"] == 0:
+        _box_info(f"Папка {s['dir']} пуста — конфигов с фрагментацией пока нет")
+        _box_bottom()
+        return
+    parts = []
+    for key in ("presets", "fuzzer", "other"):
+        n = s["by_module"].get(key, 0)
+        if n:
+            parts.append(f"{n} {'frag_*' if key == 'presets' else 'fuzz_*' if key == 'fuzzer' else 'прочие'}"
+                         f" ({_SUMMARY_MODULES[key]})")
+    _box_row(f"  Всего файлов: {BOLD}{s['total']}{NC} — {', '.join(parts)}")
+    if not s["live_clients_readable"]:
+        _box_warn("Живой config.json недоступен — валидность UUID "
+                  "проверить нельзя")
+    else:
+        line = (f"UUID валиден: {GREEN}{s['valid']}{NC}, "
+                f"устарел: {RED}{s['stale']}{NC}")
+        if s["unknown"]:
+            line += f", без UUID: {DIM}{s['unknown']}{NC}"
+        _box_row(f"  {line}")
+        if s["stale"]:
+            _box_warn(f"Устаревших файлов: {s['stale']} — рекомендуется "
+                      "пересоздание: [F4]/[F2] перепривяжут UUID на живого "
+                      "пользователя (баг 1.2)")
+    _box_row(f"  {DIM}Папка: {s['dir']}{NC}")
+    _box_bottom()
+
+
+def fragment_configs_status_line(summary: Optional[dict] = None) -> str:
+    """
+    Компактный однострочный статус для меню [F] (fragment_link, баг 2.2):
+    «fragment_configs: 19 файлов, 8 с устаревшим UUID — рекомендуется
+    пересоздание» / «…все UUID валидны» / «папка пуста».
+    """
+    s = summary if summary is not None else fragment_configs_summary()
+    if s["total"] == 0:
+        return f"{DIM}fragment_configs: папка пуста (конфигов с фрагментацией пока нет){NC}"
+    if not s["live_clients_readable"]:
+        return (f"{DIM}fragment_configs: {s['total']} файлов "
+                f"(валидность UUID проверить нельзя — config.json недоступен){NC}")
+    if s["stale"] > 0:
+        return (f"{YELLOW}fragment_configs: {s['total']} файлов, "
+                f"{s['stale']} с устаревшим UUID — рекомендуется пересоздание"
+                f" ([F4]/[F2]){NC}")
+    return (f"{GREEN}fragment_configs: {s['total']} файлов, "
+            f"все UUID валидны{NC}")
+
+
+def do_fragment_summary_screen() -> None:
+    """
+    Экран «Полная сводка и управление фрагментацией» (баг 2.2).
+
+    Рендерит render_fragment_configs_summary() + подсказку, где живёт
+    полный набор инструментов фрагментации (пункты [F1]…[F9] находятся в
+    разделе «Диагностика», а [F] — в «Управлении пользователями»: сводка
+    снимает путаницу «неочевидно, откуда какой пункт берёт UUID»).
+    Вызывается из fragment_link (меню [F]); предложено к подключению в
+    _core.py (см. TASK BUGFIX-FRAG, баг 2.2c).
+    """
+    os.system("clear")
+    print()
+    render_fragment_configs_summary()
+    print()
+    _box_top("🔧  УПРАВЛЕНИЕ ФРАГМЕНТАЦИЕЙ")
+    _box_info("Ссылки + конфиги под конкретного пользователя — "
+              "Управление пользователями → [F]")
+    _box_info("Полный набор инструментов фрагментации — "
+              "Диагностика → [F1]…[F9]:")
+    _box_row(f"  {DIM}[F1] один пресет · [F2] Fuzzer (8 fuzz_*.json) · "
+             f"[F4] ВСЕ конфиги (11 frag_*.json){NC}")
+    _box_row(f"  {DIM}[F3] визуализация в логах · [F5] гайд · [F6] noise · "
+             f"[F7] mux · [F8] watchdog · [F9] статистика{NC}")
+    _box_row()
+    _box_info("Генераторы [F2]/[F4] сами проверяют UUID и предложат живого "
+              "пользователя, если state.json устарел (баг 1.2)")
+    _box_bottom()
+
 
 # ── Публичные функции ──────────────────────────────────────────────────────
 
@@ -402,6 +845,11 @@ def generate_fragment_client_config(
     fp_override (опционально, v4.31): TLS-fingerprint для этого конфига;
     None → дефолт ноды (state.fingerprint), см. _effective_fp().
 
+    Баг 1.2: UUID берётся из state.json ТОЛЬКО после валидации против
+    живых клиентов config.json (resolve_generation_uuid): мёртвый uuid →
+    интерактивный выбор живого пользователя (TUI, выбор персистится в
+    state.json) либо отказ. Файлы с мёртвым UUID не создаются.
+
     Конфиг является КЛИЕНТСКИМ — он работает на устройстве пользователя
     и проксирует трафик через VPS. Серверный /etc/xray/config.json
     этой функцией не затрагивается.
@@ -422,7 +870,13 @@ def generate_fragment_client_config(
     protocol_mode = state.get("protocol_mode", "reality")
     server_host   = state.get("domain", "")
     server_port   = state.get("server_port", 443)
-    uuid_val      = state.get("uuid", "")
+    # Баг 1.2: UUID из state.json не берём вслепую — валидируем против
+    # живых клиентов config.json. Мёртвый uuid → интерактивный выбор
+    # живого пользователя (TUI) с записью обратно в state.json либо
+    # отказ (файлы с мёртвым UUID не создаются — fail-safe).
+    uuid_val      = resolve_generation_uuid(state)
+    if uuid_val:
+        state["uuid"] = uuid_val
     pub_key       = state.get("public_key", "")
     short_id      = state.get("short_id", "")
     reality_dest  = state.get("reality_dest", "")

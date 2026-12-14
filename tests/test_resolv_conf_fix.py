@@ -718,5 +718,323 @@ class TestDnsWatchdog(_BaseTest):
         self.assertTrue(any("watchdog" in a for a in result["actions"]))
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  Юниты фикса (баг 2.3): идемпотентная установка + консистентность имён
+# ══════════════════════════════════════════════════════════════════════════════
+class TestDnsFixUnits(_BaseTest):
+    """chimera-dns-fix.service / chimera-dns-watchdog.timer обязаны
+    ставиться идемпотентно из ЕДИНОЙ точки (_ensure_dns_fix_units), а имена
+    юнитов — совпадать во всех артефактах (инцидент «Unit ... could not be
+    found»: юниты писались только глубоко внутри fix-flow)."""
+
+    def setUp(self):
+        super().setUp()
+        from chimera.modules import resolv_conf_fix
+        self.mod = resolv_conf_fix
+
+    def _run_ok(self, cmd, *a, **kw):
+        return _make_completed(rc=0, stdout="")
+
+    def test_units_present_flag(self):
+        self.assertFalse(self.mod._dns_fix_units_present())
+        self._persist_svc.write_text("[Unit]\n")
+        self.assertFalse(self.mod._dns_fix_units_present())  # нет таймера
+        self._wd_timer.write_text("[Unit]\n")
+        self.assertTrue(self.mod._dns_fix_units_present())
+
+    def test_ensure_dns_fix_units_installs_all(self):
+        with patch.object(self.mod, "_run", side_effect=self._run_ok):
+            result = self.mod._ensure_dns_fix_units()
+        self.assertTrue(result["ok"], f"warnings: {result['warnings']}")
+        # все артефакты на диске
+        self.assertTrue(self._persist_script.exists())
+        self.assertTrue(self._persist_svc.exists())
+        self.assertTrue(self._wd_script.exists())
+        self.assertTrue(self._wd_svc.exists())
+        self.assertTrue(self._wd_timer.exists())
+        self.assertTrue(self.mod._dns_fix_units_present())
+
+    def test_ensure_dns_fix_units_idempotent(self):
+        """Повторный вызов безопасен: файлы перегенерируются, ошибок нет."""
+        with patch.object(self.mod, "_run", side_effect=self._run_ok):
+            r1 = self.mod._ensure_dns_fix_units()
+            r2 = self.mod._ensure_dns_fix_units()
+        self.assertTrue(r1["ok"] and r2["ok"])
+        self.assertTrue(self.mod._dns_fix_units_present())
+
+    def test_unit_names_consistency(self):
+        """Имена юнитов в артефактах = константы модуля (никаких переименований)."""
+        with patch.object(self.mod, "_run", side_effect=self._run_ok):
+            self.mod._ensure_dns_fix_units()
+        # persist-юнит: имя файла и ExecStart
+        self.assertEqual(self._persist_svc.name, self.mod._PERSIST_SVC_NAME)
+        self.assertIn(str(self.mod._PERSIST_SCRIPT_PATH),
+                      self._persist_svc.read_text())
+        # watchdog-таймер: имя файла и Unit= → имя сервиса
+        self.assertEqual(self._wd_timer.name, self.mod._WATCHDOG_TIMER_NAME)
+        timer_text = self._wd_timer.read_text()
+        self.assertIn(f"Unit={self.mod._WATCHDOG_SVC_NAME}", timer_text)
+        self.assertEqual(self._wd_svc.name, self.mod._WATCHDOG_SVC_NAME)
+        # service-файл watchdog указывает на его скрипт
+        self.assertIn(str(self.mod._WATCHDOG_SCRIPT_PATH),
+                      self._wd_svc.read_text())
+        # имена файлов скриптов соответствуют константам путей
+        self.assertEqual(self._persist_script.name,
+                         self.mod._PERSIST_SCRIPT_PATH.name)
+        self.assertEqual(self._wd_script.name,
+                         self.mod._WATCHDOG_SCRIPT_PATH.name)
+
+    def test_ensure_units_activation_commands(self):
+        """daemon-reload + enable persist + enable --now таймера."""
+        calls = []
+
+        def rec(cmd, *a, **kw):
+            calls.append(tuple(cmd))
+            return _make_completed(rc=0, stdout="")
+
+        with patch.object(self.mod, "_run", side_effect=rec):
+            self.mod._ensure_dns_fix_units()
+        self.assertIn(("systemctl", "daemon-reload"), calls)
+        self.assertTrue(any(
+            c == ("systemctl", "enable", self.mod._PERSIST_SVC_NAME)
+            for c in calls), f"нет enable persist: {calls}")
+        self.assertTrue(any(
+            self.mod._WATCHDOG_TIMER_NAME in c and "enable" in c and "--now" in c
+            for c in calls), f"нет enable --now таймера: {calls}")
+
+    def test_fix_flow_installs_units(self):
+        """fix_resolv_conf_to_localhost ставит ОБА юнита (единая точка)."""
+        self._resolv_conf.write_text("nameserver 8.8.8.8\n")
+        self._nsswitch.write_text("hosts: files dns\n")
+        cmd_to_result = {
+            ("systemctl", "is-active", "dnscrypt-proxy.service"):
+                _make_completed(stdout="active"),
+            ("ss", "-tlnu"): _make_completed(stdout="UDP 127.0.0.1:5300"),
+        }
+        with patch.object(self.mod, "_run",
+                          side_effect=_mock_run_factory(cmd_to_result)), \
+             patch.object(self.mod, "_get_dnscrypt_listen_addr_port",
+                          return_value=("127.0.0.1", 5300)):
+            result = self.mod.fix_resolv_conf_to_localhost(force=True)
+        self.assertTrue(result["ok"], f"result: {result}")
+        self.assertTrue(self._persist_svc.exists(),
+                        "persist-юнит не записан fix-флоу")
+        self.assertTrue(self._wd_timer.exists(),
+                        "watchdog-таймер не записан fix-флоу")
+        self.assertTrue(any("persist-сервис" in a for a in result["actions"]),
+                        f"нет action про persist: {result['actions']}")
+
+    def test_screen_units_self_heal_reinstalls(self):
+        """Self-heal: юниты утрачены → переустанавливаются молча."""
+        with patch.object(self.mod, "_run", side_effect=self._run_ok):
+            note = self.mod._screen_units_self_heal()
+        self.assertIsNotNone(note)
+        self.assertIn("переустановлены", note)
+        self.assertTrue(self.mod._dns_fix_units_present())
+        # юниты на месте → self-heal молчит
+        note2 = self.mod._screen_units_self_heal()
+        self.assertIsNone(note2)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  fix_resolv_conf_local_only — точечная фиксация resolv.conf (баг 2.3b)
+# ══════════════════════════════════════════════════════════════════════════════
+class TestFixResolvConfLocalOnly(_BaseTest):
+    """Меню AGH «Зафиксировать /etc/resolv.conf → 127.0.0.1»: ТОЛЬКО
+    resolv.conf + бэкап. AdGuardHome.yaml и iptables неприкосновенны."""
+
+    def setUp(self):
+        super().setUp()
+        from chimera.modules import resolv_conf_fix
+        self.mod = resolv_conf_fix
+        self._agh_conf = self._tmpdir / "AdGuardHome.yaml"
+        self._agh_yaml = (
+            "dns:\n  upstream_dns:\n    - 127.0.0.1:5300\n"
+            "  fallback_dns:\n    - https://dns.example.com/dns-query\n"
+            "users:\n  - name: admin\n")
+        self._agh_conf.write_text(self._agh_yaml)
+
+    def _agh_serves_run(self, cmd, capture=False, quiet=False, check=False, **kw):
+        cmd_s = " ".join(cmd)
+        if "is-active" in cmd_s and "AdGuardHome" in cmd_s:
+            return _make_completed(stdout="active")
+        if cmd and cmd[0] == "ss" and "-ulnp" in cmd_s:
+            return _make_completed(stdout=(
+                "udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* "
+                "users:((\"AdGuardHome\",pid=999))\n"))
+        return _make_completed(rc=0, stdout="")
+
+    def test_pin_writes_resolv_conf_with_backup(self):
+        self._resolv_conf.write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+        with patch.object(self.mod, "_run", side_effect=self._agh_serves_run), \
+             patch.object(self.mod, "_AGH_CONF", self._agh_conf):
+            result = self.mod.fix_resolv_conf_local_only()
+        self.assertTrue(result["ok"], f"result: {result}")
+        self.assertIn("nameserver 127.0.0.1", self._resolv_conf.read_text())
+        self.assertNotIn("8.8.8.8", self._resolv_conf.read_text())
+        # бэкап сохранил прежнее состояние
+        self.assertTrue(self._backup_resolv.exists())
+        self.assertIn("8.8.8.8", self._backup_resolv.read_text())
+        # AdGuardHome.yaml НЕ тронут (байт-в-байт)
+        self.assertEqual(self._agh_conf.read_text(), self._agh_yaml)
+
+    def test_pin_does_not_touch_iptables(self):
+        """Точечный фикс НЕ ставит и НЕ снимает iptables redirect."""
+        self._resolv_conf.write_text("nameserver 8.8.8.8\n")
+        recorded = {"iptables": []}
+
+        def rec(cmd, *a, **kw):
+            cmd_s = " ".join(cmd)
+            if cmd and cmd[0] == "iptables":
+                recorded["iptables"].append(tuple(cmd))
+            return self._agh_serves_run(cmd, *a, **kw)
+
+        with patch.object(self.mod, "_run", side_effect=rec):
+            result = self.mod.fix_resolv_conf_local_only()
+        self.assertTrue(result["ok"], f"result: {result}")
+        self.assertEqual(recorded["iptables"], [],
+                         f"iptables затронут: {recorded['iptables']}")
+
+    def test_pin_idempotent(self):
+        self._resolv_conf.write_text("nameserver 127.0.0.1\n")
+        with patch.object(self.mod, "_run", side_effect=self._agh_serves_run):
+            result = self.mod.fix_resolv_conf_local_only()
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("уже зафиксирован" in a for a in result["actions"]))
+        # бэкап не создан — файл не менялся
+        self.assertFalse(self._backup_resolv.exists())
+
+    def test_pin_blackhole_guard(self):
+        """Никто не обслуживает 127.0.0.1:53 → ОТКАЗ, resolv.conf не тронут."""
+        self._resolv_conf.write_text("nameserver 8.8.8.8\n")
+
+        def nothing_run(cmd, *a, **kw):
+            cmd_s = " ".join(cmd)
+            if "is-active" in cmd_s:
+                return _make_completed(rc=3, stdout="inactive")
+            if cmd and cmd[0] == "ss":
+                return _make_completed(stdout="")
+            if cmd and cmd[0] == "iptables":
+                return _make_completed(stdout="")
+            return _make_completed(rc=0, stdout="")
+
+        with patch.object(self.mod, "_run", side_effect=nothing_run), \
+             patch.object(self.mod, "_get_dnscrypt_listen_addr_port",
+                          return_value=("127.0.0.1", 5300)):
+            result = self.mod.fix_resolv_conf_local_only()
+        self.assertFalse(result["ok"])
+        self.assertIn("black-hole", result["error"])
+        self.assertIn("8.8.8.8", self._resolv_conf.read_text())
+
+    def test_pin_via_dnscrypt_redirect_ok(self):
+        """AGH не активен, но redirect 53→5300 жив → фиксация разрешена."""
+        self._resolv_conf.write_text("nameserver 8.8.8.8\n")
+
+        def redirect_run(cmd, *a, **kw):
+            cmd_s = " ".join(cmd)
+            if "is-active" in cmd_s:
+                return _make_completed(rc=3, stdout="inactive")
+            if cmd and cmd[0] == "iptables":
+                return _make_completed(stdout=(
+                    "REDIRECT  udp  --  127.0.0.1  anywhere  udp dpt:53 "
+                    "redir ports 5300\n"
+                    "REDIRECT  tcp  --  127.0.0.1  anywhere  tcp dpt:53 "
+                    "redir ports 5300\n"))
+            return _make_completed(rc=0, stdout="")
+
+        with patch.object(self.mod, "_run", side_effect=redirect_run), \
+             patch.object(self.mod, "_get_dnscrypt_listen_addr_port",
+                          return_value=("127.0.0.1", 5300)):
+            result = self.mod.fix_resolv_conf_local_only()
+        self.assertTrue(result["ok"], f"result: {result}")
+        self.assertIn("nameserver 127.0.0.1", self._resolv_conf.read_text())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Режим-зависимые формулировки (баг 2.3c)
+# ══════════════════════════════════════════════════════════════════════════════
+class TestModeAwareWording(_BaseTest):
+    """«внешний DNS» в диагностике: Режим A + AGH — пояснение (не утечка
+    клиентского трафика), Режим B — строгая формулировка утечки."""
+
+    def setUp(self):
+        super().setUp()
+        from chimera.modules import resolv_conf_fix
+        self.mod = resolv_conf_fix
+
+    def _diag(self, **over):
+        d = {
+            "resolv_conf_exists": True,
+            "resolv_conf_is_symlink": False,
+            "resolv_conf_nameservers": ["8.8.8.8", "1.1.1.1"],
+            "resolv_conf_on_localhost": False,
+            "resolv_conf_on_stub": False,
+            "nsswitch_has_resolve": False,
+            "dnscrypt_service_active": True,
+            "dnscrypt_listen": None,
+            "dnscrypt_listening": False,
+            "aghome_active": True,
+            "aghome_serving_53": True,
+            "agh_resolves": True,
+            "agh_note": "",
+            "fix_needed": True,
+            "leak_reasons": ["/etc/resolv.conf → внешние NS: 8.8.8.8, 1.1.1.1"],
+        }
+        d.update(over)
+        return d
+
+    def _render(self, diag):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.mod._print_diagnosis(diag)
+        return buf.getvalue()
+
+    def test_mode_a_with_agh_soft_wording(self):
+        with patch.object(self.mod, "_install_mode", return_value="A"):
+            out = self._render(self._diag())
+        self.assertIn("клиентский VPN-трафик идёт через", out)
+        self.assertIn("это НЕ утечка", out)
+        self.assertNotIn("УТЕЧКА DNS ОБНАРУЖЕНА", out)
+
+    def test_mode_b_strict_leak_wording(self):
+        with patch.object(self.mod, "_install_mode", return_value="B"):
+            out = self._render(self._diag())
+        self.assertIn("минуют Xray tunnel", out)
+        self.assertIn("УТЕЧКА DNS ОБНАРУЖЕНА", out)
+        self.assertNotIn("это НЕ утечка", out)
+
+    def test_mode_a_without_agh_classic_wording(self):
+        with patch.object(self.mod, "_install_mode", return_value="A"):
+            out = self._render(self._diag(aghome_serving_53=False,
+                                          aghome_active=False))
+        self.assertIn("← внешний DNS", out)
+        self.assertIn("УТЕЧКА DNS ОБНАРУЖЕНА", out)
+        self.assertNotIn("это НЕ утечка", out)
+
+    def test_stub_is_always_leak(self):
+        """stub-резолвер (127.0.0.53) — утечка в ЛЮБОМ режиме."""
+        for mode in ("A", "B"):
+            with patch.object(self.mod, "_install_mode", return_value=mode):
+                out = self._render(self._diag(
+                    resolv_conf_nameservers=["127.0.0.53"],
+                    resolv_conf_on_stub=True,
+                    leak_reasons=["/etc/resolv.conf → systemd-resolved stub"],
+                ))
+            self.assertIn("systemd-resolved stub (УТЕЧКА)", out)
+
+    def test_install_mode_reads_core_state(self):
+        """_install_mode() читает install_mode из state.json ядра."""
+        import json as _json
+        core_state = self._tmpdir / "state.json"
+        with patch.object(self.mod, "_CORE_STATE_FILE", core_state):
+            self.assertEqual(self.mod._install_mode(), "A")  # нет файла
+            core_state.write_text(_json.dumps({"install_mode": "B"}))
+            self.assertEqual(self.mod._install_mode(), "B")
+            core_state.write_text("{битый json")
+            self.assertEqual(self.mod._install_mode(), "A")  # дефолт
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

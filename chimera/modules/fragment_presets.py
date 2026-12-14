@@ -11,6 +11,16 @@ chimera/modules/fragment_presets.py
   3. Показывает пользователю чёткую инструкцию: что скачать, как импортировать,
      как выбрать лучший.
 
+Баг 1.2: перед генерацией UUID из state.json валидируется против живых
+клиентов config.json (resolve_generation_uuid из fragment_config) — мёртвый
+uuid → выбор живого пользователя (выбор персистится в state.json) либо
+отказ; файлы с мёртвым UUID не создаются.
+
+Баг 2.2: ДО генерации показывается сводка fragment_configs
+(fragment_configs_summary): сколько файлов уже создано, от каких модулей
+([F4]/[F2]/прочие), валиден ли их UUID — и запрос подтверждения, если есть
+файлы с устаревшим UUID.
+
 Почему именно так:
   Фрагментация работает на пути КЛИЕНТ → VPS, то есть через DPI провайдера
   пользователя. Сервер (VPS) не может протестировать это соединение за
@@ -90,7 +100,12 @@ from chimera.modules.box_renderer import (
     _box_top, _box_sep, _box_bottom, _box_row, _box_row_auto, _box_item, _box_back,
     _box_info, _box_warn, _box_desc, _box_ok, _get_box_width,
 )
-from chimera.modules.fragment_config import generate_fragment_client_config
+from chimera.modules.fragment_config import (
+    generate_fragment_client_config,
+    resolve_generation_uuid,
+    fragment_configs_summary,
+    render_fragment_configs_summary,
+)
 from chimera.modules.fingerprint_manager import (
     XRAY_FP_LIST, reality_fp_warning, resolve_client_fp, save_default_fingerprint,
     FP_CLIENT_ONLY, FP_MIN_CORE_VERSION,
@@ -255,7 +270,11 @@ def _generate_one(preset: dict, fp_override: Optional[str] = None) -> Optional[P
         protocol_mode = state.get("protocol_mode", "reality")
         server_host   = state.get("domain", "")
         server_port   = state.get("server_port", 443)
-        uuid_val      = state.get("uuid", "")
+        # Баг 1.2: валидация UUID из state.json против живых клиентов
+        # config.json (мёртвый → выбор/отказ; файлы с мёртвым UUID не пишем).
+        uuid_val      = resolve_generation_uuid(state)
+        if not uuid_val:
+            return None
         pub_key       = state.get("public_key", "")
         short_id      = state.get("short_id", "")
         reality_dest  = state.get("reality_dest", "")
@@ -393,7 +412,24 @@ def generate_all_presets(fp_override: Optional[str] = None) -> list[dict]:
 
     v4.31: fp_override применяется ко ВСЕМ пресетам матрицы
     (None → дефолт ноды state.fingerprint).
+
+    Баг 1.2: валидация/выбор UUID выполняется ОДИН раз до генерации
+    матрицы (мёртвый uuid → интерактивный выбор живого пользователя,
+    выбор пишется в state.json и действует на все пресеты). При отказе
+    (неинтерактивный запуск/отмена выбора) — честный ok=False по всей
+    матрице: файлы с мёртвым UUID не создаются ни по одному пресету.
     """
+    # ── Баг 1.2: пре-валидация UUID одним вызовом ─────────────────────
+    if _STATE_FILE.exists():
+        try:
+            _st = json.loads(_STATE_FILE.read_text())
+        except Exception:
+            _st = {}
+        if resolve_generation_uuid(_st) is None:
+            # uuid мёртв, выбор отменён/невозможен — вся матрица честно
+            # падает без единого файла (валидатор уже вывел причину)
+            return [{"preset": p, "path": None, "ok": False}
+                    for p in PRESET_MATRIX]
     results = []
     for preset in PRESET_MATRIX:
         path = _generate_one(preset, fp_override=fp_override)
@@ -417,6 +453,13 @@ def do_fragment_presets_menu() -> None:
     пресетам матрицы (12 имён: 11 классических + hellochrome_155 —
     форк uTLS, только клиенты с ядром ≥ 26.11.9; REALITY-guard,
     опция «сохранить как дефолт ноды»).
+
+    Баг 1.2: UUID из state.json валидируется до генерации (мёртвый →
+    интерактивный выбор живого пользователя с записью в state.json).
+
+    Баг 2.2: перед подтверждением — сводка fragment_configs (сколько
+    файлов, от каких модулей, валидность UUID); при наличии устаревших —
+    явное «будут пересозданы под актуального пользователя — продолжить?».
 
     Вызывается из _menu_diagnostics() в _core.py.
     """
@@ -509,12 +552,29 @@ def do_fragment_presets_menu() -> None:
             fp_override = None  # теперь это дефолт ноды
             _success(f"Дефолт ноды: {chosen}")
 
-    try:
-        confirm = input(f"{CYAN}Сгенерировать все конфиги? [y/N]:{NC} ").strip().lower()
-    except KeyboardInterrupt:
-        return
+    # ── Баг 2.2: сводка по fragment_configs ДО генерации ──────────────
+    # [F4] и [F2] складывают файлы в общую папку без предварительной
+    # сводки: сколько конфигов уже есть, от каких модулей, валиден ли их
+    # UUID. Показываем до подтверждения + предупреждение о пересоздании.
+    print()
+    _sum = fragment_configs_summary()
+    render_fragment_configs_summary(_sum)
 
-    if confirm not in ("y", "yes", "д", "да"):
+    try:
+        if _sum["stale"] > 0:
+            # Есть файлы с устаревшим UUID: генерация перепривяжет их на
+            # актуального пользователя (валидация/выбор — баг 1.2).
+            confirm = input(
+                f"{CYAN}Файлы с устаревшим UUID ({_sum['stale']} шт.) будут "
+                f"пересозданы под актуального пользователя — продолжить? [Y/n]:{NC}"
+            ).strip().lower()
+            if confirm in ("n", "no", "н", "нет"):
+                return
+        else:
+            confirm = input(f"{CYAN}Сгенерировать все конфиги? [y/N]:{NC} ").strip().lower()
+            if confirm not in ("y", "yes", "д", "да"):
+                return
+    except KeyboardInterrupt:
         return
 
     print()

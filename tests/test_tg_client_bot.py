@@ -20,6 +20,10 @@ Unit-тесты для chimera/modules/tg_client_bot.py.
   8. Конфиг / карта привязок: load / save / chmod 0o600
   9. Rate-limiting
   10. Безопасность: приватные ключи не попадают в ответы
+  11. cleanup_dead_bindings — вычистка привязок-трупов (баг 1.2): явно
+      переданные uuid/email удалённого пользователя + записи, не
+      разрешающиеся в users.json; идемпотентность; пустая база не
+      вычищает карту целиком.
 """
 from __future__ import annotations
 
@@ -179,6 +183,121 @@ class TestBindTelegramUser(unittest.TestCase):
         with self._p_map, self._p_users:
             user = tg_client_bot.lookup_user_by_tg_id(999999)
         self.assertIsNone(user)
+
+
+class TestCleanupDeadBindings(unittest.TestCase):
+    """cleanup_dead_bindings — вычистка привязок-трупов (баг 1.2).
+
+    Удаление пользователя VLESS оставляло в tg_client_bot_map.json
+    висячие записи (uuid/email больше не разрешаются в users.json) —
+    бот отвечает «вы не зарегистрированы», но запись вечно висит в
+    списке привязок и в счётчике меню.
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._map_file   = self._tmpdir / "map.json"
+        self._users_file = self._tmpdir / "users.json"
+        self._users_file.write_text(json.dumps([
+            {"uuid": "uuid-alice", "email": "alice@xray", "name": "alice"},
+            {"uuid": "uuid-bob",   "email": "bob@xray",   "name": "bob"},
+        ]))
+        self._p_map   = patch("chimera.modules.tg_client_bot._CLIENT_MAP_FILE", self._map_file)
+        self._p_users = patch("chimera.modules.tg_client_bot._USERS_FILE", self._users_file)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _write_map(self, entries: dict):
+        self._map_file.write_text(json.dumps(entries, indent=2))
+
+    def test_removes_explicit_dead_uuid_and_email(self):
+        """Явно переданные uuid/email удалённого пользователя — записи
+        удаляются, живые остаются."""
+        from chimera.modules import tg_client_bot
+        self._write_map({
+            "111": {"uuid": "uuid-deleted", "email": "gone@xray",
+                    "bound_at": "2025-09-01T00:00:00+00:00"},
+            "222": {"uuid": "uuid-deleted-2", "email": "user@example.com",
+                    "bound_at": "2025-09-02T00:00:00+00:00"},
+            "333": {"uuid": "uuid-alice", "email": "alice@xray",
+                    "bound_at": "2025-09-03T00:00:00+00:00"},
+        })
+        with self._p_map, self._p_users:
+            removed = tg_client_bot.cleanup_dead_bindings(
+                dead_uuids={"uuid-deleted", "uuid-deleted-2"},
+                dead_emails={"gone@xray"},
+            )
+            data = tg_client_bot.client_map_load()
+        self.assertEqual(removed, 2)
+        self.assertEqual(list(data.keys()), ["333"])
+        self.assertEqual(data["333"]["email"], "alice@xray")
+
+    def test_removes_entries_not_resolving_in_users_json(self):
+        """Записи, чей uuid/email больше нет в users.json, вычищаются и
+        без явных аргументов (путь обновления списка привязок)."""
+        from chimera.modules import tg_client_bot
+        self._write_map({
+            "111": {"uuid": "uuid-ghost", "email": "ghost@xray",
+                    "bound_at": "2025-09-01T00:00:00+00:00"},
+            "222": {"uuid": "uuid-alice", "email": "alice@xray",
+                    "bound_at": "2025-09-02T00:00:00+00:00"},
+            "333": {"uuid": "uuid-live-but-unknown-email", "email": "stray@xray",
+                    "bound_at": "2025-09-03T00:00:00+00:00"},
+        })
+        with self._p_map, self._p_users:
+            removed = tg_client_bot.cleanup_dead_bindings()
+            data = tg_client_bot.client_map_load()
+        # ghost: uuid нет в users.json; stray: email нет в users.json
+        self.assertEqual(removed, 2)
+        self.assertEqual(list(data.keys()), ["222"])
+
+    def test_empty_users_json_does_not_wipe_map(self):
+        """users.json пуст/отсутствует (база временно недоступна) — карту
+        НЕ вычищаем целиком (только явные dead_uuids/dead_emails)."""
+        from chimera.modules import tg_client_bot
+        self._users_file.unlink()
+        self._write_map({
+            "111": {"uuid": "uuid-alice", "email": "alice@xray", "bound_at": "t"},
+            "222": {"uuid": "uuid-xyz",   "email": "x@xray",      "bound_at": "t"},
+        })
+        with self._p_map, self._p_users:
+            removed = tg_client_bot.cleanup_dead_bindings(dead_uuids={"uuid-xyz"})
+            data = tg_client_bot.client_map_load()
+        self.assertEqual(removed, 1)
+        self.assertEqual(list(data.keys()), ["111"])
+
+    def test_idempotent_second_call(self):
+        """Повторный вызов — 0 удалений (идемпотентность)."""
+        from chimera.modules import tg_client_bot
+        self._write_map({
+            "111": {"uuid": "uuid-deleted", "email": "gone@xray", "bound_at": "t"},
+            "222": {"uuid": "uuid-alice", "email": "alice@xray", "bound_at": "t"},
+        })
+        with self._p_map, self._p_users:
+            first  = tg_client_bot.cleanup_dead_bindings(dead_uuids={"uuid-deleted"})
+            second = tg_client_bot.cleanup_dead_bindings(dead_uuids={"uuid-deleted"})
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0)
+
+    def test_missing_map_file_noop(self):
+        """Файла карты нет → 0, без исключений (свежая установка)."""
+        from chimera.modules import tg_client_bot
+        with self._p_map, self._p_users:
+            removed = tg_client_bot.cleanup_dead_bindings(dead_uuids={"uuid-x"})
+        self.assertEqual(removed, 0)
+
+    def test_case_insensitive_email_match(self):
+        """Email в карте и в dead_emails сравниваются без учёта регистра."""
+        from chimera.modules import tg_client_bot
+        self._write_map({
+            "111": {"uuid": "uuid-alice", "email": "Alice@Xray", "bound_at": "t"},
+        })
+        with self._p_map, self._p_users:
+            removed = tg_client_bot.cleanup_dead_bindings(dead_emails={"alice@xray"})
+        self.assertEqual(removed, 1)
 
 
 class TestIsUserBlocked(unittest.TestCase):

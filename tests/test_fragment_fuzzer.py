@@ -7,9 +7,12 @@ Unit-тесты для chimera/modules/fragment_fuzzer.py.
 Покрывает:
   1. _build_test_client_config — xhttp_reality: xhttp + REALITY, БЕЗ flow
   2. _build_test_client_config — регрессия reality / xhttp
+  3. _load_state — валидация UUID из state.json (баг 1.2): мёртвый uuid →
+     отказ (None) в неинтерактивном режиме; валидный → state как есть.
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -153,6 +156,112 @@ class TestBuildTestClientConfigXhttpReality(unittest.TestCase):
         self.assertEqual(ss["security"], "tls")
         self.assertIn("tlsSettings", ss)
         self.assertNotIn("realitySettings", ss)
+
+
+class TestLoadStateUuidValidation(unittest.TestCase):
+    """_load_state — валидация UUID из state.json (баг 1.2) в фаззере.
+
+    Сценарий бага: дефолтный пользователь удалён, state.json['uuid']
+    мёртвый → оба режима фаззера (A: временные конфиги, B: fuzz_*.json)
+    получали мёртвый uuid, все TLS-пробы падали в EOF.
+    """
+
+    UUID_A    = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_DEAD = "deadbeef-0000-0000-0000-000000000000"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        import tempfile
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._state    = self._tmpdir / "state.json"
+        self._xray_cfg = self._tmpdir / "config.json"
+        self._users    = self._tmpdir / "users.json"
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": self.UUID_A, "email": "alice@example.com"}]}}],
+        }))
+        self._users.write_text(json.dumps([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ]))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patches(self):
+        return (
+            patch("chimera.modules.fragment_fuzzer._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                  (self._xray_cfg,)),
+            patch("chimera.modules.fragment_config._USERS_FILE", self._users),
+        )
+
+    def _payload(self, uuid_val):
+        return {
+            "domain": "vpn.example.com",
+            "uuid": uuid_val,
+            "protocol_mode": "reality",
+            "public_key": "PUBKEY",
+            "short_id": "abcd1234",
+        }
+
+    def test_valid_uuid_returns_state_no_prompt(self):
+        """Валидный uuid → state как есть, промптов нет (обратная
+        совместимость)."""
+        from chimera.modules.fragment_fuzzer import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_A)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("builtins.input",
+                   side_effect=AssertionError("промпт не должен вызываться")):
+            st = _load_state()
+        self.assertIsNotNone(st)
+        self.assertEqual(st["uuid"], self.UUID_A)
+
+    def test_dead_uuid_refuses_noninteractive(self):
+        """Мёртвый uuid (не среди живых клиентов) → None: пробы и файлы
+        fuzz_*.json с мёртвым UUID не создаются (fail-safe)."""
+        from chimera.modules.fragment_fuzzer import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3]:
+            st = _load_state()
+        self.assertIsNone(st)
+
+    def test_dead_uuid_interactive_rebinds_state(self):
+        """Мёртвый uuid в TUI → выбор живого пользователя → state.json
+        перепривязан, фаззер работает с живым uuid."""
+        from chimera.modules.fragment_fuzzer import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("chimera.modules.fragment_config._is_interactive",
+                   return_value=True), \
+             patch("builtins.input", side_effect=["1"]):
+            st = _load_state()
+        self.assertIsNotNone(st)
+        self.assertEqual(st["uuid"], self.UUID_A)
+        on_disk = json.loads(self._state.read_text())
+        self.assertEqual(on_disk["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", on_disk)
+
+    def test_no_state_file_returns_none(self):
+        """state.json отсутствует → None (прежнее поведение)."""
+        from chimera.modules.fragment_fuzzer import _load_state
+        p = self._patches()
+        with p[0], p[1], p[2], p[3]:
+            st = _load_state()
+        self.assertIsNone(st)
+
+    def test_no_domain_returns_none(self):
+        """state.json без domain → None (прежнее поведение)."""
+        from chimera.modules.fragment_fuzzer import _load_state
+        self._state.write_text(json.dumps({"uuid": self.UUID_A}))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3]:
+            st = _load_state()
+        self.assertIsNone(st)
 
 
 if __name__ == "__main__":

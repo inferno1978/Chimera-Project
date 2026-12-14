@@ -98,6 +98,9 @@ from chimera.modules.fragment_config import (
     build_fragment_sockopt,
     _FRAGMENT_PRESETS,
     _validate_range_str,
+    resolve_generation_uuid,
+    fragment_configs_status_line,
+    do_fragment_summary_screen,
 )
 from chimera.modules.fingerprint_manager import (
     XRAY_FP_LIST, REALITY_INCOMPATIBLE_FP, reality_fp_warning,
@@ -887,6 +890,17 @@ def _pick_noise_custom() -> Optional[tuple[str, str]]:
 # ══════════════════════════════════════════════════════════════════════════
 
 def _load_state() -> Optional[dict]:
+    """
+    Читает state.json для генератора ссылок/конфигов [F] + валидация UUID.
+
+    Баг 1.2: state.json['uuid'] раньше брался вслепую — после удаления
+    дефолтного пользователя из users.json/config.json все ссылки и
+    JSON-конфиги [F] получали мёртвый uuid («invalid request user id»
+    у клиентов). Теперь uuid валидируется против живых клиентов
+    config.json (resolve_generation_uuid из fragment_config): мёртвый →
+    интерактивный выбор живого пользователя (выбор персистится в
+    state.json — действует и для [F1]/[F2]/[F4]) либо отказ.
+    """
     if not _STATE_FILE.exists():
         _warn("state.json не найден — сначала установите VLESS-сервер")
         return None
@@ -898,6 +912,12 @@ def _load_state() -> Optional[dict]:
     if not state.get("domain") or not state.get("uuid"):
         _warn("В state.json нет domain/uuid — завершите установку сервера")
         return None
+    # Баг 1.2: валидация/выбор живого uuid (fail-safe: ссылки/конфиги
+    # с мёртвым UUID не генерируются).
+    uuid_val = resolve_generation_uuid(state)
+    if uuid_val is None:
+        return None
+    state["uuid"] = uuid_val
     # Anti-Empty Identity Guard для ссылок — при частично битом
     # state.json (domain/uuid есть, public_key/short_id потеряны) ссылки
     # получали pbk=&sid= и молча ломались. Добираем параметры доступа
@@ -938,6 +958,14 @@ def do_fragment_link_menu() -> None:
                tlshello/своя);
       шаг 2 — опциональный noise (3 пресета + СВОИ параметры);
       генерация — все JSON/ссылки несут выбранный FP и flow из state.
+
+    Баг 1.2: UUID из state.json валидируется в _load_state против живых
+    клиентов config.json — ссылки/конфиги с мёртвым UUID не генерируются.
+
+    Баг 2.2: в шапке меню — компактный статус fragment_configs (сколько
+    файлов, сколько с устаревшим UUID) + пункт «Полная сводка и
+    управление фрагментацией» (do_fragment_summary_screen) с подсказкой,
+    что полный набор инструментов живёт в Диагностика → [F1]…[F9].
     """
     os.system("clear")
     print()
@@ -948,7 +976,26 @@ def do_fragment_link_menu() -> None:
     )
     _box_row()
     _box_info("Серверный конфиг /etc/xray/config.json не затрагивается.")
+    # ── Баг 2.2: компактный статус общей папки + подсказка ────────────
+    # Функционал фрагментации разнесён по двум разделам TUI (здесь [F] —
+    # ссылки/конфиги; Диагностика → [F1]…[F9] — генераторы/визуализация),
+    # и оба пишут в общую папку fragment_configs. Статус снимает вопрос
+    # «сколько конфигов уже создано и валиден ли их UUID».
+    _box_info(fragment_configs_status_line())
+    _box_info("Полный набор инструментов фрагментации — Диагностика → [F1]…[F9]")
     _box_bottom()
+
+    # ── Баг 2.2: пункт «Полная сводка и управление фрагментацией» ────
+    try:
+        _sum_ans = input(
+            f"{CYAN}Полная сводка и управление фрагментацией? {DIM}[y/N]{NC}: "
+        ).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return
+    if _sum_ans in ("y", "yes", "д", "да"):
+        do_fragment_summary_screen()
+        input(f"{BLUE}Нажмите Enter для продолжения...{NC}")
 
     state = _load_state()
     if state is None:

@@ -8810,7 +8810,19 @@ def _render_dns_reconciliation_box(configured_resolvers: list) -> None:
         # реально означают, что DNS уходит напрямую на 8.8.8.8/1.1.1.1.
         _box_row(f"  {YELLOW}⚠ /etc/resolv.conf → внешний DNS "
                  f"({ns_str}){NC}")
-        _box_row(f"  {YELLOW}  DNS-запросы уходят напрямую, минуя Xray tunnel{NC}")
+        if INSTALL_MODE == "A":
+            # (bug 2.3) Режим A: /etc/resolv.conf обслуживает только
+            # системные процессы сервера (apt/curl/git). Клиентский
+            # VPN-трафик резолвится конфигом Xray (dns.servers →
+            # 127.0.0.1:53 → AdGuard Home → DNSCrypt) независимо от
+            # этого файла — формулировка «минуя Xray tunnel» корректна
+            # для Режима B (entry-нода), а здесь вводила в заблуждение.
+            _box_row(f"  {YELLOW}  системные запросы сервера идут напрямую; "
+                     f"клиентский VPN-трафик —{NC}")
+            _box_row(f"  {YELLOW}  через 127.0.0.1:53 → AdGuard Home → "
+                     f"DNSCrypt (это не утечка клиентов){NC}")
+        else:
+            _box_row(f"  {YELLOW}  DNS-запросы уходят напрямую, минуя Xray tunnel{NC}")
     dc_str = f"{GREEN}активен{NC}" if dnscrypt_active else f"{DIM}не запущен{NC}"
     _box_row(f"  DNSCrypt-proxy: {dc_str}")
     _box_row()

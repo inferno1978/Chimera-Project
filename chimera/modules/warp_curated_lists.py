@@ -132,7 +132,10 @@ CURATED_SOURCES: dict[str, dict[str, str]] = {
     "google_ai": {
         "url": "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_ai.lst",
         "label": "Google AI",
-        "hint": "Gemini, Google AI Studio и другие сервисы Google AI",
+        "hint": "Gemini/Google AI Studio; ВАЖНО: Google жёстко фильтрует выходные IP "
+                "Cloudflare WARP — часто не работает даже при живом туннеле "
+                "(диагностика: меню WARP → 4 разделяет «эндпоинт мёртв» и "
+                "«сервис отвергает выходной IP»; обход — DNS-решения AdGuard Home)",
     },
 }
 # Ничего не включено, пока пользователь сам не выберет в меню — модуль не
@@ -271,6 +274,17 @@ def get_enabled_curated_domains() -> list[str]:
     return sorted(out)
 
 
+def get_enabled_list_domains(list_key: str) -> list[str]:
+    """Домены КОНКРЕТНОГО включённого списка (bug 1.4): warp.py использует
+    список google_ai для диагностики SELECTIVE-целей (Gemini), не хардкодя
+    домены. Пустой список — список выключен или ещё не загружен."""
+    cache = _cache_load()
+    if list_key not in cache.get("enabled", []):
+        return []
+    entry = cache.get("lists", {}).get(list_key)
+    return list(entry.get("domains", [])) if entry else []
+
+
 # =============================================================================
 #  CRON: ежедневная закачка (--sync-lists)
 # =============================================================================
@@ -355,6 +369,17 @@ def do_manage_curated_lists() -> None:
                         _cache_update(_mutator)
                     else:
                         warn("Не удалось скачать сейчас — список включён, но будет пуст до следующей синхронизации ('s').")
+                if key == "google_ai":
+                    # bug 1.4: честное предупреждение сразу при включении, а
+                    # не после часа разбора «почему Gemini не работает».
+                    info("Важно: Google жёстко фильтрует выходные IP Cloudflare "
+                         "WARP (антифрод/гео-блок Anycast-пулов) — Gemini через "
+                         "WARP часто не работает ДАЖЕ ПРИ ЖИВОМ туннеле. После "
+                         "применения SELECTIVE проверьте меню WARP → 4 «Статус "
+                         "и диагностика»: отказы «эндпоинт мёртв (handshake)» и "
+                         "«туннель жив, но сервис отвергает выходной IP» "
+                         "разделяются с разными рекомендациями. Временный обход "
+                         "— DNS-решения на стороне AdGuard Home (GeoHide).")
 
             def _mutator_enabled(c: dict, _enabled=enabled) -> dict:
                 c["enabled"] = sorted(_enabled)

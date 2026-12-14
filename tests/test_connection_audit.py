@@ -647,3 +647,247 @@ class TestClientIpOnlyFromPrefix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ── Направление соединений: входящие vs исходящие (баг 3.2) ─────────────────
+
+class TestParsePortSpec(unittest.TestCase):
+    """_parse_port_spec: int | "N" | "N-M" | список — форматы порта inbound
+    в config.json Xray."""
+
+    def setUp(self):
+        _setup_core()
+        from chimera.modules import connection_audit
+        self.mod = connection_audit
+
+    def test_int(self):
+        self.assertEqual(self.mod._parse_port_spec(443), {443})
+
+    def test_str_digit(self):
+        self.assertEqual(self.mod._parse_port_spec("8443"), {8443})
+
+    def test_range(self):
+        self.assertEqual(self.mod._parse_port_spec("1000-1002"),
+                         {1000, 1001, 1002})
+
+    def test_list(self):
+        self.assertEqual(self.mod._parse_port_spec([443, "8443", 53]),
+                         {443, 8443, 53})
+
+    def test_invalid(self):
+        self.assertEqual(self.mod._parse_port_spec("https"), set())
+        self.assertEqual(self.mod._parse_port_spec(None), set())
+        self.assertEqual(self.mod._parse_port_spec(0), set())
+        self.assertEqual(self.mod._parse_port_spec(70000), set())
+        self.assertEqual(self.mod._parse_port_spec(True), set())
+
+    def test_range_invalid(self):
+        self.assertEqual(self.mod._parse_port_spec("200-100"), set())
+        self.assertEqual(self.mod._parse_port_spec("0-10"), set())
+
+
+class TestGetInboundPorts(unittest.TestCase):
+    """_get_xray_inbound_ports: config.json → inbounds[].port;
+    fallback state.json → server_port; ошибки молчат."""
+
+    def setUp(self):
+        _setup_core()
+        from chimera.modules import connection_audit
+        self.mod = connection_audit
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._cfg = self._tmpdir / "config.json"
+        self._state = self._tmpdir / "state.json"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patch_paths(self):
+        return (
+            patch("chimera.modules.connection_audit._XRAY_CONFIG_CANDIDATES",
+                  (self._cfg,)),
+            patch("chimera.modules.connection_audit._XRAY_STATE_FILE",
+                  self._state),
+        )
+
+    def test_config_inbounds_ports(self):
+        self._cfg.write_text(json.dumps({
+            "inbounds": [
+                {"tag": "inbound-vless", "port": 443},
+                {"tag": "dokodemo-stats", "port": "10085"},
+                {"tag": "range-in", "port": "2000-2001"},
+            ]}))
+        p1, p2 = self._patch_paths()
+        with p1, p2:
+            self.assertEqual(self.mod._get_xray_inbound_ports(),
+                             {443, 10085, 2000, 2001})
+
+    def test_state_fallback(self):
+        self._state.write_text(json.dumps({"server_port": 8443}))
+        p1, p2 = self._patch_paths()
+        with p1, p2:
+            self.assertEqual(self.mod._get_xray_inbound_ports(), {8443})
+
+    def test_broken_config_falls_to_state(self):
+        self._cfg.write_text("{битый json")
+        self._state.write_text(json.dumps({"server_port": 443}))
+        p1, p2 = self._patch_paths()
+        with p1, p2:
+            self.assertEqual(self.mod._get_xray_inbound_ports(), {443})
+
+    def test_nothing_available(self):
+        p1, p2 = self._patch_paths()
+        with p1, p2:
+            self.assertEqual(self.mod._get_xray_inbound_ports(), set())
+
+
+class TestDirectionClassification(unittest.TestCase):
+    """_classify_conn_direction: локальный порт ∈ inbound-портам → входящее;
+    ephemeral локальный порт → исходящее; fallback — эвристика vps_ip."""
+
+    def setUp(self):
+        _setup_core()
+        from chimera.modules import connection_audit
+        self.mod = connection_audit
+
+    def test_inbound_port_is_incoming(self):
+        self.assertEqual(
+            self.mod._classify_conn_direction("203.0.113.10", 443, {443}), "in")
+
+    def test_ephemeral_port_is_outgoing(self):
+        # исходящий сокет xray: local IP = IP сервера, НО порт ephemeral —
+        # старая эвристика (local == vps_ip) ошибочно звала это входящим
+        self.assertEqual(
+            self.mod._classify_conn_direction("203.0.113.10", 54321, {443}),
+            "out")
+
+    def test_custom_inbound_port(self):
+        self.assertEqual(
+            self.mod._classify_conn_direction("203.0.113.10", 8443,
+                                              {443, 8443}), "in")
+
+    def test_fallback_vps_ip_heuristic(self):
+        # порты неизвестны: local == vps_ip → входящее (старое поведение)
+        self.assertEqual(
+            self.mod._classify_conn_direction("203.0.113.10", 443, set(),
+                                              vps_ip="203.0.113.10"), "in")
+        self.assertEqual(
+            self.mod._classify_conn_direction("127.0.0.1", 5300, set(),
+                                              vps_ip="203.0.113.10"), "out")
+
+    def test_fallback_no_vps_ip(self):
+        self.assertEqual(
+            self.mod._classify_conn_direction("10.0.0.1", 443, set()), "out")
+
+
+class TestActiveNowDirectionSections(unittest.TestCase):
+    """Экран «Активные соединения» (баг 3.2): ДВЕ секции — Входящие
+    (клиенты, email-маппинг) и Исходящие (сервер, нейтральная метка
+    «исходящее»). Метка «(не сопоставлен)» — ТОЛЬКО у входящих без email;
+    раньше ЕЮ же помечались все исходящие сокеты — выглядело как толпа
+    неавторизованных клиентов."""
+
+    def setUp(self):
+        _setup_core()
+        from chimera.modules import connection_audit
+        self.mod = connection_audit
+
+    def _run_screen(self, ss_lines: str, map_entries: list,
+                    inbound_ports=None):
+        """Запускает _audit_active_now с моками; возвращает stdout."""
+        import io
+        from contextlib import redirect_stdout
+        core = self.mod._core_module()
+        fake_ss = MagicMock()
+        fake_ss.stdout = ss_lines
+        fake_ss.returncode = 0
+        if inbound_ports is None:
+            inbound_ports = {443}
+        with patch.object(core, "_run", return_value=fake_ss), \
+             patch.object(core, "get_server_ip",
+                          return_value="203.0.113.10"), \
+             patch.object(self.mod, "_parse_access_log",
+                          MagicMock(return_value=map_entries)), \
+             patch.object(self.mod, "_get_xray_inbound_ports",
+                          MagicMock(return_value=set(inbound_ports))), \
+             redirect_stdout(io.StringIO()) as buf:
+            self.mod._audit_active_now()
+        return buf.getvalue()
+
+    MAP_WITH_EMAIL = [{
+        "dt": None, "dt_str": "", "action": "accepted",
+        "src_ip": "198.51.100.9", "email": "user@example.com",
+        "raw": "", "dst": "",
+    }]
+
+    def test_outgoing_labeled_neutral_not_unmapped(self):
+        """Исходящий сокет (ephemeral local port) — метка «исходящее»,
+        НЕ «(не сопоставлен)»."""
+        ss = ("0 0 203.0.113.10:54321 93.184.216.34:443 "
+              'users:(("xray",pid=1,fd=95))')
+        out = self._run_screen(ss, [])
+        self.assertIn("ИСХОДЯЩИЕ", out)
+        self.assertIn("исходящее", out)
+        self.assertNotIn("(не сопоставлен)", out)
+
+    def test_incoming_mapped_shows_email(self):
+        """Входящее на inbound-порту с email в access.log — email виден."""
+        ss = ("0 0 203.0.113.10:443 198.51.100.9:51902 "
+              'users:(("xray",pid=1,fd=95))')
+        out = self._run_screen(ss, self.MAP_WITH_EMAIL)
+        self.assertIn("ВХОДЯЩИЕ", out)
+        self.assertIn("user@example.com", out)
+        self.assertNotIn("(не сопоставлен)", out)
+
+    def test_incoming_unmapped_keeps_label(self):
+        """Входящее на inbound-порту БЕЗ email — «(не сопоставлен)»
+        (настоящая роль метки)."""
+        ss = ("0 0 203.0.113.10:443 198.51.100.77:40000 "
+              'users:(("xray",pid=1,fd=95))')
+        out = self._run_screen(ss, self.MAP_WITH_EMAIL)
+        self.assertIn("(не сопоставлен)", out)
+
+    def test_mixed_traffic_two_sections(self):
+        """Смешанный трафик: две секции, счётчики входящих/исходящих."""
+        ss = ("\n".join([
+            "0 0 203.0.113.10:443 198.51.100.9:51902 "
+            'users:(("xray",pid=1,fd=95))',
+            "0 0 203.0.113.10:443 198.51.100.77:40000 "
+            'users:(("xray",pid=1,fd=96))',
+            "0 0 203.0.113.10:54321 93.184.216.34:443 "
+            'users:(("xray",pid=1,fd=97))',
+            "0 0 203.0.113.10:54322 192.0.2.50:443 "
+            'users:(("xray",pid=1,fd=98))',
+        ]))
+        out = self._run_screen(ss, self.MAP_WITH_EMAIL)
+        self.assertIn("ВХОДЯЩИЕ", out)
+        self.assertIn("ИСХОДЯЩИЕ", out)
+        self.assertIn("входящих: 2", out)
+        self.assertIn("исходящих: 2", out)
+        # ровно ОДНО «(не сопоставлен)» — unmapped-входящий, не исходящие
+        self.assertEqual(out.count("(не сопоставлен)"), 1)
+        self.assertEqual(out.count("исходящее"), 2)
+        self.assertIn("user@example.com", out)
+
+    def test_fallback_hint_when_ports_unknown(self):
+        """Порты не определены — подсказка про эвристику."""
+        ss = ("0 0 203.0.113.10:443 198.51.100.9:51902 "
+              'users:(("xray",pid=1,fd=95))')
+        out = self._run_screen(ss, self.MAP_WITH_EMAIL,
+                               inbound_ports=set())
+        self.assertIn("inbound-порты Xray не определены", out)
+        self.assertIn("эвристике", out)
+
+    def test_section_capped_per_section(self):
+        """Бюджет строк: ≤25 на секцию, остаток — строкой «…и ещё N»."""
+        ss = "\n".join(
+            [f"0 0 203.0.113.10:443 198.51.100.{i}:4000{i} "
+             f'users:(("xray",pid=1,fd={i}))' for i in range(30)]
+        )
+        out = self._run_screen(ss, [])
+        self.assertIn("…и ещё 5 входящих", out)
+        self.assertIn("входящих: 30", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

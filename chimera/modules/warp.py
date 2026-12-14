@@ -17,6 +17,26 @@ Cloudflare WARP — нативная связка WireGuard + wgcf (без оф�
     атомарная синхронизация state.json через fcntl.flock с перечитыванием
     файла перед записью (не затирает UUID пользователей Xray и прочие ключи
     ядра, изменённые конкурентно).
+  • ПРОВЕРКА/ПРИМЕНЕНИЕ ENDPOINT (bug 1.4): WireGuard-эндпоинты WARP
+    работают ТОЛЬКО по UDP, поэтому TCP-connect ничего не говорит об их
+    живости (на части хостингов TCP к портам WARP молча дропается при
+    полностью рабочем UDP). Авторитетная проба — свежий WireGuard-handshake:
+    `wg set` кандидата на живом интерфейсе wg-warp (runtime-only, конфиг и
+    маршруты не трогаются, исходный endpoint гарантированно
+    восстанавливается), см. _probe_endpoint_handshake. Массовый RTT-скан
+    (_tcp_probe) остаётся дешёвым ПРЕДФИЛЬТРОМ для ранжирования кандидатов,
+    а не вердиктом. При недоступности wg-утилит/ключей проба честно
+    деградирует в «не можем проверить», а не в ложное «эндпоинт не отвечает».
+  • ДИАГНОСТИКА SELECTIVE-ЦЕЛЕЙ (Google AI / Gemini, bug 1.4): два
+    принципиально разных класса отказа разделяются явно — «эндпоинт
+    недоступен: WireGuard handshake не проходит» (UDP-путь мёртв → другой
+    эндпоинт/порт из пула) и «туннель жив (warp=on), но целевой сервис
+    отвергает выходной IP Cloudflare» (антифрод/гео-блок Anycast-пула →
+    смена выхода, а для Google AI — часто непригодность WARP в принципе,
+    обход через DNS-решения AdGuard Home). См. _diagnose_selective_target.
+    Резолв доменов SELECTIVE — DoH-первым (свежие A-записи мимо локального
+    кэша, критично для ротируемых IP Google), отказ резолва — явное
+    предупреждение, а не тихая установка пустых правил.
 
 Точка входа из _core.py (НЕ ИЗМЕНЯТЬ — единственная точка интеграции с ядром):
     from chimera.modules.warp import do_manage_warp
@@ -91,6 +111,7 @@ from chimera.modules.box_renderer import (
 # скачивания/кэширования и подменю управления (do_manage_curated_lists).
 from chimera.modules.warp_curated_lists import (
     get_enabled_curated_domains,
+    get_enabled_list_domains,
     do_manage_curated_lists,
 )
 
@@ -397,6 +418,20 @@ HANDSHAKE_WAIT_ACTIVE_SEC     = 15    # УТ-2, этап 1: дождаться a
 HANDSHAKE_SETTLE_SEC          = 5     # УТ-2, этап 3: пауза перед проверкой ( 3→5)
 HANDSHAKE_CURL_TIMEOUT        = 12    # УТ-2, этап 2: таймаут генерации трафика ( 5→12, для ТСПУ)
 HANDSHAKE_VERIFY_RETRIES      = 3     #  кол-во попыток генерации трафика
+
+# ── Авторитетная handshake-проба Endpoint (bug 1.4) ──────────────────────
+# Эндпоинты WARP — UDP-only WireGuard; TCP-connect ничего не доказывает
+# (см. докстринг _probe_endpoint_handshake). Проба ставит кандидата через
+# `wg set` на ЖИВОМ интерфейсе wg-warp и ждёт свежий latest-handshake.
+ENDPOINT_HANDSHAKE_WAIT_SEC   = 5.0   # сек, bounded-ожидание handshake с кандидатом
+ENDPOINT_HANDSHAKE_POLL_SEC   = 0.5   # сек, интервал опроса latest-handshakes
+ENDPOINT_RESTORE_WAIT_SEC     = 5.0   # сек, bounded-ожидание handshake ИСХОДНОГО endpoint при восстановлении
+WG_IFACE_WAIT_SEC             = 10.0  # сек, ожидание появления интерфейса после systemctl start
+WG_HANDSHAKE_FRESH_SEC        = 180   # handshake свежее 3 мин → туннель жив (REKEY_AFTER_TIME ~120 с)
+
+# ── Резолв доменов SELECTIVE (bug 1.4): DoH-первым, честные отказы ───────
+DOH_RESOLVE_TIMEOUT           = 4     # сек на каждый DoH-запрос (curl)
+SELECTIVE_PROBE_HTTP_TIMEOUT  = 10    # сек, HTTPS-проба SELECTIVE-цели через туннель
 
 
 # =============================================================================
@@ -867,19 +902,112 @@ def _add_route(cidr: str) -> None:
             _state_set("WARP_ACTIVE_ROUTES", routes)
 
 
-def _resolve_domains(domains: list[str]) -> list[str]:
-    """Возвращает отсортированный список уникальных IPv4 /32 для доменов."""
-    result: set[str] = set()
-    for domain in domains:
-        domain = domain.strip()
-        if not domain:
+def _doh_resolve_domain(domain: str) -> Optional[list[str]]:
+    """ВСЕ A-записи домена через публичные DoH-резолверы (Cloudflare 1.1.1.1,
+    затем Google 8.8.8.8 — оба JSON API, как _resolve_host_fresh в
+    chain_nodes.py, но здесь нужен ПОЛНЫЙ список IPv4, а не первый).
+
+    Зачем DoH-первым для SELECTIVE (bug 1.4): системный резолвер
+    (socket.getaddrinfo → systemd-resolved/dnsmasq/AGH) может отдавать
+    УСТАРЕВШИЕ или ЧАСТИЧНЫЕ A-записи для ротируемых IP (типично Google
+    AI/Gemini), а то и вовсе отказывать — при этом SELECTIVE-правила
+    молча строились по пустому/неполному набору. DoH идёт к авторитетному
+    рекурсиву мимо локального кэша; при FULL он же честно резолвит ЧЕРЕЗ
+    туннель (маршрут по умолчанию).
+
+    Возвращает список IPv4 (может быть пустым при NOERROR без A-записей)
+    или None — оба DoH недоступны (вызывающий код откатывается на
+    системный резолвер)."""
+    endpoints = [
+        ("https://1.1.1.1/dns-query", {"name": domain, "type": "A"},
+         ["-H", "Accept: application/dns-json"]),
+        ("https://8.8.8.8/resolve", {"name": domain, "type": "A"}, []),
+    ]
+    for url, params, extra in endpoints:
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        r = _run(["curl", "-s", "--noproxy", "*", "--max-time", str(DOH_RESOLVE_TIMEOUT)]
+                 + extra + [f"{url}?{query}"],
+                 capture=True, check=False)
+        if r.returncode != 0 or not (r.stdout or "").strip():
             continue
         try:
-            for item in socket.getaddrinfo(domain, None, socket.AF_INET):
-                result.add(f"{item[4][0]}/32")
-        except socket.gaierror:
-            warn(f"Не удалось разрешить домен: {domain}")
-    return sorted(result)
+            data = json.loads(r.stdout.strip())
+        except json.JSONDecodeError:
+            continue
+        if data.get("Status", 0) != 0:  # 0 = NOERROR
+            continue
+        ips: list[str] = []
+        for ans in data.get("Answer", []):
+            if ans.get("type") == 1:  # A-запись
+                ip = str(ans.get("data", ""))
+                try:
+                    socket.inet_aton(ip)
+                except OSError:
+                    continue
+                if ip not in ips:
+                    ips.append(ip)
+        if ips:
+            return ips
+    return None
+
+
+def _resolve_domain_ipv4(domain: str) -> tuple[list[str], Optional[str]]:
+    """IPv4-адреса домена: DoH-первым (см. _doh_resolve_domain), системный
+    getaddrinfo — fallback на домен. Возвращает (ips, err): err=None —
+    резолв удался (пусть даже по системному резолверу); иначе ips=[] и
+    err — компактная причина отказа (для явного предупреждения, а не
+    тихой установки пустых правил)."""
+    doh = _doh_resolve_domain(domain)
+    if doh:
+        return doh, None
+    try:
+        ips = [item[4][0] for item in
+               socket.getaddrinfo(domain, None, socket.AF_INET)]
+    except OSError as e:
+        # OSError шире socket.gaierror (gaierror — подкласс): системный
+        # резолвер на некоторых стеках поднимает голый OSError — любая
+        # ошибка резолва обязана попасть в отчёт, а не упасть в трейсбек
+        # (bug 1.4: честная причина отказа вместо тихой пустой установки)
+        return [], f"{type(e).__name__}: {e}"
+    # Дедуп с сохранением порядка ответа резолвера.
+    seen: list[str] = []
+    for ip in ips:
+        if ip not in seen:
+            seen.append(ip)
+    if seen:
+        return seen, None
+    return [], "резолвер вернул пустой ответ (нет A-записей IPv4)"
+
+
+def _resolve_domains_detailed(domains: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Сортированный список уникальных IPv4 '/32' для доменов + список
+    (домен, ошибка) для НЕ разрешавшихся. Каждая ошибка видна вызывающему
+    коду — _warp_apply_selective_mode()/_standalone_sync() обязаны явно
+    предупредить о неудаче, а не молча поставить пустой/неполный набор
+    маршрутов (bug 1.4: ротируемые IP Google + системный резолвер)."""
+    result: set[str] = set()
+    failed: list[tuple[str, str]] = []
+    for domain in domains:
+        domain = (domain or "").strip()
+        if not domain:
+            continue
+        ips, err = _resolve_domain_ipv4(domain)
+        if err is not None:
+            failed.append((domain, err))
+            continue
+        for ip in ips:
+            result.add(f"{ip}/32")
+    return sorted(result), failed
+
+
+def _resolve_domains(domains: list[str]) -> list[str]:
+    """Совместимая обёртка (раньше — единственная точка резолва): только
+    список '/32', без диагностики отказов. Новые точки входа используют
+    _resolve_domains_detailed()."""
+    cidrs, _failed = _resolve_domains_detailed(domains)
+    for domain, err in _failed:
+        warn(f"Не удалось разрешить домен: {domain} ({err})")
+    return cidrs
 
 
 # =============================================================================
@@ -1230,7 +1358,14 @@ def _warp_apply_full_mode(ssh_client_ip: str) -> None:
 
 def _warp_apply_selective_mode(ips: list[str], domains: list[str]) -> None:
     """SELECTIVE: в туннель идут только заданные IP/CIDR и резолвленные
-    домены. Включает фоновый cron-ререзолв для доменов."""
+    домены. Включает фоновый cron-ререзолв для доменов.
+
+    Резолв — DoH-первым (см. _doh_resolve_domain): системный резолвер на
+    ротируемых IP (Google AI) отдаёт устаревшие/неполные ответы, а отказ
+    резолва раньше молча приводил к пустому набору маршрутов при
+    «успешном» применении режима (bug 1.4). Теперь полный отказ резолва —
+    ЯВНОЕ предупреждение вместо сообщения об успехе; частичный —
+    предупреждение со списком неразрешённых доменов."""
     info("Применение режима SELECTIVE (выборочный трафик)...")
     _clear_active_routes()
     for ip in ips:
@@ -1242,11 +1377,28 @@ def _warp_apply_selective_mode(ips: list[str], domains: list[str]) -> None:
     # отличается от того, что было до этой правки.
     curated = get_enabled_curated_domains()
     all_domains = sorted(set(domains) | set(curated))
-    for cidr in _resolve_domains(all_domains):
+    resolved_cidrs, failed = _resolve_domains_detailed(all_domains)
+    for cidr in resolved_cidrs:
         _add_route(cidr)
 
     _manage_cron(True)
     _warp_state_save_autonomously()
+
+    if all_domains and not resolved_cidrs and failed:
+        # Полный отказ резолва: маршруты для доменов НЕ стоят — честно
+        # говорим об этом, «успехом» это считаться не может.
+        warn(f"Ни один из {len(all_domains)} доменов SELECTIVE не разрешён "
+             f"({failed[0][1]}) — маршруты для доменов НЕ установлены, их "
+             f"трафик пойдёт МИМО туннеля. Cron повторит резолв через 5 мин; "
+             f"проверьте доступность DoH/DNS и корректность доменов.")
+        return
+    if failed:
+        names = ", ".join(d for d, _ in failed[:5]) \
+                + ("…" if len(failed) > 5 else "")
+        warn(f"Не разрешены {len(failed)} из {len(all_domains)} доменов "
+             f"({names}) — их маршруты в этой итерации не установлены; "
+             f"cron повторит резолв через 5 мин.")
+
     success(
         f"Режим SELECTIVE активирован (IP: {len(ips)}, доменов: {len(domains)} свои"
         + (f" + {len(curated)} курируемых" if curated else "")
@@ -1452,7 +1604,16 @@ def _standalone_sync() -> None:
     state.json под эксклюзивной fcntl-блокировкой и перечитывает файл ещё
     раз непосредственно перед записью — чтобы никогда не затереть UUID
     пользователей Xray или другие ключи ядра, изменённые конкурентно
-    (например, активной SSH-сессией с открытым меню инсталлятора)."""
+    (например, активной SSH-сессией с открытым меню инсталлятора).
+
+    Отчётность (bug 1.4): раньше синк молчал при любых исходах — теперь
+    каждое содержательное событие пишется в /var/log/chimera.log через
+    core.log_to_file() (stdout крона уходит в /dev/null, но лог-файл
+    остаётся): отказ резолва (полный/частичный), фактические изменения
+    маршрутов (+N/−M). Полный отказ резолва — маршруты вообще не трогаем
+    (лучше чуть устаревшие маршруты, чем никакого туннеля для доменов);
+    частичный — старые маршруты НЕ снимаем (атрибутировать их к доменам
+    нельзя), только добавляем новые."""
     core = _core_module()
     if not core.STATE_FILE.exists():
         return
@@ -1487,19 +1648,55 @@ def _standalone_sync() -> None:
                 # 5-минутный, как и раньше просто резолвит текущий набор доменов в IP.
                 all_domains = list(custom_domains) + get_enabled_curated_domains()
 
+                resolved_cidrs, failed = _resolve_domains_detailed(all_domains)
+                if all_domains and not resolved_cidrs and failed:
+                    # Полный отказ резолва: старые маршруты — последний
+                    # известный рабочий набор, снимать их нельзя.
+                    core.log_to_file(
+                        "WARN",
+                        f"WARP --sync: резолв не удался ни для одного из "
+                        f"{len(all_domains)} доменов ({failed[0][1]}) — "
+                        f"маршруты не трогаю, прежние ({len(old_routes)}) "
+                        f"сохранены.")
+                    return
+
                 desired = {ip if "/" in ip else f"{ip}/32" for ip in custom_ips}
-                desired |= set(_resolve_domains(all_domains))
+                desired |= set(resolved_cidrs)
                 desired = sorted(desired)
 
-                if desired == sorted(old_routes):
+                if desired == sorted(old_routes) and not failed:
                     return  # ничего не изменилось — не трогаем ядро Linux
 
-                for cidr in old_routes:
-                    if cidr not in desired:
-                        _run(["ip", "route", "del", cidr, "dev", WG_INTERFACE], capture=True, quiet=True)
-                for cidr in desired:
-                    if cidr not in old_routes:
-                        _run(["ip", "route", "add", cidr, "dev", WG_INTERFACE], capture=True, quiet=True)
+                # Частичный отказ резолва: старые маршруты НЕ снимаем —
+                # атрибутировать маршрут к конкретному домену нельзя, а
+                # снять маршрут неразрешившегося домена = разорвать его
+                # туннель до восстановления DNS. Только добавляем новые.
+                if failed:
+                    names = ", ".join(d for d, _ in failed[:5]) \
+                            + ("…" if len(failed) > 5 else "")
+                    core.log_to_file(
+                        "WARN",
+                        f"WARP --sync: {len(failed)} из {len(all_domains)} "
+                        f"доменов не разрешаются ({names}) — существующие "
+                        f"маршруты сохранены, снятие отключено до восстановления "
+                        f"резолва.")
+                    routes_to_del: list[str] = []
+                else:
+                    routes_to_del = [c for c in old_routes if c not in desired]
+
+                routes_to_add = [c for c in desired if c not in old_routes]
+
+                for cidr in routes_to_del:
+                    _run(["ip", "route", "del", cidr, "dev", WG_INTERFACE], capture=True, quiet=True)
+                for cidr in routes_to_add:
+                    _run(["ip", "route", "add", cidr, "dev", WG_INTERFACE], capture=True, quiet=True)
+
+                if routes_to_del or routes_to_add:
+                    core.log_to_file(
+                        "INFO",
+                        f"WARP --sync: маршруты обновлены "
+                        f"(+{len(routes_to_add)}, −{len(routes_to_del)}; "
+                        f"всего {len(desired)}).")
 
                 # ВАЖНО: запись делается напрямую в fresh_state, а НЕ через
                 # _warp_state_save_autonomously(). Та функция берёт значения
@@ -1768,9 +1965,13 @@ def _scan_warp_endpoints(top: Optional[int] = 5) -> list[dict]:
 
 
 def _probe_single_endpoint(endpoint: str) -> dict:
-    """Быстрый зонд одного известного 'ip:port' (текущий / из истории /
-    введённый вручную / fallback) — TCP на указанный порт + ICMP (п.7 ТЗ:
-    'перед применением — проверить доступность')."""
+    """Дешёвый ПРЕДФИЛЬТР одного 'ip:port' (текущий / из истории / fallback):
+    TCP-RTT на указанный порт + ICMP (п.7 ТЗ). С bug 1.4 НЕ является
+    вердиктом о живости WireGuard-эндпоинта: WARP работает по UDP, и
+    TCP-connect может молча дропаться на полностью рабочем эндпоинте
+    (и наоборот — edge Cloudflare отвечает SYN на почти любой порт, не
+    гарантируя UDP-WireGuard). Авторитетная проверка —
+    _probe_endpoint_handshake(); здесь — только ранжирование по RTT."""
     try:
         host, port_s = endpoint.rsplit(":", 1)
         port = int(port_s)
@@ -1786,31 +1987,291 @@ def _probe_single_endpoint(endpoint: str) -> dict:
     }
 
 
+# =============================================================================
+#  ENDPOINT WARP — АВТОРИТЕТНАЯ HANDSHAKE-ПРОБА ЧЕРЕЗ wg set (bug 1.4)
+# =============================================================================
+# Корень бага 1.4: эндпоинты WARP — UDP-only WireGuard, а гейт применения
+# проверял их TCP-коннектом (_probe_single_endpoint(...)["tcp_ok"] в
+# _change_warp_endpoint и меню ручного ввода). На хостингах, где TCP к
+# портам WARP дропается (при живом UDP), ЛЮБОЙ эндпоинт — из сканера, из
+# WARP_FALLBACK_ENDPOINTS или введённый вручную — отбрасывался с ложной
+# ошибкой «TCP-коннект не прошёл», и единственным путём было ручное
+# редактирование
+# /etc/wireguard/wg-warp.conf. Единственный честный признак жизни
+# UDP-эндпоинта — свежий WireGuard-handshake: ставим кандидата через
+# `wg set` на ЖИВОМ интерфейсе wg-warp (runtime-only, конфиг не трогается),
+# инициируем handshake, ждём latest-handshakes > 0 (bounded), затем
+# гарантированно восстанавливаем исходный runtime-endpoint пира.
+def _wg_show_field(field: str, iface: str = WG_INTERFACE) -> str:
+    """stdout `wg show <iface> <field>` ('' при любой ошибке — вызывающий
+    код трактует как «нет данных»)."""
+    r = _run(["wg", "show", iface, field], capture=True, quiet=True, check=False)
+    return r.stdout or ""
+
+
+def _wg_latest_handshake(iface: str = WG_INTERFACE) -> int:
+    """Epoch ПОСЛЕДНЕГО handshake пиров интерфейса (max по всем пирам;
+    0 — handshake не было / wg недоступен / интерфейса нет)."""
+    best = 0
+    for line in _wg_show_field("latest-handshakes", iface).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip("-").isdigit():
+            best = max(best, int(parts[-1]))
+    return best
+
+
+def _wg_runtime_endpoint(iface: str = WG_INTERFACE) -> Optional[str]:
+    """Runtime-endpoint пира ('ip:port') из `wg show <iface> endpoints` —
+    то, КУДА интерфейс реально шлёт пакеты сейчас (может отличаться от
+    конфига после наших же wg set). None — endpoint не задан/(none)."""
+    for line in _wg_show_field("endpoints", iface).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"[\d.]+:\d+", parts[-1]):
+            return parts[-1]
+    return None
+
+
+def _wg_runtime_allowed_ips(iface: str = WG_INTERFACE) -> list[str]:
+    """AllowedIPs пира из `wg show <iface> allowed-ips` — обязательная часть
+    восстановления пира после пробы (без allowed-ips ядро не знает, какие
+    пакеты отдавать пиру, и туннель молча умирает). [] — если '(none)'."""
+    for line in _wg_show_field("allowed-ips", iface).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] != "(none)":
+            return parts[1:]
+    return []
+
+
+def _wg_iface_exists(iface: str = WG_INTERFACE) -> bool:
+    """Существует ли интерфейс (по `wg show interfaces` — rc не зависит от
+    наличия конкретного интерфейса, в отличие от `wg show <iface>`)."""
+    r = _run(["wg", "show", "interfaces"], capture=True, quiet=True, check=False)
+    return iface in (r.stdout or "").split()
+
+
+def _tunnel_handshake_fresh(iface: str = WG_INTERFACE) -> bool:
+    """Жив ли туннель по runtime-признаку: свежий handshake
+    (моложе WG_HANDSHAKE_FRESH_SEC; WireGuard переустанавливает сессию
+    REKEY_AFTER_TIME ~120 с, поэтому живой туннель handshak'ается
+    регулярно). Это дешевле и честнее TCP-зонда — bug 1.4."""
+    hs = _wg_latest_handshake(iface)
+    return hs > 0 and (time.time() - hs) < WG_HANDSHAKE_FRESH_SEC
+
+
+def _parse_endpoint_host_port(endpoint: str) -> tuple[Optional[str], Optional[int]]:
+    """'host:port' → (host, port); домен резолвится в IPv4 (для `wg set`).
+    (None, None) — некорректный формат/нерезолвящийся домен."""
+    try:
+        host, port_s = endpoint.rsplit(":", 1)
+        port = int(port_s)
+    except ValueError:
+        return None, None
+    if not host or not (1 <= port <= 65535):
+        return None, None
+    if not re.fullmatch(r"[\d.]+", host):
+        try:
+            host = socket.gethostbyname(host)
+        except OSError:
+            return None, None
+    return host, port
+
+
+def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> dict:
+    """АВТОРИТЕТНАЯ проба живости Endpoint WARP — настоящий WireGuard
+    handshake, а не TCP-коннект (bug 1.4; коренная причина ложных
+    «эндпоинт не отвечает» — UDP-only WireGuard нельзя проверять TCP).
+
+    Как работает (на ЖИВОМ интерфейсе wg-warp, конфиг не трогается):
+      1. Читает ключи из /etc/wireguard/wg-warp.conf
+         (_parse_wg_config_fields: private_key/public_key/keepalive).
+      2. Если интерфейса нет — поднимает `systemctl start wg-quick@wg-warp`
+         (на текущем конфиге) и запоминает, что опустил его обратно в
+         конце. Если интерфейс есть — работает на нём (runtime-only).
+      3. Запоминает исходное runtime-состояние пира: endpoint (wg show
+         endpoints), allowed-ips (wg show allowed-ips).
+      4. Пересоздаёт пира на КАНДИДАТЕ: `wg set ... peer <pub> remove` +
+         повторное добавление с endpoint=<кандидат> и
+         persistent-keepalive=1. Зачем remove+re-add: у живой сессии
+         WireGuard НЕ переустанавливает handshake при смене endpoint
+         (пакеты с прежними ключами просто уходят на новый адрес — CF
+         принимает это как «роуминг»), rekey случится только через
+         REKEY_AFTER_TIME ~120 с. Пересоздание пира сбрасывает сессию, и
+         keepalive=1с форсирует initiation в пределах секунды — поэтому
+         bounded-ожидание ENDPOINT_HANDSHAKE_WAIT_SEC реально работает.
+      5. Опрашивает latest-handshakes до появления свежего (>0) значения.
+      6. В finally ГАРАНТИРОВАННО восстанавливает пир: исходный endpoint,
+         исходные allowed-ips, keepalive из конфига; при живом до пробы
+         туннеле — ждёт восстановления handshake (bounded) с keepalive=1
+         перед возвратом штатного keepalive, чтобы прод вернулся быстро.
+
+    Влияние на прод: кратковременная (≈5–10 с) пересборка WG-сессии. SSH
+    не затрагивается ВООБЩЕ (защитные host-маршруты вне wg-warp, таблица
+    маршрутизации не трогается). Файл конфига не меняется.
+
+    Возвращает {"endpoint", "status", "reason"}:
+      status="alive"      — handshake с кандидатом подтверждён;
+      status="dead"       — кандидат установлен и инициирован, handshake
+                            не прошёл за ENDPOINT_HANDSHAKE_WAIT_SEC (UDP-путь
+                            до эндпоинта недоступен / порт закрыт);
+      status="unverified" — проверить невозможно (нет wg-утилиты, нет
+                            ключей, интерфейс не поднимается, wg set
+                            отклонил аргументы, домен не резолвится) —
+                            ЧЕСТНАЯ деградация, а не ложный «не отвечает».
+    """
+    out: dict = {"endpoint": endpoint, "status": "unverified", "reason": ""}
+
+    def _unverified(reason: str) -> dict:
+        out["reason"] = reason
+        return out
+
+    if not command_exists("wg"):
+        return _unverified("утилита wg не найдена (установите wireguard-tools)")
+
+    fields = fields if fields is not None else _parse_wg_config_fields()
+    if not fields or not fields.get("public_key"):
+        return _unverified(
+            f"нет ключей WireGuard (конфиг {WG_CONFIG} не читается или без PublicKey)")
+
+    host, port = _parse_endpoint_host_port(endpoint)
+    if host is None or port is None:
+        return _unverified(
+            f"некорректный endpoint {endpoint!r} (ожидается ip:port или домен:порт, домен должен резолвиться)")
+    candidate = f"{host}:{port}"
+    pub = fields["public_key"]
+    keepalive = str(fields.get("keepalive") or 25)
+
+    started_by_probe = False
+    if not _wg_iface_exists():
+        # Туннель лежит — пробуем свободно: поднимаем интерфейс на ТЕКУЩЕМ
+        # конфиге (то же самое сделала бы и смена Endpoint), пробуем,
+        # затем останавливаем обратно, чтобы не менять состояние системы.
+        info(f"Интерфейс {WG_INTERFACE} не поднят — поднимаю на время пробы...")
+        _run(["systemctl", "start", WG_SERVICE], capture=True, quiet=True, check=False)
+        started_by_probe = True
+        deadline = time.time() + WG_IFACE_WAIT_SEC
+        while time.time() < deadline and not _wg_iface_exists():
+            time.sleep(0.5)
+        if not _wg_iface_exists():
+            # Не поднялся — вернуть систему в исходное (опущенное) состояние.
+            _run(["systemctl", "stop", WG_SERVICE], capture=True, quiet=True, check=False)
+            return _unverified(
+                f"интерфейс {WG_INTERFACE} не поднимается (systemctl start {WG_SERVICE}) — не могу проверить handshake")
+
+    orig_endpoint = _wg_runtime_endpoint()
+    orig_allowed = _wg_runtime_allowed_ips()
+    orig_fresh = _tunnel_handshake_fresh()  # был ли прод жив до пробы
+    # Пир до пробы (для восстановления «пир был, но без endpoint» — редко,
+    # но remove без re-add оставил бы интерфейс без пира вовсе).
+    peer_existed = pub in _wg_show_field("peers").split()
+
+    try:
+        # Форсируем initiation на кандидате (см. докстринг, шаг 4).
+        _run(["wg", "set", WG_INTERFACE, "peer", pub, "remove"],
+             capture=True, quiet=True, check=False)
+        set_args = ["wg", "set", WG_INTERFACE, "peer", pub,
+                    "endpoint", candidate, "persistent-keepalive", "1"]
+        if orig_allowed:
+            # wg set принимает allowed-ips одной запятой-разделённой строкой
+            set_args += ["allowed-ips", ",".join(orig_allowed)]
+        r_set = _run(set_args, capture=True, check=False)
+        if r_set.returncode != 0:
+            return _unverified(
+                f"wg set отклонил endpoint {candidate}: "
+                f"{(r_set.stderr or '').strip()[:200] or 'неизвестная ошибка'}")
+
+        deadline = time.time() + ENDPOINT_HANDSHAKE_WAIT_SEC
+        while time.time() < deadline:
+            if _wg_latest_handshake() > 0:
+                out["status"] = "alive"
+                out["reason"] = f"handshake с {candidate} подтверждён (wg latest-handshakes > 0)"
+                return out
+            time.sleep(ENDPOINT_HANDSHAKE_POLL_SEC)
+
+        out["status"] = "dead"
+        out["reason"] = (f"handshake с {candidate} не проходит в течение "
+                         f"{ENDPOINT_HANDSHAKE_WAIT_SEC:.0f} с — UDP-путь до эндпоинта "
+                         f"недоступен или порт не обслуживает WireGuard")
+        return out
+    finally:
+        # ВОССТАНОВЛЕНИЕ исходного runtime-состояния — безусловно, при любом
+        # исходе пробы (включая исключения): пир пересоздаётся с исходным
+        # endpoint, исходными allowed-ips и keepalive из конфига. Без
+        # allowed-ips туннель бы молча умер — это обязательная часть.
+        try:
+            _run(["wg", "set", WG_INTERFACE, "peer", pub, "remove"],
+                 capture=True, quiet=True, check=False)
+            if orig_endpoint or orig_allowed or peer_existed:
+                restore_args = ["wg", "set", WG_INTERFACE, "peer", pub]
+                if orig_endpoint:
+                    restore_args += ["endpoint", orig_endpoint]
+                if orig_allowed:
+                    restore_args += ["allowed-ips", ",".join(orig_allowed)]
+                # keepalive=1 на время восстановления: handshake с исходным
+                # endpoint инициируется в пределах секунды, а не 25.
+                restore_args += ["persistent-keepalive", "1"]
+                _run(restore_args, capture=True, quiet=True, check=False)
+                if orig_fresh:
+                    # Прод был жив — ждём его handshake (bounded), чтобы
+                    # вернуть пользователю туннель сразу, а не через 25 с.
+                    deadline = time.time() + ENDPOINT_RESTORE_WAIT_SEC
+                    while time.time() < deadline:
+                        if _wg_latest_handshake() > 0:
+                            break
+                        time.sleep(ENDPOINT_HANDSHAKE_POLL_SEC)
+                # Штатный keepalive из конфига — runtime-состояние пира
+                # полностью соответствует конфигу.
+                tail_args = ["wg", "set", WG_INTERFACE, "peer", pub,
+                             "persistent-keepalive", keepalive]
+                if orig_endpoint:
+                    tail_args += ["endpoint", orig_endpoint]
+                _run(tail_args, capture=True, quiet=True, check=False)
+        except Exception as e:  # noqa: BLE001 — восстановление не должно падать
+            warn(f"Не удалось восстановить исходный endpoint после пробы: "
+                 f"{type(e).__name__}: {e} — проверьте wg show {WG_INTERFACE} endpoints")
+        if started_by_probe:
+            # Вернуть систему в исходное состояние: туннель был опущен.
+            _run(["systemctl", "stop", WG_SERVICE], capture=True, quiet=True, check=False)
+
+
 def _pick_best_endpoint(candidates: list[dict]) -> tuple[Optional[str], str]:
     """Интеллектуальный подбор (п.4 ТЗ, УТ-4): переключать ТОЛЬКО если
-    текущий недоступен ИЛИ RTT нового ≤ RTT текущего − 30мс И новый
-    доступен по TCP+ICMP одновременно. Иначе — None и причина (для
-    информирования, без переключения)."""
+    текущий туннель мёртв ИЛИ RTT нового ≤ RTT текущего − 30мс.
+
+    bug 1.4: живость ТЕКУЩЕГО эндпоинта больше не определяется TCP-зондом
+    (UDP-only WireGuard — TCP молча дропается на части хостингов, и «умный»
+    подбор вечно считал рабочий туннель мёртвым). Теперь текущий мёртв
+    <=> нет свежего runtime-handshake (_tunnel_handshake_fresh). TCP
+    остаётся только для ИЗМЕРЕНИЯ RTT (предфильтр-ранжирование), а ICMP
+    больше не обязателен для кандидата — авторитетная проверка перед
+    применением всё равно handshake (_probe_endpoint_handshake), и
+    требование ICMP лишь отклоняло рабочие кандидаты на ICMP-блокированных
+    хостингах (тот же класс ложных отказов, что и сам баг)."""
     if not candidates:
         return None, "Список кандидатов пуст — пересканируйте или используйте fallback."
 
     current = _get_warp_endpoint_full()
-    current_probe = (
-        _probe_single_endpoint(current) if current
-        else {"endpoint": None, "tcp_ok": False, "icmp_ok": False, "rtt_ms": None}
-    )
+    current_alive = bool(current) and _tunnel_handshake_fresh()
 
     best = candidates[0]
-    if not current_probe["tcp_ok"]:
-        return best["endpoint"], f"Текущий Endpoint ({current or 'не задан'}) недоступен."
+    if not current_alive:
+        return best["endpoint"], (
+            f"Текущий Endpoint ({current or 'не задан'}) не подтверждён живым "
+            f"WireGuard-handshake — рекомендуется кандидат {best['endpoint']} "
+            f"(перед применением — handshake-проверка).")
 
-    if not (best.get("tcp_ok") and best.get("icmp_ok")):
-        return None, (f"Лучший найденный кандидат {best['endpoint']} не проходит TCP+ICMP "
-                       f"одновременно — текущий ({current}) сохраняется.")
+    if not best.get("tcp_ok"):
+        return None, (f"Лучший найденный кандидат {best['endpoint']} не прошёл "
+                      f"RTT-предфильтр сканера (TCP) — текущий ({current}) сохраняется.")
 
+    # RTT-предфильтр: TCP-RTT только для СРАВНЕНИЯ скорости (живость уже
+    # подтверждена свежим handshake). Если RTT текущего не измеряется —
+    # переключение не рекомендуется, но и «мёртвым» он не объявляется.
+    current_probe = _probe_single_endpoint(current)
     cur_rtt, new_rtt = current_probe["rtt_ms"], best.get("rtt_ms")
     if cur_rtt is None or new_rtt is None:
-        return None, "Не удалось измерить RTT для сравнения — текущий Endpoint сохраняется."
+        return None, ("RTT текущего Endpoint не измеряется TCP-зондом (частая "
+                      "ситуация — WARP работает по UDP) — переключение не требуется, "
+                      f"текущий ({current}) сохраняется.")
 
     if new_rtt <= cur_rtt - ENDPOINT_SWITCH_THRESHOLD_MS:
         return best["endpoint"], (f"Новый узел {best['endpoint']} быстрее текущего на "
@@ -2058,10 +2519,28 @@ def _restore_endpoint_backup() -> bool:
 # =============================================================================
 #  ENDPOINT WARP — СМЕНА ENDPOINT (п.8 ТЗ)
 # =============================================================================
-def _change_warp_endpoint(new_endpoint: str) -> bool:
+def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> bool:
     """Меняет активный Endpoint WARP ('ip:port'). Рестарт wg-quick@wg-warp —
     единственное разрешённое исключение из правила "переключение без
-    рестарта" (УТ-1).
+    рестарта" (УТ-1). Идемпотентна: повторное применение того же Endpoint —
+    no-op с True.
+
+    bug 1.4 — семантика проверки ДО применения:
+      • Этап 1 (дёшево): RTT-кандидат из сканера/кэша (если известен) —
+        только ранжирование, не вердикт.
+      • Этап 2 (авторитетно): handshake-проба _probe_endpoint_handshake() —
+        НАСТОЯЩИЙ WireGuard-handshake через `wg set` на живом интерфейсе
+        (runtime-only, с гарантированным восстановлением исходного
+        endpoint). Мёртвый кандидат отклоняется ДО любых изменений
+        конфига/сервиса с классом «Эндпоинт недоступен: WireGuard handshake
+        не проходит»; недоступность самой пробы (нет wg/ключей) — честное
+        «не можем проверить», применение продолжается (страховка —
+        пост-примен верификация ниже). Прежний TCP-гейт отбрасывал рабочие
+        UDP-эндпоинты (TCP к портам WARP дропается на части хостингов).
+
+    Точная причина неудачи применения (config write / wg-quick /
+    handshake timeout) различается в сообщениях — не безликое «не
+    подтверждено».
 
     ЗАЩИТА SSH (приоритет №1): SSH-клиент защищён отдельным host-маршрутом
     через orig_gw/orig_if (см. _warp_apply_full_mode) — этот маршрут НЕ
@@ -2084,10 +2563,29 @@ def _change_warp_endpoint(new_endpoint: str) -> bool:
         info(f"Endpoint {new_endpoint} уже используется — изменений не требуется.")
         return True
 
-    info(f"Проверка доступности {new_endpoint} перед применением...")
-    if not _probe_single_endpoint(new_endpoint)["tcp_ok"]:
-        warn(f"Endpoint {new_endpoint} не отвечает (TCP) — отклонён, текущий Endpoint сохранён.")
+    # ── Этап 1: RTT-кандидат (дёшево, из сканера/кэша — только ранжирование) ──
+    if rtt_ms is not None:
+        info(f"RTT-кандидат найден: {new_endpoint} ({rtt_ms} мс по TCP-зонду сканера).")
+    else:
+        info(f"Кандидат Endpoint: {new_endpoint}.")
+
+    # ── Этап 2: авторитетная handshake-проверка (bug 1.4) ──
+    info(f"handshake-проверка {new_endpoint} (wg set на {WG_INTERFACE}, "
+         f"до {ENDPOINT_HANDSHAKE_WAIT_SEC:.0f} с)...")
+    probe = _probe_endpoint_handshake(new_endpoint)
+    if probe["status"] == "dead":
+        warn(f"Эндпоинт недоступен: WireGuard handshake не проходит "
+             f"({probe['reason']}).")
+        warn("Рекомендация: возьмите другой эндпоинт/порт из пула — "
+             "Endpoint Manager → «Сканировать заново» (2) или «Таблица "
+             "подсетей» (8); UDP-эндпоинты, мёртвые для TCP-зонда, теперь "
+             "проверяются честно.")
         return False
+    if probe["status"] == "unverified":
+        info(f"Предварительная handshake-проверка недоступна: {probe['reason']} — "
+             f"применяю без неё; живость проверит пост-примен верификация.")
+    else:
+        success(f"Handshake с {new_endpoint} подтверждён — эндпоинт жив (UDP).")
 
     mode = _state_get("WARP_MODE", MODE_FULL) or MODE_FULL
     ssh_ip = _state_get("WARP_SSH_CLIENT_IP", "")
@@ -2117,8 +2615,18 @@ def _change_warp_endpoint(new_endpoint: str) -> bool:
             warn("Защитная сетка commit-confirm недоступна (нет systemd-run?) — "
                  "продолжаем без неё, как и при первом включении FULL.")
 
-    WG_CONFIG.write_text(new_conf)
-    WG_CONFIG.chmod(0o600)
+    # ── Применение: запись конфига (с точной диагностикой отказа) ──
+    try:
+        WG_CONFIG.write_text(new_conf)
+        WG_CONFIG.chmod(0o600)
+    except OSError as e:
+        warn(f"Не удалось записать конфиг {WG_CONFIG}: {type(e).__name__}: {e} — "
+             f"смена отменена, прежний Endpoint сохранён.")
+        WG_CONFIG_ENDPOINT_BACKUP.unlink(missing_ok=True)
+        if watchdog_armed:
+            _cancel_rollback_watchdog()
+        return False
+
     info(f"Endpoint изменён на {new_endpoint}. Перезапуск {WG_SERVICE}...")
     r_restart = _run(["systemctl", "restart", WG_SERVICE], capture=True, check=False)
 
@@ -2131,16 +2639,25 @@ def _change_warp_endpoint(new_endpoint: str) -> bool:
     healthy = restart_ok and (handshake_ok or warp_on)
 
     if not healthy:
-        warn("Восстановление связи через новый Endpoint не подтверждено "
-             f"(restart={'ok' if restart_ok else 'fail'}, "
-             f"handshake={'ok' if handshake_ok else 'fail'}, warp={'on' if warp_on else 'off'}).")
+        if not restart_ok:
+            fail_reason = (f"wg-quick не смог перезапустить {WG_SERVICE}: "
+                           f"{(r_restart.stderr or '').strip()[:300] or 'неизвестная ошибка'}")
+        elif not handshake_ok:
+            fail_reason = ("Эндпоинт недоступен: WireGuard handshake не проходит "
+                           f"после применения {new_endpoint} (UDP-путь до эндпоинта "
+                           f"мёртв или блокирован) — попробуйте другой эндпоинт/порт из пула")
+        else:
+            fail_reason = ("handshake проходит, но трафик через туннель не ходит "
+                           "(warp=off) — вероятно, эндпоинт обслуживает WireGuard, "
+                           "но не пропускает WARP-трафик")
+        warn(f"Смена Endpoint не удалась: {fail_reason}.")
+        warn("Откат конфигурации и восстановление предыдущего рабочего состояния...")
         if watchdog_armed:
             # Маршруты FULL-режима к НОВОМУ endpoint'у ещё не переприменялись
             # (см. ниже) — SSH всё это время был защищён прежним host-маршрутом
             # через orig_gw, не через wg-warp. Откатываемся синхронно сами,
             # не дожидаясь срабатывания таймера.
             _cancel_rollback_watchdog()
-        warn("Откат конфигурации и восстановление предыдущего рабочего состояния...")
         _restore_endpoint_backup()
         _apply_mode(mode, ssh_ip, custom_ips, custom_domains)
         warn("Откат выполнен — Endpoint и маршруты возвращены к предыдущему рабочему состоянию.")
@@ -2407,6 +2924,190 @@ def _menu_switch_mode() -> None:
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
+# =============================================================================
+#  ДИАГНОСТИКА SELECTIVE-ЦЕЛЕЙ (Google AI / Gemini, bug 1.4)
+# =============================================================================
+# Живой кейс (Режим A, одиночный VPS): прямой IPv4 чист для всех AI-сервисов,
+# кроме Google AI — для него включили SELECTIVE + список google_ai, но Gemini
+# так и не заработал, а диагностика не различала причины. Здесь отказы
+# разделяются на принципиально РАЗНЫЕ классы с разными рекомендациями:
+#   endpoint_dead    — туннель мёртв (нет handshake / trace молчит / warp=off):
+#                      лечится сменой эндпоинта/порта из пула;
+#   service_blocked  — туннель ЖИВ (warp=on), но целевой сервис отвергает
+#                      ВЫХОДНОЙ IP Cloudflare (антифрод/гео-блок Anycast-пула,
+#                      типично для Google AI): смена выхода может помочь, но
+#                      для Google AI пулы WARP часто непригодны в принципе —
+#                      временный обход: DNS-решения на стороне AdGuard Home;
+#   not_routed       — туннель жив, но маршрут до ТЕКУЩИХ IP цели идёт мимо
+#                      wg-warp (ротация IP / резолв другим резолвером — то
+#                      самое ограничение socket.getaddrinfo из бага);
+#   ok               — цель отвечает через туннель.
+def _selective_diag_targets() -> list[str]:
+    """До двух диагностических целей SELECTIVE без хардкода конкретных
+    доменов: первый домен включённого списка Google AI (курируемые списки —
+    там же лежат актуальные домены Gemini), иначе/затем первый собственный
+    домен пользователя из state."""
+    targets: list[str] = []
+    try:
+        google_ai = get_enabled_list_domains("google_ai")
+    except Exception:
+        google_ai = []
+    for domain in google_ai:
+        if domain not in targets:
+            targets.append(domain)
+            break
+    for domain in (_state_get("WARP_CUSTOM_DOMAINS", []) or []):
+        domain = (domain or "").strip()
+        if domain and domain not in targets:
+            targets.append(domain)
+            break
+    return targets[:2]
+
+
+def _diagnose_selective_target(target: str) -> dict:
+    """Классификация «почему SELECTIVE-цель (Google AI и др.) не работает
+    через WARP» — см. докстринг секции выше. Детекция по шагам:
+      1. сервис активен + свежий handshake, иначе → endpoint_dead;
+      2. trace через wg-warp (1.1.1.1/cdn-cgi/trace) отвечает warp=on,
+         иначе → endpoint_dead (trace-курл сам не прошёл — первый класс
+         отказа по правилам бага 1.4);
+      3. маршрут ДО ЦЕЛИ через wg-warp (ip route get по свежим IP цели),
+         иначе → not_routed;
+      4. HTTPS-проба цели через туннель: 2xx/3xx/4xx-кроме-403/429 → ok
+         (даже 404 доказывает, что сервис ГОВОРИТ с нами); connect/TLS-ошибка
+         или 403/429 → service_blocked (выходной IP Cloudflare отвергнут).
+    Возвращает {"target", "class", "detail", "colo"}."""
+    out: dict = {"target": target, "class": "unknown", "detail": "", "colo": None}
+    target = (target or "").strip()
+    if not target:
+        out["detail"] = "цель не задана"
+        return out
+
+    # 1) Туннель жив? (сервис + свежий handshake)
+    if not _warp_service_active():
+        out.update({"class": "endpoint_dead",
+                   "detail": f"сервис {WG_SERVICE} не активен"})
+        return out
+    hs = _wg_latest_handshake()
+    if hs <= 0:
+        out.update({"class": "endpoint_dead",
+                   "detail": "WireGuard handshake ни разу не проходил (latest-handshakes = 0)"})
+        return out
+    hs_age = time.time() - hs
+    if hs_age > WG_HANDSHAKE_FRESH_SEC:
+        out.update({"class": "endpoint_dead",
+                   "detail": f"handshake несвежий ({int(hs_age)} с назад, порог "
+                          f"{WG_HANDSHAKE_FRESH_SEC} с) — туннель фактически мёртв"})
+        return out
+
+    # 2) trace через туннель: warp=on? (trace-курл сам не прошёл → 1-й класс)
+    colo, _loc, warp_on = _fetch_trace_meta()
+    out["colo"] = colo
+    if not warp_on:
+        out.update({"class": "endpoint_dead",
+                   "detail": "trace через wg-warp не отвечает или warp=off — "
+                          "трафик туннелем не идёт"})
+        return out
+
+    # 3) Маршрут до ТЕКУЩИХ IP цели через wg-warp? (ротация IP Google)
+    ips, err = _resolve_domain_ipv4(target)
+    if err is not None or not ips:
+        out.update({"class": "not_routed",
+                   "detail": f"цель {target} не резолвится ({err or 'пустой ответ'}) — "
+                          "SELECTIVE-правила не могут её покрыть"})
+        return out
+    routed = any(WG_INTERFACE in _route_get(ip) for ip in ips)
+    if not routed:
+        more = "…" if len(ips) > 1 else ""
+        out.update({"class": "not_routed",
+                   "detail": f"маршрут до {ips[0]}{more} идёт мимо {WG_INTERFACE} — "
+                          "SELECTIVE-правила не покрывают текущие IP цели "
+                          "(ротация IP / резолв другим резолвером)"})
+        return out
+
+    # 4) HTTPS-проба цели ЧЕРЕЗ туннель (--interface wg-warp, --noproxy '*')
+    r = _run(["curl", "-sS", "--noproxy", "*",
+              "--interface", WG_INTERFACE,
+              "-o", "/dev/null", "-w", "%{http_code}",
+              "--max-time", str(SELECTIVE_PROBE_HTTP_TIMEOUT),
+              f"https://{target}/"],
+             capture=True, check=False)
+    code = (r.stdout or "").strip()
+    if r.returncode == 0 and code[:1] in ("2", "3", "4") and code not in ("403", "429"):
+        # 2xx/3xx/4xx-кроме-403/429: сервис реально ОТВЕЧАЕТ нам через туннель
+        # (404/400 — путь жив, просто нет такого ресурса без API-ключа).
+        out.update({"class": "ok",
+                   "detail": f"цель отвечает через туннель (HTTP {code}, нода выхода "
+                          f"{colo or '?'})"})
+        return out
+    if r.returncode == 0:
+        probe_detail = f"HTTP {code}"
+    else:
+        stderr_tail = (r.stderr or "").strip().splitlines()
+        probe_detail = (stderr_tail[-1] if stderr_tail else f"curl rc={r.returncode}")
+    out.update({"class": "service_blocked",
+               "detail": f"туннель жив (warp=on, нода {colo or '?'}), но цель "
+                      f"отвергает запрос: {probe_detail[:120]}"})
+    return out
+
+
+def _selective_diag_advice(diag: dict) -> tuple[str, list[str]]:
+    """(заголовок, рекомендации) по классу диагностики — сообщения РАЗДЕЛЕНЫ
+    по классам отказов: «эндпоинт недоступен» ≠ «сервис отвергает выходной
+    IP Cloudflare» (bug 1.4). Возвращает чистые строки (без ANSI)."""
+    cls = diag.get("class")
+    detail = diag.get("detail") or ""
+    if cls == "endpoint_dead":
+        return (
+            "Эндпоинт недоступен: WireGuard handshake не проходит "
+            f"({detail}).",
+            ["Рекомендация: возьмите другой эндпоинт/порт из пула — Endpoint "
+             "Manager → «Сканировать заново» (2) или «Таблица подсетей» (8); "
+             "перед применением каждый кандидат проверяется настоящим "
+             "WireGuard-handshake (UDP), а не TCP-зондом."],
+        )
+    if cls == "not_routed":
+        return (
+            f"Туннель жив, но цель не маршрутизируется через {WG_INTERFACE}: "
+            f"{detail}.",
+            ["Рекомендация: перепримените SELECTIVE (меню WARP → 2) — резолв "
+             "теперь идёт DoH-первым (свежие A-записи мимо локального кэша), "
+             "а cron-синк обновляет маршруты каждые 5 мин.",
+             "Если ротация IP цели быстрее синка — добавьте цели подсеть/CIDR "
+             "в IP-список SELECTIVE вместо домена."],
+        )
+    if cls == "service_blocked":
+        return (
+            "Туннель жив (handshake OK, warp=on), но целевой сервис отклоняет "
+            f"выходной IP Cloudflare (антифрод/гео-блок Anycast-пула): {detail}.",
+            ["Рекомендация: сменить эндпоинт (другой Anycast-выход) — Endpoint "
+             "Manager → скан/таблица подсетей; у разных выходов разные пулы IP.",
+             "Учтите: для Google AI (Gemini) пулы WARP часто непригодны в "
+             "принципе — Google жёстко фильтрует выходные IP Cloudflare на "
+             "Anycast-выходах.",
+             "Временный обход: DNS-решения на стороне AdGuard Home "
+             "(напр. GeoHide) — цель резолвится в «правильную» географию "
+             "без WARP, прямой IPv4 сервера чист для остальных сервисов."],
+        )
+    if cls == "ok":
+        return (f"Цель работает через WARP: {detail}.", [])
+    return (f"Диагностика не дала однозначного ответа: {detail}.", [])
+
+
+def _render_selective_diag(target: str) -> None:
+    """Прогоняет диагностику одной SELECTIVE-цели и печатает вердикт с
+    рекомендациями (используется в меню «Статус и диагностика»)."""
+    print(f"  {CYAN}[INFO]{NC}  Диагностика SELECTIVE-цели {target} через {WG_INTERFACE}...")
+    diag = _diagnose_selective_target(target)
+    headline, advice = _selective_diag_advice(diag)
+    if diag["class"] == "ok":
+        success(headline)
+    else:
+        warn(headline)
+    for line in advice:
+        print(f"    {DIM}• {line}{NC}")
+
+
 def _menu_status_and_diagnostics() -> None:
     _box_top("Статус и диагностика WARP")
     _box_row()
@@ -2454,6 +3155,13 @@ def _menu_status_and_diagnostics() -> None:
             print(f"  {YELLOW}[WARN]{NC}  {tg_str}")
         else:
             print(f"  {YELLOW}[WARN]{NC}  {tg_str}")
+
+    # ── Диагностика SELECTIVE-целей (bug 1.4, Google AI/Gemini): разделяем
+    # «эндпоинт мёртв (handshake)» и «туннель жив, но сервис отвергает
+    # выходной IP Cloudflare» — принципиально разные причины и лечение. ──
+    if _state_get("WARP_MODE", "") == MODE_SELECTIVE:
+        for target in _selective_diag_targets():
+            _render_selective_diag(target)
 
     _check_ssh_protection()
 
@@ -2571,9 +3279,12 @@ def _show_endpoint_pick_list(candidates: list[dict], title: str) -> None:
         time.sleep(1)
         return
 
-    chosen = candidates[int(choice) - 1]["endpoint"]
+    chosen_row = candidates[int(choice) - 1]
+    chosen = chosen_row["endpoint"]
     if input(f"{YELLOW}Применить Endpoint {chosen}? [y/N]:{NC} ").strip().lower() == "y":
-        _change_warp_endpoint(chosen)
+        # rtt_ms — только для сообщения «RTT-кандидат найден (X мс)»; живость
+        # проверит handshake-проба внутри _change_warp_endpoint (bug 1.4).
+        _change_warp_endpoint(chosen, rtt_ms=chosen_row.get("rtt_ms"))
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
@@ -2871,7 +3582,9 @@ def _menu_endpoint_manager() -> None:
             info(reason)
             if best:
                 if input(f"{YELLOW}Переключиться на {best}? [y/N]:{NC} ").strip().lower() == "y":
-                    _change_warp_endpoint(best)
+                    best_rtt = next((c.get("rtt_ms") for c in candidates
+                                     if c.get("endpoint") == best), None)
+                    _change_warp_endpoint(best, rtt_ms=best_rtt)
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "2":
@@ -2902,23 +3615,18 @@ def _menu_endpoint_manager() -> None:
                 _show_history_pick_list(history)
 
         elif ch == "5":
+            # bug 1.4: ручной ввод больше НЕ проверяется TCP-зондом и не
+            # предлагает «применить принудительно» — _change_warp_endpoint
+            # сам делает авторитетную handshake-пробу (wg set + ожидание
+            # свежего latest-handshake с восстановлением исходного endpoint)
+            # и отклоняет только действительно мёртвые кандидаты. Прежний
+            # TCP-гейт отбрасывал рабочие UDP-эндпоинты на хостингах,
+            # дропающих TCP к портам WARP.
             raw = input("  Введите Endpoint в формате ip:port: ").strip()
             if not raw or ":" not in raw:
                 warn("Неверный формат — ожидается ip:port.")
             else:
-                probe = _probe_single_endpoint(raw)
-                if not probe["tcp_ok"]:
-                    #  FIX: даём пользователю возможность применить endpoint
-                    # даже если TCP-тест не прошёл. TCP-тест проверяет только
-                    # TCP-соединение, а WARP работает по UDP (WireGuard).
-                    # На некоторых хостингах TCP closed, но UDP работает.
-                    warn(f"Endpoint {raw} не отвечает (TCP) — но WARP использует UDP.")
-                    print(f"  {YELLOW}TCP-тест может не пройти даже на рабочих endpoints{NC}")
-                    print(f"  {YELLOW}(WARP работает по UDP, а TCP-зонд проверяет TCP-соединение).{NC}")
-                    if input(f"{YELLOW}Применить принудительно? [y/N]:{NC} ").strip().lower() == "y":
-                        _change_warp_endpoint(raw)
-                else:
-                    _change_warp_endpoint(raw)
+                _change_warp_endpoint(raw)
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "6":

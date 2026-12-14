@@ -50,6 +50,14 @@ Q2 (X-Forwarded-For trust):
         apply_iptables_rule, remove_iptables_rule,
     )
 
+Точка входа из port_knocking.py (bug 2.1, дек.2026):
+    from chimera.modules.user_ip_whitelist import do_manage_user_ip_whitelist
+    — пункт [7] меню [PK]: PK опирается на ipset clients_wl_v4 (обход
+    knocking доверенными IP/подсетями), но раньше управление было
+    доступно только из ingress_geoip [G] / портала / TG — в одиночном
+    Режиме A пункта не было. Меню автономно: ingress_geoip выключен →
+    управлять всё равно можно (ipset + users.json не зависят от [G]).
+
 Точка входа из rest_api.py:
     from chimera.modules.user_ip_whitelist import (
         add_ip_to_user, remove_ip_from_user, get_user_ips,
@@ -1000,6 +1008,14 @@ def do_manage_user_ip_whitelist() -> None:
         _box_row()
         _box_row(f"  {DIM}Для доступа клиентов с РФ-IP к VLESS на сервере с ingress_geoip.{NC}")
         _box_row(f"  {DIM}Без этого правила клиенты с РФ-IP будут DROP'нуты на 443.{NC}")
+        #  bug 2.1: PK тоже опирается на clients_wl — wl-ACCEPT в knocking-
+        #  цепочке стоит ВЫШЕ SCANNERS-BLOCK и даёт доверенным клиентам
+        #  обход стука (мобильные клиенты при смене Wi-Fi ↔ LTE). Не путать
+        #  с allowlist ipban [6] — тот про исключения ИЗ БАНОВ для релеев.
+        _box_row(f"  {DIM}Port Knocking [PK]: IP из clients_wl обходят knocking{NC}")
+        _box_row(f"  {DIM}(wl-ACCEPT выше SCANNERS-BLOCK). Это НЕ allowlist ipban [6]{NC}")
+        _box_row(f"  {DIM}(исключения из банов для релеев) — цели разные,{NC}")
+        _box_row(f"  {DIM}оба переживают re-apply правил.{NC}")
         _box_back()
         _box_bottom()
 

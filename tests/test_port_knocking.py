@@ -134,9 +134,19 @@ class _PortKnockingBase(unittest.TestCase):
                 if spec_str in rule or rule in spec_str:
                     return _cp(cmd, 0, "", "")
             return _cp(cmd, 1, "", "rule not found")
-        # -I INPUT <pos> <spec>
+        # -I INPUT <pos> <spec> — позиционная вставка как в живом iptables
+        # (bug 1.1: тесты порядка tiers зависят от реальной семантики -I;
+        # pos вне 1..len+1 → rc=1 «Index of insertion too big»)
         if cmd[1:3] == ["-I", "INPUT"]:
-            rules.append(" ".join(str(c) for c in cmd[4:]))
+            spec_str = " ".join(str(c) for c in cmd[4:])
+            try:
+                pos = int(cmd[3])
+            except (ValueError, IndexError):
+                return _cp(cmd, 1, "", "bad position")
+            if not (1 <= pos <= len(rules) + 1):
+                return _cp(cmd, 1, "",
+                           "Index of insertion too big")
+            rules.insert(pos - 1, spec_str)
             return _cp(cmd, 0, "", "")
         # -A INPUT <spec>
         if cmd[1:3] == ["-A", "INPUT"]:
@@ -379,34 +389,33 @@ class TestValidation(_PortKnockingBase):
 # =============================================================================
 class TestBuildIptablesRules(_PortKnockingBase):
 
-    def test_returns_six_rules_per_port(self):
+    def test_returns_eight_rules_per_port(self):
         from chimera.modules.port_knocking import (
             _pk_build_iptables_rules, _pk_default_state,
         )
         rules = _pk_build_iptables_rules(443, _pk_default_state())
-        # 3 INSERT + 3 APPEND = 6
-        self.assertEqual(len(rules), 6)
+        # 5 INSERT (manual_ban, autoban, wl, scanners, knocked) + 3 APPEND = 8
+        self.assertEqual(len(rules), 8)
 
-    def test_first_three_are_inserts_at_positions_1_2_3(self):
+    def test_first_five_are_inserts_at_positions_1_to_5(self):
         from chimera.modules.port_knocking import (
             _pk_build_iptables_rules, _pk_default_state,
         )
         rules = _pk_build_iptables_rules(443, _pk_default_state())
-        for i in range(3):
+        for i in range(5):
             self.assertEqual(rules[i]["op"], "insert")
-        self.assertEqual(rules[0]["pos"], 1)
-        self.assertEqual(rules[1]["pos"], 2)
-        self.assertEqual(rules[2]["pos"], 3)
+        self.assertEqual([r["pos"] for r in rules[:5]], [1, 2, 3, 4, 5])
 
     def test_last_three_are_appends(self):
         from chimera.modules.port_knocking import (
             _pk_build_iptables_rules, _pk_default_state,
         )
         rules = _pk_build_iptables_rules(443, _pk_default_state())
-        for i in range(3, 6):
+        for i in range(5, 8):
             self.assertEqual(rules[i]["op"], "append")
 
     def test_insert_rules_reference_correct_ipsets(self):
+        """bug 1.1: порядок tiers — баны → wl → сканеры → knocked."""
         from chimera.modules.port_knocking import (
             _pk_build_iptables_rules, _pk_default_state,
         )
@@ -414,32 +423,61 @@ class TestBuildIptablesRules(_PortKnockingBase):
         # Rule 1 (pos 1): DROP from xray_manual_ban
         self.assertIn("xray_manual_ban", rules[0]["spec"])
         self.assertIn("DROP", rules[0]["spec"])
-        # Rule 2 (pos 2): ACCEPT from clients_wl_v4 (ipmask-1: актуальное имя сета)
-        self.assertIn("clients_wl_v4", rules[1]["spec"])
-        self.assertIn("ACCEPT", rules[1]["spec"])
-        # Rule 3 (pos 3): ACCEPT from xray_knocked
-        self.assertIn("xray_knocked", rules[2]["spec"])
+        # Rule 2 (pos 2): DROP from xray_autoban (bug 1.1 — баны AutoBan
+        # не обходятся knocking'ом)
+        self.assertIn("xray_autoban", rules[1]["spec"])
+        self.assertIn("DROP", rules[1]["spec"])
+        # Rule 3 (pos 3): ACCEPT from clients_wl_v4 (ipmask-1: актуальное имя сета)
+        self.assertIn("clients_wl_v4", rules[2]["spec"])
         self.assertIn("ACCEPT", rules[2]["spec"])
+        # Rule 4 (pos 4): DROP from SCANNERS-BLOCK-V4 (bug 1.1 — базы
+        # rkn-guard выше knocked, но НИЖЕ wl — wl остаётся рабочим)
+        self.assertIn("SCANNERS-BLOCK-V4", rules[3]["spec"])
+        self.assertIn("DROP", rules[3]["spec"])
+        # Rule 5 (pos 5): ACCEPT from xray_knocked
+        self.assertIn("xray_knocked", rules[4]["spec"])
+        self.assertIn("ACCEPT", rules[4]["spec"])
+
+    def test_scanners_drop_above_knocked_accept_and_below_wl(self):
+        """bug 1.1 (главная инварианта): SCANNERS-BLOCK DROP стоит МЕЖДУ
+        wl-ACCEPT и knocked-ACCEPT — сканеры не проходят по ретраям,
+        доверенные клиенты из подсетей сканеров проходят по wl."""
+        from chimera.modules.port_knocking import (
+            _pk_build_iptables_rules, _pk_default_state,
+        )
+        rules = _pk_build_iptables_rules(443, _pk_default_state())
+        pos = {}
+        for r in rules:
+            if r["op"] != "insert":
+                continue
+            for name in ("xray_manual_ban", "xray_autoban", "clients_wl_v4",
+                         "SCANNERS-BLOCK-V4", "xray_knocked"):
+                if name in r["spec"]:
+                    pos[name] = r["pos"]
+        self.assertLess(pos["xray_manual_ban"], pos["xray_autoban"])
+        self.assertLess(pos["xray_autoban"], pos["clients_wl_v4"])
+        self.assertLess(pos["clients_wl_v4"], pos["SCANNERS-BLOCK-V4"])
+        self.assertLess(pos["SCANNERS-BLOCK-V4"], pos["xray_knocked"])
 
     def test_append_rules_use_recent_module(self):
         from chimera.modules.port_knocking import (
             _pk_build_iptables_rules, _pk_default_state,
         )
         rules = _pk_build_iptables_rules(443, _pk_default_state())
-        # Rule 4 (append idx 0): recent --set
-        self.assertIn("recent", rules[3]["spec"])
-        self.assertIn("--set", rules[3]["spec"])
-        self.assertIn("KNOCK443", rules[3]["spec"])
-        # Rule 5 (append idx 1): recent --rcheck --hitcount + add-set
+        # Rule 6 (append idx 0): recent --set
+        self.assertIn("recent", rules[5]["spec"])
+        self.assertIn("--set", rules[5]["spec"])
+        self.assertIn("KNOCK443", rules[5]["spec"])
+        # Rule 7 (append idx 1): recent --rcheck --hitcount + add-set
         # Bug 5 fix: -j SET --add-set (not -m set --add-set)
-        self.assertIn("--rcheck", rules[4]["spec"])
-        self.assertIn("--hitcount", rules[4]["spec"])
-        self.assertIn("3", rules[4]["spec"])  # default knock_count=3
-        self.assertIn("--add-set", rules[4]["spec"])
-        self.assertIn("xray_knocked", rules[4]["spec"])
-        # Rule 6 (append idx 2): --syn -j DROP
-        self.assertIn("DROP", rules[5]["spec"])
-        self.assertIn("--syn", rules[5]["spec"])
+        self.assertIn("--rcheck", rules[6]["spec"])
+        self.assertIn("--hitcount", rules[6]["spec"])
+        self.assertIn("3", rules[6]["spec"])  # default knock_count=3
+        self.assertIn("--add-set", rules[6]["spec"])
+        self.assertIn("xray_knocked", rules[6]["spec"])
+        # Rule 8 (append idx 2): --syn -j DROP
+        self.assertIn("DROP", rules[7]["spec"])
+        self.assertIn("--syn", rules[7]["spec"])
 
     def test_all_rules_have_comment_tag(self):
         from chimera.modules.port_knocking import (
@@ -480,8 +518,8 @@ class TestBuildIptablesRules(_PortKnockingBase):
         state = _pk_default_state()
         state["knock_count"] = 5
         rules = _pk_build_iptables_rules(443, state)
-        # Rule 5 (rcheck) должен иметь --hitcount 5
-        self.assertIn("5", rules[4]["spec"])
+        # Rule 7 (rcheck) должен иметь --hitcount 5
+        self.assertIn("5", rules[6]["spec"])
 
     def test_knock_window_propagates_to_seconds(self):
         from chimera.modules.port_knocking import (
@@ -490,8 +528,8 @@ class TestBuildIptablesRules(_PortKnockingBase):
         state = _pk_default_state()
         state["knock_window_sec"] = 42
         rules = _pk_build_iptables_rules(443, state)
-        # Rule 5 (rcheck) должен иметь --seconds 42
-        self.assertIn("42", rules[4]["spec"])
+        # Rule 7 (rcheck) должен иметь --seconds 42
+        self.assertIn("42", rules[6]["spec"])
 
     def test_uses_j_set_addset_not_m_set_addset(self):
         """Bug 5 fix: -j SET --add-set (iptables-nft compatible)."""
@@ -499,18 +537,18 @@ class TestBuildIptablesRules(_PortKnockingBase):
             _pk_build_iptables_rules, _pk_default_state,
         )
         rules = _pk_build_iptables_rules(443, _pk_default_state())
-        # Rule 5: -j SET --add-set xray_knocked src
-        rule5 = rules[4]["spec"]
+        # Rule 7: -j SET --add-set xray_knocked src
+        rule7 = rules[6]["spec"]
         # has "-j SET"
         j_set_idx = -1
-        for i, s in enumerate(rule5):
+        for i, s in enumerate(rule7):
             if s == "-j":
                 j_set_idx = i
                 break
         self.assertGreaterEqual(j_set_idx, 0)
-        self.assertLess(j_set_idx + 1, len(rule5))
-        self.assertEqual(rule5[j_set_idx + 1], "SET")
-        self.assertIn("--add-set", rule5)
+        self.assertLess(j_set_idx + 1, len(rule7))
+        self.assertEqual(rule7[j_set_idx + 1], "SET")
+        self.assertIn("--add-set", rule7)
 
 
 # =============================================================================
@@ -518,30 +556,30 @@ class TestBuildIptablesRules(_PortKnockingBase):
 # =============================================================================
 class TestBuildIp6tablesRules(_PortKnockingBase):
 
-    def test_returns_five_rules_per_port(self):
-        """IPv6: 2 INSERT + 3 APPEND = 5 (no clients_wl rule for IPv6)."""
+    def test_returns_six_rules_per_port(self):
+        """IPv6: 3 INSERT (ban6, scanners6, knocked6) + 3 APPEND = 6
+        (no clients_wl / xray_autoban rules for IPv6 — см. шапку модуля)."""
         from chimera.modules.port_knocking import (
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
-        self.assertEqual(len(rules), 5)
+        self.assertEqual(len(rules), 6)
 
-    def test_first_two_are_inserts_at_positions_1_2(self):
+    def test_first_three_are_inserts_at_positions_1_2_3(self):
         from chimera.modules.port_knocking import (
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
-        self.assertEqual(rules[0]["op"], "insert")
-        self.assertEqual(rules[1]["op"], "insert")
-        self.assertEqual(rules[0]["pos"], 1)
-        self.assertEqual(rules[1]["pos"], 2)
+        for i in range(3):
+            self.assertEqual(rules[i]["op"], "insert")
+        self.assertEqual([r["pos"] for r in rules[:3]], [1, 2, 3])
 
     def test_last_three_are_appends(self):
         from chimera.modules.port_knocking import (
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
-        for i in range(2, 5):
+        for i in range(3, 6):
             self.assertEqual(rules[i]["op"], "append")
 
     def test_insert_rules_reference_correct_v6_ipsets(self):
@@ -552,37 +590,43 @@ class TestBuildIp6tablesRules(_PortKnockingBase):
         # Rule 1 (pos 1): DROP from xray_manual_ban6
         self.assertIn("xray_manual_ban6", rules[0]["spec"])
         self.assertIn("DROP", rules[0]["spec"])
-        # Rule 2 (pos 2): ACCEPT from xray_knocked6
-        self.assertIn("xray_knocked6", rules[1]["spec"])
-        self.assertIn("ACCEPT", rules[1]["spec"])
+        # Rule 2 (pos 2): DROP from SCANNERS-BLOCK-V6 (bug 1.1 — базы
+        # rkn-guard выше knocked6-ACCEPT)
+        self.assertIn("SCANNERS-BLOCK-V6", rules[1]["spec"])
+        self.assertIn("DROP", rules[1]["spec"])
+        # Rule 3 (pos 3): ACCEPT from xray_knocked6
+        self.assertIn("xray_knocked6", rules[2]["spec"])
+        self.assertIn("ACCEPT", rules[2]["spec"])
 
-    def test_no_clients_wl_in_ipv6_rules(self):
-        """No clients_wl_v4 rule for IPv6 (wl-правило только в IPv4-цепочке)."""
+    def test_no_clients_wl_and_no_autoban_in_ipv6_rules(self):
+        """No clients_wl_v4 / xray_autoban rules for IPv6 (wl — IPv4-only в
+        knocking-цепочке; autoban сканирует error.log только по IPv4)."""
         from chimera.modules.port_knocking import (
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
         for r in rules:
             self.assertNotIn("clients_wl_v4", r["spec"])
+            self.assertNotIn("xray_autoban", r["spec"])
 
     def test_append_rules_use_recent_v6_name(self):
         from chimera.modules.port_knocking import (
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
-        # Rule 3 (append idx 0): recent --set with KNOCK443v6
-        self.assertIn("recent", rules[2]["spec"])
-        self.assertIn("--set", rules[2]["spec"])
-        self.assertIn("KNOCK443v6", rules[2]["spec"])
-        # Rule 4 (append idx 1): recent --rcheck + add-set xray_knocked6
-        self.assertIn("--rcheck", rules[3]["spec"])
-        self.assertIn("--hitcount", rules[3]["spec"])
-        self.assertIn("3", rules[3]["spec"])  # default knock_count=3
-        self.assertIn("--add-set", rules[3]["spec"])
-        self.assertIn("xray_knocked6", rules[3]["spec"])
-        # Rule 5 (append idx 2): --syn -j DROP
-        self.assertIn("DROP", rules[4]["spec"])
-        self.assertIn("--syn", rules[4]["spec"])
+        # Rule 4 (append idx 0): recent --set with KNOCK443v6
+        self.assertIn("recent", rules[3]["spec"])
+        self.assertIn("--set", rules[3]["spec"])
+        self.assertIn("KNOCK443v6", rules[3]["spec"])
+        # Rule 5 (append idx 1): recent --rcheck + add-set xray_knocked6
+        self.assertIn("--rcheck", rules[4]["spec"])
+        self.assertIn("--hitcount", rules[4]["spec"])
+        self.assertIn("3", rules[4]["spec"])  # default knock_count=3
+        self.assertIn("--add-set", rules[4]["spec"])
+        self.assertIn("xray_knocked6", rules[4]["spec"])
+        # Rule 6 (append idx 2): --syn -j DROP
+        self.assertIn("DROP", rules[5]["spec"])
+        self.assertIn("--syn", rules[5]["spec"])
 
     def test_all_rules_have_comment_tag(self):
         from chimera.modules.port_knocking import (
@@ -644,7 +688,7 @@ class TestBuildIp6tablesRules(_PortKnockingBase):
         state = _pk_default_state()
         state["knock_count"] = 5
         rules = _pk_build_ip6tables_rules(443, state)
-        self.assertIn("5", rules[3]["spec"])
+        self.assertIn("5", rules[4]["spec"])
 
     def test_knock_window_propagates_to_v6_seconds(self):
         from chimera.modules.port_knocking import (
@@ -653,7 +697,7 @@ class TestBuildIp6tablesRules(_PortKnockingBase):
         state = _pk_default_state()
         state["knock_window_sec"] = 42
         rules = _pk_build_ip6tables_rules(443, state)
-        self.assertIn("42", rules[3]["spec"])
+        self.assertIn("42", rules[4]["spec"])
 
     def test_v6_uses_j_set_addset(self):
         """Bug 5 fix: -j SET --add-set (ip6tables-nft compatible)."""
@@ -661,16 +705,16 @@ class TestBuildIp6tablesRules(_PortKnockingBase):
             _pk_build_ip6tables_rules, _pk_default_state,
         )
         rules = _pk_build_ip6tables_rules(443, _pk_default_state())
-        rule4 = rules[3]["spec"]
+        rule5 = rules[4]["spec"]
         j_set_idx = -1
-        for i, s in enumerate(rule4):
+        for i, s in enumerate(rule5):
             if s == "-j":
                 j_set_idx = i
                 break
         self.assertGreaterEqual(j_set_idx, 0)
-        self.assertLess(j_set_idx + 1, len(rule4))
-        self.assertEqual(rule4[j_set_idx + 1], "SET")
-        self.assertIn("--add-set", rule4)
+        self.assertLess(j_set_idx + 1, len(rule5))
+        self.assertEqual(rule5[j_set_idx + 1], "SET")
+        self.assertIn("--add-set", rule5)
 
     def test_v6_comment_suffixes(self):
         """IPv6 rules use suffixed comments like chimera-port-knocking:DROP-ban6."""
@@ -684,7 +728,7 @@ class TestBuildIp6tablesRules(_PortKnockingBase):
             for i, s in enumerate(r["spec"]):
                 if s == "--comment" and i + 1 < len(r["spec"]):
                     comments_found.append(r["spec"][i + 1])
-        self.assertEqual(len(comments_found), 5)
+        self.assertEqual(len(comments_found), 6)
         for c in comments_found:
             self.assertTrue(c.startswith(_PK_COMMENT_TAG + ":"),
                             f"comment '{c}' should start with tag prefix")
@@ -778,26 +822,30 @@ class TestInstall(_PortKnockingBase):
     def test_install_creates_both_ipsets_and_rules(self):
         from chimera.modules.port_knocking import (
             _pk_install, _pk_default_state, _PK_KNOCKED_SET,
-            _PK_KNOCKED_SET_V6,
+            _PK_KNOCKED_SET_V6, _PK_AUTOBAN_SET,
         )
         state = _pk_default_state()
         ok = _pk_install(state)
         self.assertTrue(ok)
-        # Both ipset create calls (v4 + v6)
+        # ipset create calls: v4 + v6 + autoban-контейнер (bug 1.1)
         create_calls = [c for c in self._calls
                         if c[:2] == ["ipset", "create"]]
-        self.assertEqual(len(create_calls), 2)
+        self.assertEqual(len(create_calls), 3)
         self.assertTrue(any(_PK_KNOCKED_SET in c for c in create_calls))
         self.assertTrue(any(_PK_KNOCKED_SET_V6 in c for c in create_calls))
-        # iptables -I rules: 3 приоритетных + 3 хвостовых (07.12.2026:
-        # хвостовые теперь INSERT перед ufw-цепочками, а не APPEND в конец)
+        self.assertTrue(any(_PK_AUTOBAN_SET in c for c in create_calls))
+        # iptables -I rules: 4 приоритетных (manual_ban, autoban, wl,
+        # knocked — SCANNERS-BLOCK-V4 пропущен, сета нет в базе теста) +
+        # 3 хвостовых (07.12.2026: хвостовые INSERT перед ufw-цепочками)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 6)
+        self.assertEqual(len(insert_calls), 7)
         self.assertEqual(len(append_calls), 0)
-        # ip6tables -I rules: 2 приоритетных + 3 хвостовых
+        # ip6tables -I rules: 2 приоритетных (ban6 — сет есть в базе теста;
+        # knocked6; scanners6 пропущен — сета нет) + 3 хвостовых
+        # (bug 1.1: хвостовые INSERT перед ufw-цепочками)
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         append_v6 = [c for c in self._calls
@@ -812,21 +860,49 @@ class TestInstall(_PortKnockingBase):
         срабатывает порог recent, — забаненный клиент не может постучаться
         после истечения TTL (живой инцидент 07.12.2026: два клиентских
         IP из ufw-user-input DROP с комментарием xray-dpi-detector).
+        bug 1.1 (доделка): инвариант усилен — ВЕСЬ PK-блок (включая
+        knocked-ACCEPT) обязан стоять выше первой ufw-цепочки, а внутри
+        блока сохраняется tier-порядок: knocked-ACCEPT выше хвостов,
+        default-deny DROP — последний из PK-правил (иначе knocking
+        умирает: SYN дропается до достижения knocked-ACCEPT).
         """
         from chimera.modules.port_knocking import (
-            _pk_install, _pk_default_state,
+            _pk_install, _pk_default_state, _PK_COMMENT_TAG,
         )
         self._iptables_rules = ["-j ufw-before-logging-input",
                                 "-j ufw-before-input"]
         state = _pk_default_state()
         self.assertTrue(_pk_install(state))
-        drop_calls = [c for c in self._calls
-                      if c[:3] == ["iptables", "-I", "INPUT"]
-                      and "DROP" in c]
-        self.assertTrue(drop_calls, "нет вставки DROP-правила")
-        for c in drop_calls:
-            self.assertLessEqual(int(c[3]), 2,
-                                 f"DROP вставлен после ufw-цепочек: {c}")
+        # 1) Все PK-правила — ВЫШЕ первой ufw-цепочки
+        ufw_idx = [i for i, r in enumerate(self._iptables_rules)
+                   if "-j ufw-" in r]
+        self.assertTrue(ufw_idx, "ufw-цепочки исчезли из симулируемого INPUT")
+        first_ufw = min(ufw_idx)
+        pk_idx = [i for i, r in enumerate(self._iptables_rules)
+                  if _PK_COMMENT_TAG in r]
+        self.assertTrue(pk_idx, "PK-правила не найдены в итоговом INPUT")
+        for i in pk_idx:
+            self.assertLess(i, first_ufw,
+                            f"PK-правило ниже ufw-цепочек: "
+                            f"{self._iptables_rules[i]}")
+        # 2) knocked-ACCEPT выше recent-трекинга (кто постучался —
+        #    проходит ДО трекинга/default-deny)
+        knocked_i = next(i for i, r in enumerate(self._iptables_rules)
+                         if "xray_knocked src" in r and "ACCEPT" in r)
+        recent_i = [i for i, r in enumerate(self._iptables_rules)
+                    if "recent" in r]
+        self.assertTrue(recent_i)
+        for i in recent_i:
+            self.assertGreater(i, knocked_i,
+                               "recent-правило выше knocked-ACCEPT")
+        # 3) default-deny DROP — последнее из PK-правил (ниже хвостов,
+        #    но выше ufw)
+        drop_i = [i for i, r in enumerate(self._iptables_rules)
+                  if _PK_COMMENT_TAG in r and "-j DROP" in r
+                  and "syn" in r]
+        self.assertTrue(drop_i, "нет вставки DROP-правила")
+        self.assertEqual(max(drop_i), max(pk_idx),
+                         "default-deny DROP не замыкает PK-блок")
 
     def test_install_calls_remove_first(self):
         """Bug 2 fix: install() calls _pk_remove() before installing.
@@ -884,29 +960,73 @@ class TestInstall(_PortKnockingBase):
         self.assertTrue(ok)
         # Reset calls — second install
         self._calls.clear()
-        # After first install, _iptables_rules has 6 rules + _ip6tables_rules has 5.
-        # Second install calls _pk_remove → deletes all 11 rules, then reinstalls.
+        # After first install, _iptables_rules has 7 rules + _ip6tables_rules has 5.
+        # Second install calls _pk_remove → deletes all 12 rules, then reinstalls.
         ok2 = _pk_install(_pk_default_state())
         self.assertTrue(ok2)
         # _pk_remove was called: iptables -L INPUT invoked
         list_v4 = [c for c in self._calls
                    if c[:3] == ["iptables", "-L", "INPUT"]]
         self.assertGreater(len(list_v4), 0)
-        # After remove, install re-adds rules: 3 приоритетных INSERT +
+        # After remove, install re-adds rules: 4 приоритетных INSERT +
         # 3 хвостовых INSERT перед ufw-цепочками (07.12.2026 — не APPEND)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 6)
+        self.assertEqual(len(insert_calls), 7)
         self.assertEqual(len(append_calls), 0)
-        # IPv6 rules also reinstalled: 2 приоритетных + 3 хвостовых INSERT
+        # IPv6 rules also reinstalled: 2 приоритетных (ban6 + knocked6;
+        # scanners6 пропущен) + 3 хвостовых INSERT
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         self.assertEqual(len(insert_v6), 5)
         append_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-A", "INPUT"]]
         self.assertEqual(len(append_v6), 0)
+
+    def test_reapply_preserves_tier_order_no_duplicates(self):
+        """bug 1.1: re-apply (смена параметров) сохраняет канонический
+        порядок tiers и не плодит дубли — SCANNERS-BLOCK DROP обязан
+        остаться МЕЖДУ wl-ACCEPT и knocked-ACCEPT."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_COMMENT_TAG,
+        )
+        # rkn-guard установлен ДО PK: сеты существуют
+        self._ipset_exists["SCANNERS-BLOCK-V4"] = True
+        self._ipset_exists["SCANNERS-BLOCK-V6"] = True
+        state = _pk_default_state()
+        self.assertTrue(_pk_install(state))
+
+        def _tier_positions(rules):
+            pos = {}
+            for idx, r in enumerate(rules):
+                if _PK_COMMENT_TAG not in r:
+                    continue
+                for name in ("xray_manual_ban", "xray_autoban",
+                             "clients_wl_v4", "SCANNERS-BLOCK-V4",
+                             "xray_knocked"):
+                    if f"--match-set {name} src" in r and name not in pos:
+                        pos[name] = idx
+            return pos
+
+        pos1 = _tier_positions(self._iptables_rules)
+        self.assertEqual(len(pos1), 5, "не все tier-правила найдены")
+        # re-apply (новые параметры — полный пересбор)
+        state["knock_window_sec"] = 20
+        self.assertTrue(_pk_install(state))
+        pos2 = _tier_positions(self._iptables_rules)
+        self.assertEqual(len(pos2), 5)
+        # порядок tiers сохранён: баны → wl → сканеры → knocked
+        self.assertLess(pos2["xray_manual_ban"], pos2["xray_autoban"])
+        self.assertLess(pos2["xray_autoban"], pos2["clients_wl_v4"])
+        self.assertLess(pos2["clients_wl_v4"], pos2["SCANNERS-BLOCK-V4"])
+        self.assertLess(pos2["SCANNERS-BLOCK-V4"], pos2["xray_knocked"])
+        # дублей нет: каждое PK-правило ровно одно
+        pk_rules = [r for r in self._iptables_rules if _PK_COMMENT_TAG in r]
+        self.assertEqual(len(pk_rules), len(set(pk_rules)),
+                         "после re-apply появились дубли правил")
+        self.assertEqual(len(pk_rules), 8)  # 5 INSERT + 3 хвостовых
 
     def test_install_skips_if_no_ports(self):
         from chimera.modules.port_knocking import (
@@ -943,14 +1063,15 @@ class TestInstall(_PortKnockingBase):
         state["ports"] = [443, 9443]
         ok = _pk_install(state)
         self.assertTrue(ok)
-        # IPv4: 6 rules per port × 2 ports = 12, все INSERT (07.12.2026)
+        # IPv4: 7 rules per port × 2 ports = 14, все INSERT (07.12.2026)
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
         append_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-A", "INPUT"]]
-        self.assertEqual(len(insert_calls), 12)
+        self.assertEqual(len(insert_calls), 14)
         self.assertEqual(len(append_calls), 0)
         # IPv6: 5 rules per port × 2 ports = 10, все INSERT
+        # (ban6 + knocked6 + 3 хвостовых; scanners6 пропущен)
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         append_v6 = [c for c in self._calls
@@ -966,10 +1087,11 @@ class TestInstall(_PortKnockingBase):
         self._ipset_exists["clients_wl_v4"] = False
         ok = _pk_install(_pk_default_state())
         self.assertTrue(ok)
-        # 2 приоритетных (ban + knocked, wl пропущен) + 3 хвостовых = 5
+        # 3 приоритетных (ban + autoban + knocked; wl и scanners пропущены)
+        # + 3 хвостовых = 6
         insert_calls = [c for c in self._calls
                         if c[:3] == ["iptables", "-I", "INPUT"]]
-        self.assertEqual(len(insert_calls), 5)
+        self.assertEqual(len(insert_calls), 6)
 
     def test_install_skips_manual_ban6_if_ipset_missing(self):
         """If xray_manual_ban6 ipset doesn't exist, skip its IPv6 rule."""
@@ -979,10 +1101,120 @@ class TestInstall(_PortKnockingBase):
         self._ipset_exists["xray_manual_ban6"] = False
         ok = _pk_install(_pk_default_state())
         self.assertTrue(ok)
-        # 1 приоритетный (knocked6, ban6 пропущен) + 3 хвостовых = 4
+        # 1 приоритетный (knocked6; ban6 и scanners6 пропущены) + 3 хвостовых = 4
         insert_v6 = [c for c in self._calls
                      if c[:3] == ["ip6tables", "-I", "INPUT"]]
         self.assertEqual(len(insert_v6), 4)
+
+    # ── bug 1.1: условные scanners-правила + безусловный autoban ──────────
+
+    def test_install_scanners_rule_when_set_exists(self):
+        """bug 1.1: сет SCANNERS-BLOCK-V4 существует (rkn-guard установлен
+        ДО PK) → DROP-правило ставится МЕЖДУ wl и knocked."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_SCANNERS_SET, _PK_COMMENT_TAG,
+        )
+        self._ipset_exists[_PK_SCANNERS_SET] = True
+        self.assertTrue(_pk_install(_pk_default_state()))
+        insert_calls = [c for c in self._calls
+                        if c[:3] == ["iptables", "-I", "INPUT"]]
+        # 5 приоритетных + 3 хвостовых = 8
+        self.assertEqual(len(insert_calls), 8)
+        sc = [c for c in insert_calls if _PK_SCANNERS_SET in c]
+        self.assertEqual(len(sc), 1, "scanners-DROP обязан стоять ровно один раз")
+        # Порядок в живой цепочке: wl → SCANNERS-BLOCK → knocked
+        pos = {}
+        for idx, r in enumerate(self._iptables_rules):
+            if _PK_COMMENT_TAG not in r:
+                continue
+            for name in ("clients_wl_v4", _PK_SCANNERS_SET, "xray_knocked"):
+                if f"--match-set {name} src" in r and name not in pos:
+                    pos[name] = idx
+        self.assertIn(_PK_SCANNERS_SET, pos)
+        self.assertLess(pos["clients_wl_v4"], pos[_PK_SCANNERS_SET])
+        self.assertLess(pos[_PK_SCANNERS_SET], pos["xray_knocked"])
+
+    def test_install_skips_scanners_rule_when_set_absent(self):
+        """bug 1.1: сета SCANNERS-BLOCK-V4 нет (rkn-guard не установлен) →
+        правило пропускается, установка не падает (iptables -I на
+        отсутствующем сете = ошибка)."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_SCANNERS_SET,
+        )
+        self._ipset_exists[_PK_SCANNERS_SET] = False
+        self.assertTrue(_pk_install(_pk_default_state()))
+        sc = [c for c in self._calls
+              if c[:3] == ["iptables", "-I", "INPUT"]
+              and _PK_SCANNERS_SET in c]
+        self.assertEqual(sc, [], "правило по отсутствующему сету не ставится")
+
+    def test_install_scanners_v6_rule_when_set_exists(self):
+        """bug 1.1: IPv6 — SCANNERS-BLOCK-V6 между ban6 и knocked6."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_SCANNERS_SET_V6,
+        )
+        self._ipset_exists["xray_manual_ban6"] = True
+        self._ipset_exists[_PK_SCANNERS_SET_V6] = True
+        self.assertTrue(_pk_install(_pk_default_state()))
+        insert_v6 = [c for c in self._calls
+                     if c[:3] == ["ip6tables", "-I", "INPUT"]]
+        # ban6 + scanners6 + knocked6 + 3 хвостовых = 6
+        self.assertEqual(len(insert_v6), 6)
+        self.assertTrue(any(_PK_SCANNERS_SET_V6 in c for c in insert_v6))
+        idx_sc = next(i for i, r in enumerate(self._ip6tables_rules)
+                      if _PK_SCANNERS_SET_V6 in r)
+        idx_knocked6 = next(i for i, r in enumerate(self._ip6tables_rules)
+                            if "xray_knocked6 src" in r)
+        self.assertLess(idx_sc, idx_knocked6)
+
+    def test_install_autoban_rule_always_present(self):
+        """bug 1.1: DROP по xray_autoban ставится ВСЕГДА (контейнер создаёт
+        сам install) — баны AutoBan не обходят knocking с первого бана."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_AUTOBAN_SET,
+        )
+        # xray_autoban изначально не существует — install создаёт сам
+        self.assertNotIn(_PK_AUTOBAN_SET, self._ipset_exists)
+        self.assertTrue(_pk_install(_pk_default_state()))
+        # сет создан
+        self.assertTrue(self._ipset_exists.get(_PK_AUTOBAN_SET),
+                        "install обязан создать контейнер xray_autoban")
+        # правило стоит (выше wl)
+        ab = [c for c in self._calls
+              if c[:3] == ["iptables", "-I", "INPUT"]
+              and _PK_AUTOBAN_SET in c]
+        self.assertEqual(len(ab), 1)
+        idx_ab = next(i for i, r in enumerate(self._iptables_rules)
+                      if f"--match-set {_PK_AUTOBAN_SET} src" in r)
+        idx_wl = next(i for i, r in enumerate(self._iptables_rules)
+                      if "clients_wl_v4 src" in r)
+        self.assertLess(idx_ab, idx_wl,
+                        "autoban-DROP обязан стоять выше wl-ACCEPT")
+
+    def test_install_position_clamped_on_thin_chain(self):
+        """Кламп позиции: на «тонкой» цепочке (1 чужое правило, сетов
+        manual_ban/wl/scanners нет) INSERT с позицией > len+1 не падает
+        (fake возвращает rc=1 на выход за границы — кламп не даёт этому
+        случиться), относительный порядок autoban → knocked сохраняется."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_COMMENT_TAG,
+        )
+        self._iptables_rules = [
+            "-m conntrack --ctstate ESTABLISHED -j ACCEPT"]
+        self._ipset_exists["xray_manual_ban"] = False
+        self._ipset_exists["clients_wl_v4"] = False
+        self.assertTrue(_pk_install(_pk_default_state()))
+        pos = {}
+        for idx, r in enumerate(self._iptables_rules):
+            if _PK_COMMENT_TAG not in r:
+                continue
+            for name in ("xray_autoban", "xray_knocked"):
+                if f"--match-set {name} src" in r and name not in pos:
+                    pos[name] = idx
+        self.assertIn("xray_autoban", pos)
+        self.assertIn("xray_knocked", pos)
+        self.assertLess(pos["xray_autoban"], pos["xray_knocked"],
+                        "относительный порядок tiers обязан сохраняться")
 
 
 # =============================================================================
@@ -1194,6 +1426,28 @@ class TestRemove(_PortKnockingBase):
                 self.assertNotIn("clients_wl_v4", call)
                 self.assertNotIn("xray_manual_ban", call)
 
+    def test_remove_does_not_destroy_autoban_ipset(self):
+        """bug 1.1: xray_autoban — контейнер банов AutoBan (данные чужие),
+        при снятии PK НЕ уничтожается (как clients_wl/xray_manual_ban);
+        уничтожаются только PK-собственные xray_knocked(6) с TTL-данными."""
+        from chimera.modules.port_knocking import (
+            _pk_remove, _PK_AUTOBAN_SET,
+        )
+        self._ipset_exists["xray_knocked"] = True
+        self._ipset_exists["xray_knocked6"] = True
+        self._ipset_exists[_PK_AUTOBAN_SET] = True
+        _pk_remove()
+        # knocked-сеты уничтожены
+        self.assertFalse(self._ipset_exists["xray_knocked"])
+        self.assertFalse(self._ipset_exists["xray_knocked6"])
+        # контейнер autoban жив
+        self.assertTrue(self._ipset_exists.get(_PK_AUTOBAN_SET),
+                        "xray_autoban не должен уничтожаться при remove")
+        for call in self._calls:
+            if call[:2] in (["ipset", "flush"], ["ipset", "destroy"]):
+                self.assertNotIn(_PK_AUTOBAN_SET, call,
+                                 "flush/destroy по xray_autoban запрещён")
+
 
 # =============================================================================
 #  9. IS_ACTIVE (iptables OR ip6tables)
@@ -1284,6 +1538,25 @@ class TestStatus(_PortKnockingBase):
         s = _pk_status()
         self.assertIn("iptables=1", s)
         self.assertIn("ip6tables=1", s)
+
+    def test_status_contains_guard_line(self):
+        """bug 1.1: статус показывает интеграционный Guard-статус — какие
+        блокировки реально дропаются выше knocked-ACCEPT."""
+        from chimera.modules.port_knocking import _pk_status
+        s = _pk_status()
+        self.assertIn("Guard:", s)
+        self.assertIn("xray_autoban=", s)
+        # rkn-guard не установлен (сетов нет) — статус это показывает
+        self.assertIn("нет", s)
+
+    def test_status_guard_line_reflects_scanners_sets(self):
+        """Guard-строка отражает живые сеты SCANNERS-BLOCK (rkn-guard вкл)."""
+        from chimera.modules.port_knocking import _pk_status
+        self._ipset_exists["SCANNERS-BLOCK-V4"] = True
+        self._ipset_exists["SCANNERS-BLOCK-V6"] = True
+        s = _pk_status()
+        self.assertIn("Guard:", s)
+        self.assertIn("SCANNERS-BLOCK v4/v6=вкл/вкл", s)
 
 
 # =============================================================================
@@ -1410,7 +1683,146 @@ class TestTestKnock(_PortKnockingBase):
 
 
 # =============================================================================
-#  12. MENU WIRING
+#  12a. GUARD-ИНТЕГРАЦИЯ (bug 1.1: rkn-guard/AutoBan выше knocked-ACCEPT)
+# =============================================================================
+class TestGuardIntegration(_PortKnockingBase):
+    """pk_ensure_guard_rules — хук для поздней установки rkn-guard.
+
+    Сценарий: PK установлен БЕЗ rkn-guard (scanners-правила пропущены —
+    сетов не было) → rkn-guard ставит сеты → хук добавляет DROP над
+    knocked-ACCEPT, без полного re-apply (без окна UFW).
+    """
+
+    def _pk_installed(self, scanners=False):
+        """Устанавливает PK; при scanners=True сеты SCANNERS-BLOCK есть."""
+        from chimera.modules.port_knocking import (
+            _pk_install, _pk_default_state, _PK_COMMENT_TAG,
+        )
+        if scanners:
+            self._ipset_exists["SCANNERS-BLOCK-V4"] = True
+            self._ipset_exists["SCANNERS-BLOCK-V6"] = True
+        self.assertTrue(_pk_install(_pk_default_state()))
+        self._calls.clear()
+
+    def test_ensure_adds_scanners_rule_above_knocked_when_set_appears(self):
+        """PK без rkn-guard → сеты появились → хук ставит DROP НАД
+        knocked-ACCEPT (и ПОД wl) — канонический порядок из шапки."""
+        from chimera.modules.port_knocking import (
+            pk_ensure_guard_rules, _PK_COMMENT_TAG, _PK_SCANNERS_SET,
+        )
+        self._pk_installed(scanners=False)
+        # rkn-guard «установился» после PK
+        self._ipset_exists[_PK_SCANNERS_SET] = True
+        self._ipset_exists["SCANNERS-BLOCK-V6"] = True
+        added = pk_ensure_guard_rules()
+        self.assertEqual(added, 2, "v4 + v6 scanners-правила")
+        # порядок в живой цепочке: wl → SCANNERS-BLOCK → knocked
+        pos = {}
+        for idx, r in enumerate(self._iptables_rules):
+            if _PK_COMMENT_TAG not in r:
+                continue
+            for name in ("clients_wl_v4", _PK_SCANNERS_SET, "xray_knocked"):
+                if f"--match-set {name} src" in r and name not in pos:
+                    pos[name] = idx
+        self.assertIn(_PK_SCANNERS_SET, pos, "scanners-правило не вставлено")
+        self.assertLess(pos["clients_wl_v4"], pos[_PK_SCANNERS_SET])
+        self.assertLess(pos[_PK_SCANNERS_SET], pos["xray_knocked"])
+        # persist после изменений (reboot: rules.v4 + ipset-boot.conf)
+        self.assertTrue(any(c[0] == "iptables" and "-I" in c[:3]
+                            and _PK_SCANNERS_SET in c
+                            for c in self._calls))
+
+    def test_ensure_noop_when_rule_already_present(self):
+        """Идемпотентность: rkn-guard стоял ДО PK (правило уже в install) →
+        повторный хук ничего не добавляет."""
+        from chimera.modules.port_knocking import pk_ensure_guard_rules
+        self._pk_installed(scanners=True)  # правило уже поставлено install'ом
+        added = pk_ensure_guard_rules()
+        self.assertEqual(added, 0)
+        # повторно — тоже ничего
+        self.assertEqual(pk_ensure_guard_rules(), 0)
+
+    def test_ensure_noop_when_pk_inactive(self):
+        """PK выключен → хук no-op (вызывается из rkn_guard при любом
+        раскладе, не должен трогать чужой файрволл)."""
+        from chimera.modules.port_knocking import (
+            pk_ensure_guard_rules, _PK_SCANNERS_SET,
+        )
+        # PK не установлен: правил нет, state disabled
+        self._ipset_exists[_PK_SCANNERS_SET] = True
+        self.assertEqual(pk_ensure_guard_rules(), 0)
+        # и включённый state без живых правил — тоже no-op (rules missing)
+        from chimera.modules.port_knocking import (
+            _pk_state_save, _pk_default_state,
+        )
+        st = _pk_default_state()
+        st["enabled"] = True
+        _pk_state_save(st)
+        self.assertEqual(pk_ensure_guard_rules(), 0)
+
+    def test_ensure_noop_when_set_missing(self):
+        """Сета нет (rkn-guard не ставили/сняли) → правило не добавляется
+        (iptables -I по отсутствующему сету = ошибка)."""
+        from chimera.modules.port_knocking import pk_ensure_guard_rules
+        self._pk_installed(scanners=False)
+        self.assertEqual(pk_ensure_guard_rules(), 0)
+
+    def test_ensure_v6_uses_knocked6_anchor(self):
+        """IPv6: хук ищет якорь xray_knocked6 (не v4-имя!) и вставляет
+        scanners6-правило над ним."""
+        from chimera.modules.port_knocking import (
+            pk_ensure_guard_rules, _PK_COMMENT_TAG, _PK_SCANNERS_SET_V6,
+        )
+        self._pk_installed(scanners=False)
+        self._ipset_exists["SCANNERS-BLOCK-V4"] = True
+        self._ipset_exists[_PK_SCANNERS_SET_V6] = True
+        added = pk_ensure_guard_rules()
+        self.assertEqual(added, 2)
+        v6_sc = [r for r in self._ip6tables_rules
+                 if _PK_COMMENT_TAG in r and _PK_SCANNERS_SET_V6 in r]
+        self.assertEqual(len(v6_sc), 1)
+        idx_sc = self._ip6tables_rules.index(v6_sc[0])
+        idx_knocked6 = next(i for i, r in enumerate(self._ip6tables_rules)
+                            if "xray_knocked6 src" in r)
+        self.assertLess(idx_sc, idx_knocked6,
+                        "scanners6-правило обязано стоять выше knocked6-ACCEPT")
+
+
+class TestAutobanStateHint(_PortKnockingBase):
+    """_pk_autoban_active — детектор для TUI-предупреждения (bug 1.1c):
+    читает state-файл autoban напрямую, без побочных эффектов."""
+
+    def test_false_when_no_state_file(self):
+        from chimera.modules.port_knocking import _pk_autoban_active
+        with patch("chimera.modules.autoban._XRAY_BAN_STATE",
+                   self._tmpdir / "nonexistent.json"):
+            self.assertFalse(_pk_autoban_active())
+
+    def test_true_when_enabled(self):
+        from chimera.modules.port_knocking import _pk_autoban_active
+        ab = self._tmpdir / "autoban.json"
+        ab.write_text(json.dumps({"enabled": True, "banned": {}}))
+        with patch("chimera.modules.autoban._XRAY_BAN_STATE", ab):
+            self.assertTrue(_pk_autoban_active())
+
+    def test_true_when_banned_nonempty(self):
+        from chimera.modules.port_knocking import _pk_autoban_active
+        ab = self._tmpdir / "autoban.json"
+        ab.write_text(json.dumps({"enabled": False,
+                                  "banned": {"192.0.2.7": {}}}))
+        with patch("chimera.modules.autoban._XRAY_BAN_STATE", ab):
+            self.assertTrue(_pk_autoban_active())
+
+    def test_false_when_disabled_and_empty(self):
+        from chimera.modules.port_knocking import _pk_autoban_active
+        ab = self._tmpdir / "autoban.json"
+        ab.write_text(json.dumps({"enabled": False, "banned": {}}))
+        with patch("chimera.modules.autoban._XRAY_BAN_STATE", ab):
+            self.assertFalse(_pk_autoban_active())
+
+
+# =============================================================================
+#  12b. MENU WIRING — bug 2.1 (clients_wl в [PK], работает в Режиме A)
 # =============================================================================
 class TestMenuWiring(unittest.TestCase):
     """Меню и точки интеграции существуют (source-маркеры)."""
@@ -1429,13 +1841,15 @@ class TestMenuWiring(unittest.TestCase):
                         "_pk_build_ip6tables_rules",
                         "_pk_build_ipset_create_cmd",
                         "_pk_build_ipset_create_cmd_v6",
+                        "_pk_build_autoban_ipset_create_cmd",
+                        "pk_ensure_guard_rules",
                         "_pk_recent_name", "_pk_recent_name_v6",
                         "_pk_validate"):
             self.assertTrue(callable(getattr(pk, fn_name, None)),
                             f"missing: {fn_name}")
 
     def test_constants_exist(self):
-        """Ключевые константы определены (IPv4 + IPv6)."""
+        """Ключевые константы определены (IPv4 + IPv6 + интеграционные)."""
         import chimera.modules.port_knocking as pk
         # IPv4
         self.assertEqual(pk._PK_KNOCKED_SET, "xray_knocked")
@@ -1444,11 +1858,47 @@ class TestMenuWiring(unittest.TestCase):
         # IPv6 (new)
         self.assertEqual(pk._PK_KNOCKED_SET_V6, "xray_knocked6")
         self.assertEqual(pk._PK_MANUAL_BAN_SET_V6, "xray_manual_ban6")
+        # Интеграционные (bug 1.1)
+        self.assertEqual(pk._PK_AUTOBAN_SET, "xray_autoban")
+        self.assertEqual(pk._PK_SCANNERS_SET, "SCANNERS-BLOCK-V4")
+        self.assertEqual(pk._PK_SCANNERS_SET_V6, "SCANNERS-BLOCK-V6")
         # Shared
         self.assertEqual(pk._PK_COMMENT_TAG, "chimera-port-knocking")
         self.assertEqual(pk._DEFAULT_KNOCK_COUNT, 3)
         self.assertEqual(pk._DEFAULT_KNOCK_WINDOW_SEC, 10)
         self.assertEqual(pk._DEFAULT_WHITELIST_TTL_SEC, 3600)
+
+    def test_menu_has_item_7_whitelist_wiring(self):
+        """bug 2.1: в [PK] есть пункт [7] — управление clients_wl через
+        user_ip_whitelist.do_manage_user_ip_whitelist (ленивый импорт —
+        работает в Режиме A без ingress_geoip)."""
+        from chimera.modules.port_knocking import do_manage_port_knocking
+        import inspect
+        src = inspect.getsource(do_manage_port_knocking)
+        self.assertIn('"7"', src)
+        self.assertIn("user_ip_whitelist", src)
+        self.assertIn("do_manage_user_ip_whitelist", src)
+
+    def test_menu_has_guard_warning_wiring(self):
+        """bug 1.1c: меню показывает предупреждение о порядке блокировок
+        при активном PK + rkn-guard/AutoBan."""
+        from chimera.modules.port_knocking import do_manage_port_knocking
+        import inspect
+        src = inspect.getsource(do_manage_port_knocking)
+        self.assertIn("_pk_autoban_active", src,
+                      "меню должно детектить AutoBan для предупреждения")
+        self.assertIn("Интеграция с блокировками", src)
+        self.assertIn("SCANNERS-BLOCK", src)
+
+    def test_menu_whitelist_vs_ipban_allowlist_documented(self):
+        """bug 2.1: в меню/подменю отражена связь clients_wl (обход
+        knocking) vs ipban allowlist [6] (исключения из банов)."""
+        import chimera.modules.port_knocking as pk
+        import inspect
+        src_menu = inspect.getsource(pk.do_manage_port_knocking)
+        self.assertIn("clients_wl", src_menu)
+        # пункт называет white list и его назначение
+        self.assertIn("Белый список клиентов", src_menu)
 
     def test_module_ast_parses(self):
         """Модуль — синтаксически валидный Python (ast.parse не падает)."""

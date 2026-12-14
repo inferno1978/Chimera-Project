@@ -70,6 +70,17 @@ AS НЕ затронуты, дом-клиенты проходят.
   перед операцией читаем файл, после — сшиваем: свежие секции rkn-guard +
   чужие (химерные) секции ДОСЛОВНО из снапшота. Атомарно (tmp+rename).
 
+ИНТЕГРАЦИЯ С PORT KNOCKING (bug 1.1, дек.2026):
+  PK ставит терминальный ACCEPT для ipset xray_knocked В INPUT ВЫШЕ
+  переходов в ufw-цепочки → без спец-мер любой IP из SCANNERS-BLOCK,
+  сделав 2+ SYN-ретраев, «постучался» бы в xray_knocked и обходил наш
+  фильтр на TCP 443. Теперь port_knocking сам дропает SCANNERS-BLOCK-*
+  ВЫШЕ knocked-ACCEPT (УСЛОВНОЕ правило — только при живых сетах), а
+  этот модуль после успешной установки лениво вызывает
+  port_knocking.pk_ensure_guard_rules() — на случай, когда PK был
+  установлен ДО rkn-guard и его правила сетов ещё не знали (hook в
+  _rg_install_flow; no-op если PK не активен).
+
 Синхронизация с апстримом (требование владельца):
   • списки — таймер rkn-guard-update.timer (наш юнит: ExecStart →
     main.py --rkn-update → update --managed-lists + merge-компенсация),
@@ -995,6 +1006,23 @@ def _rg_install_flow(st: dict, interactive: bool = True) -> bool:
     _success("rkn-guard установлен и активен")
     _tg_notify_event("rkn_guard_install",
                      f"backend={backend}, списков={len(urls)}, лог={logging_on}")
+
+    #  PK-integration (bug 1.1, дек.2026 — архитектурный конфликт): port
+    # knocking ставит терминальный ACCEPT для xray_knocked В INPUT ВЫШЕ
+    # ufw-цепочек, поэтому наши сеты SCANNERS-BLOCK-* обязаны дропаться
+    # ВЫШЕ этого ACCEPT — иначе сканер из баз РКН/ТСПУ, сделав 2+ SYN-
+    # ретраев, «постучался» бы в xray_knocked и обходил фильтр. PK ставит
+    # это правило ТОЛЬКО если сеты существуют на момент его install —
+    # при установке rkn-guard ПОЗЖЕ PK дотягиваем правило ленивым хуком
+    # (no-op если PK не активен; модули развязаны — import в try/except).
+    try:
+        from chimera.modules.port_knocking import pk_ensure_guard_rules
+        _pk_added = pk_ensure_guard_rules()
+        if _pk_added:
+            _info(f"Port knocking: добавлено guard-правил — {_pk_added} "
+                  f"(SCANNERS-BLOCK теперь выше knocked-ACCEPT)")
+    except Exception as _pk_exc:
+        _log("WARN", f"PK guard-хук пропущен: {_pk_exc}")
 
     # qWDTT-compat (кейс 25.11): при повторной установке журнал дропов
     # жив — добираем исключения TURN-реле ВК на udp/<порт wdtt>

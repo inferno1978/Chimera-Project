@@ -105,6 +105,10 @@ MIGRATION (нулевый даунтайм на живых серверах):
     uninstall_aghome()              — удаление с полным откатом
     is_aghome_active() / is_aghome_installed() / aghome_dns_ready()
     do_aghome_menu()                — TUI-меню (Сеть → A)
+    change_blocking_mode_interactive() — режим блокировки NXDOMAIN ↔ 0.0.0.0
+                                      (баг 3.1; свежая установка = nxdomain)
+    pin_resolv_conf_interactive()   — «Зафиксировать resolv.conf → 127.0.0.1»
+                                      (баг 2.3b; БЕЗ правки AdGuardHome.yaml)
 ───────────────────────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
@@ -215,6 +219,22 @@ AGH_FALLBACK_DNS: list[str] = [
 
 # Время ожидания мастера в браузере (сек) при интерактивной установке.
 AGH_WIZARD_WAIT_SEC = 300
+
+# ── Режим блокировки AGH (баг 3.1) ─────────────────────────────────────
+# Дефолт AGH — `default` (ZeroIP): заблокированный домен резолвится в
+# 0.0.0.0. Xray принимает ответ, открывает соединение к tcp:0.0.0.0:443,
+# freedom-outbound роняет его финальным правилом и пишет в лог шквал
+# [Warning] proxy/freedom: target blocked by a finalrule: tcp:0.0.0.0:443,
+# blackholing connection for 59s — выглядит как ошибки, хотя это НОРМАЛЬНАЯ
+# работа блокировки. NXDOMAIN отвечает «домен не существует» — клиент не
+# строит соединение вовсе, предупреждений нет. Поэтому СВЕЖАЯ установка
+# Chimera ставит blocking_mode: nxdomain (существующие конфиги НЕ трогаем —
+# см. finalize_aghome_config / change_blocking_mode_interactive).
+AGH_BLOCKING_MODE_DEFAULT = "nxdomain"
+# Значения, которые понимает AGH (schema: default|refused|nxdomain|
+# null_ip|custom_ip). Меню управления предлагает рекомендуемые два.
+AGH_BLOCKING_MODE_NXDOMAIN = "nxdomain"   # «домен не существует» (рекомендуется)
+AGH_BLOCKING_MODE_ZEROIP = "zero_ip"     # 0.0.0.0 / :: (дефолт AGH = default)
 
 # Certbot deploy-hook для синка LE-сертификата в AGH при renew.
 AGH_CERTBOT_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/chimera-aghome.sh")
@@ -1159,7 +1179,8 @@ def _yaml_list(items: list, indent: int = 2) -> str:
 
 
 def build_dns_section(dc_port: int, public_ip: str, tls_enabled: bool,
-                      public_ipv6: str = "") -> str:
+                      public_ipv6: str = "",
+                      blocking_mode: str = AGH_BLOCKING_MODE_DEFAULT) -> str:
     """Секция dns: — канонический конфиг Chimera (по мотивам роутерного,
     с VPS-адаптацией: bind_hosts = loopback + public IP для DoT/DoQ,
     приватные PTR выключены — нет LAN).
@@ -1171,6 +1192,15 @@ def build_dns_section(dc_port: int, public_ip: str, tls_enabled: bool,
     AGH биндит :53/DoT/DoH/Web и на IPv6 (IPv6-клиенты видны в статистике,
     DoT/DoH доступны по v6). Пустая строка (нет IPv6 / self-heal
     loopback-only) — прежнее поведение байт-в-байт.
+
+    blocking_mode (баг 3.1): режим блокировки заблокированных доменов.
+    • СВЕЖАЯ установка — nxdomain (AGH_BLOCKING_MODE_DEFAULT): ответ
+      NXDOMAIN, клиент не строит соединение к 0.0.0.0 → нет шквала
+      [Warning] proxy/freedom ... blackholing connection в логе Xray;
+    • ПЕРЕКОНФИГУРАЦИЯ — вызывающий код передаёт значение из ЖИВОГО
+      yaml (finalize_aghome_config читает его через
+      _blocking_mode_from_yaml), чтобы НЕ перетирать выбор
+      пользователя, сделанный в Web UI.
 
      (ratelimit: 0 — КРИТИЧНО, эмпирика на живом AGH v0.107.79):
       • ratelimit>0 = ТИХИЙ DROP сверх лимита: ни REFUSED, ни записи в
@@ -1207,6 +1237,10 @@ def build_dns_section(dc_port: int, public_ip: str, tls_enabled: bool,
   ratelimit_subnet_len_ipv6: 56
   ratelimit_whitelist: []
   refuse_any: true
+  # (баг 3.1) NXDOMAIN вместо 0.0.0.0: заблокированный домен = «не
+  # существует», Xray не строит соединение к 0.0.0.0:443 → нет [Warning]
+  # proxy/freedom «target blocked by a finalrule ... blackholing».
+  blocking_mode: {blocking_mode}
   upstream_dns:
     - 127.0.0.1:{dc_port}
   upstream_dns_file: ""
@@ -1538,6 +1572,97 @@ def _yaml_has_users(text: str) -> bool:
         if re.match(r'^\s*-\s*\S', ln):
             return True
     return False
+
+
+# ── blocking_mode: чтение/правка в ЖИВОМ yaml (баг 3.1) ────────────────────
+def _blocking_mode_from_yaml(text: str) -> "Optional[str]":
+    """Читает blocking_mode из секции dns: живого AdGuardHome.yaml.
+
+    Правка строго ОГРАНИЧЕНА секцией dns: (до следующей top-level
+    колонки) — ключ blocking_mode в конфиге AGH встречается только там,
+    но страховка от чужих секций не помешает. None — ключа нет
+    (конфиг мастера до перезаписи AGH) или yaml нечитаем.
+    """
+    m_dns = re.search(r'^dns:\s*$', text, re.MULTILINE)
+    if not m_dns:
+        return None
+    sec_start = m_dns.end()
+    m_next = re.search(r'^[A-Za-z_][A-Za-z0-9_]*:', text[sec_start:],
+                       re.MULTILINE)
+    section = text[sec_start:sec_start + (m_next.start() if m_next
+                                          else len(text[sec_start:]))]
+    m = re.search(r'^\s+blocking_mode:\s*(\S+)\s*$', section, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _set_blocking_mode_in_yaml(text: str, mode: str) -> "tuple[str, bool]":
+    """Хирургически ставит blocking_mode ВНУТРИ секции dns:.
+
+    Возвращает (new_text, changed):
+      • ключ есть и равен mode → (text, False) — идемпотентность;
+      • ключ есть с другим значением → замена строки;
+      • ключа нет → вставка сразу после `dns:`-заголовка (AGH допишет
+        дефолты остальных полей при рестарте).
+
+    Остальной yaml (users, фильтры, upstream, tls) не трогается —
+    построчная замена без пересборки конфига.
+    """
+    m_dns = re.search(r'^dns:\s*$', text, re.MULTILINE)
+    if not m_dns:
+        return text, False
+    sec_start = m_dns.end()
+    m_next = re.search(r'^[A-Za-z_][A-Za-z0-9_]*:', text[sec_start:],
+                       re.MULTILINE)
+    sec_end = sec_start + (m_next.start() if m_next
+                           else len(text[sec_start:]))
+    section = text[sec_start:sec_end]
+
+    m = re.search(r'^(\s+)blocking_mode:\s*(\S+)\s*$', section, re.MULTILINE)
+    if m:
+        if m.group(2) == mode:
+            return text, False
+        new_section = (section[:m.start()]
+                       + f"{m.group(1)}blocking_mode: {mode}"
+                       + section[m.end():])
+        return text[:sec_start] + new_section + text[sec_end:], True
+    # ключа нет — вставляем с тем же отступом, что и первое поле секции
+    m_first = re.search(r'^(\s+)\S', section, re.MULTILINE)
+    indent = m_first.group(1) if m_first else "  "
+    insert = f"\n{indent}blocking_mode: {mode}"
+    head = text[:sec_start]
+    if not head.endswith("\n"):
+        head += "\n"
+    return head + insert + text[sec_start:], True
+
+
+def _blocking_mode_label(mode: "Optional[str]") -> str:
+    """Человекочитаемое имя режима блокировки для TUI."""
+    return {
+        "nxdomain": "NXDOMAIN — «домен не существует» (рекомендуется)",
+        "zero_ip":  "0.0.0.0 — пустой IP (дефолт AGH)",
+        "default":  "0.0.0.0 — пустой IP (дефолт AGH)",
+        "refused":  "REFUSED — отказ DNS-сервера",
+        "null_ip":  "NULL — пустой ответ",
+        "custom_ip": "custom_ip — заданный IP",
+    }.get(str(mode or ""), "не задан (AGH использует 0.0.0.0)")
+
+
+def _blocking_mode_for_finalize(original_yaml: str, st: dict) -> str:
+    """Какой blocking_mode пишет финализация (баг 3.1).
+
+    • СВЕЖАЯ установка (phase != 'finalized' в aghome_state): канон
+      Chimera = nxdomain — меньше [Warning] proxy/freedom blackholing
+      в логе Xray для заблокированных трекеров
+      (googleads.g.doubleclick.net, app-measurement.com и пр.).
+    • ПЕРЕКОНФИГУРАЦИЯ (phase == 'finalized'): значение из ЖИВОГО yaml
+      сохраняется КАК ЕСТЬ — выбор пользователя (Web UI / меню 8)
+      неприкосновенен, в т.ч. осознанный возврат к 0.0.0.0 (default).
+      Ключа нет (странная конфигурация) → канон nxdomain.
+    """
+    existing = _blocking_mode_from_yaml(original_yaml)
+    if st.get("phase") == "finalized" and existing:
+        return existing
+    return AGH_BLOCKING_MODE_DEFAULT
 
 
 # ============================================================================
@@ -3326,10 +3451,14 @@ def finalize_aghome_config(web_mode: str = "", domain: str = "",
     if public_ipv6:
         info(f"AGH: IPv6 bind: {public_ipv6} — DoT/DoH/Web доступны и по v6")
 
+    # ── blocking_mode (баг 3.1): свежая установка vs переконфигурация ──
+    dns_blocking_mode = _blocking_mode_for_finalize(original, st)
+
     sections: dict = {
         "http":             build_http_section(web_mode, web_port),
         "dns":              build_dns_section(dc_port, public_ip, tls_enabled,
-                                           public_ipv6=public_ipv6),
+                                           public_ipv6=public_ipv6,
+                                           blocking_mode=dns_blocking_mode),
         "tls":              build_tls_section(tls_enabled, server_name,
                                            cert_path, key_path,
                                            doh_port=doh_port),
@@ -3387,7 +3516,8 @@ def finalize_aghome_config(web_mode: str = "", domain: str = "",
         warn("AGH: не запустилась с IPv6 в bind_hosts — "
              "пробую без IPv6 (публичный IPv4 остаётся)")
         healed = build_dns_section(dc_port, public_ip, tls_enabled,
-                                   public_ipv6="")
+                                   public_ipv6="",
+                                   blocking_mode=dns_blocking_mode)
         new_text2 = yaml_replace_sections(new_text, {"dns": healed})
         try:
             AGH_CONF.write_text(new_text2)
@@ -3409,7 +3539,8 @@ def finalize_aghome_config(web_mode: str = "", domain: str = "",
         # Self-heal #1: без public IP в bind_hosts (типовая причина падения —
         # IP изменился/недоступен)
         warn("AGH: не запустилась с полным bind_hosts — пробую loopback-only...")
-        healed = build_dns_section(dc_port, "", tls_enabled)
+        healed = build_dns_section(dc_port, "", tls_enabled,
+                                   blocking_mode=dns_blocking_mode)
         new_text2 = yaml_replace_sections(new_text, {"dns": healed})
         try:
             AGH_CONF.write_text(new_text2)
@@ -3512,6 +3643,18 @@ def finalize_aghome_config(web_mode: str = "", domain: str = "",
             warn(f"AGH: не удалось вызвать resolv-фикс: {e}")
             # Прямое снятие правил как fallback
             _remove_dns_redirect_direct()
+        # (баг 2.3) AGH владеет :53 — persist-сервис и watchdog-таймер
+        # обязаны существовать независимо от того, прошёл ли полный
+        # resolv-фикс (юнит AdGuardHome ссылается на chimera-dns-fix в
+        # Before=; без юнитов systemd пишет «Unit … could not be found»,
+        # а фикс теряется после ребута). Идемпотентно.
+        try:
+            from chimera.modules.resolv_conf_fix import _ensure_dns_fix_units
+            units = _ensure_dns_fix_units()
+            for w in units.get("warnings", []):
+                warn(f"AGH: юниты DNS-фикса: {w}")
+        except Exception as e:
+            warn(f"AGH: не удалось установить юниты DNS-фикса: {e}")
 
     # ── Временный wizard-доступ → финальные порты ─────────────────────
     # Удаляем ВСЕ временные правила: wizard_ips (список), legacy
@@ -4164,6 +4307,174 @@ def change_doh_port_interactive() -> bool:
     )
 
 
+def change_blocking_mode_interactive() -> bool:
+    """Смена режима блокировки AGH на живой установке (меню A → 8, баг 3.1).
+
+    Режим блокировки = ЧТО отвечает AGH на запрос заблокированного домена:
+      • nxdomain — «домен не существует»: клиент не строит соединение,
+        в логе Xray НЕТ [Warning] proxy/freedom «target blocked by a
+        finalrule: tcp:0.0.0.0:443, blackholing connection for 59s»
+        (шквал таких предупреждений для googleads.g.doubleclick.net,
+        app-measurement.com и пр. — это работа блокировки 0.0.0.0);
+      • zero_ip — 0.0.0.0 (дефолт AGH): соединение строится и роняется
+        freedom-outbound'ом с [Warning] blackhole 40–90 с.
+
+    Конвейер: читает текущее значение из ЖИВОГО yaml → выбор →
+    _set_blocking_mode_in_yaml (хирургически, ТОЛЬКО строка
+    blocking_mode внутри dns:) → бэкап → рестарт AGH → ожидание
+    active + :53. Финализация (пункт 5) это значение СОХРАНЯЕТ
+    (phase='finalized' → значение из yaml приоритетнее канона).
+    """
+    core = _core_module()
+    info, warn, success = core.info, core.warn, core.success
+
+    if not AGH_CONF.exists() or aghome_wizard_pending():
+        warn("AGH: конфиг не готов (мастер не завершён) — сначала пункты 1/2")
+        return False
+
+    try:
+        original = AGH_CONF.read_text(errors="replace")
+    except Exception as e:
+        warn(f"AGH: не удалось прочитать конфиг: {e}")
+        return False
+
+    current = _blocking_mode_from_yaml(original)
+    print()
+    from chimera.modules.box_renderer import _box_top, _box_row, _box_bottom
+    _box_top("🧱  Режим блокировки AdGuard Home")
+    _box_row(f"  Текущий:  {core.CYAN}{_blocking_mode_label(current)}{core.NC}")
+    _box_row()
+    _box_row(f"  {core.DIM}nxdomain — заблокированный домен = «не существует»:{core.NC}")
+    _box_row(f"  {core.DIM}клиент не строит соединение, лог Xray чистый{core.NC}")
+    _box_row(f"  {core.DIM}0.0.0.0 — дефолт AGH: соединение к 0.0.0.0:443{NC}")
+    _box_row(f"  {core.DIM}роняется freedom-outbound'ом → [Warning] blackholing{NC}")
+    _box_bottom()
+    print()
+    try:
+        ans = input("Режим: [1] NXDOMAIN (рекомендуется) / [2] 0.0.0.0 "
+                    "/ [Enter — отмена]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    target = {"1": AGH_BLOCKING_MODE_NXDOMAIN,
+              "2": AGH_BLOCKING_MODE_ZEROIP}.get(ans)
+    if not target:
+        info("AGH: смена режима блокировки отменена")
+        return False
+    if target == AGH_BLOCKING_MODE_ZEROIP:
+        # AGH хранит ZeroIP как `default`
+        target = "default"
+    if current == target:
+        info(f"AGH: режим блокировки уже {target} — изменений нет")
+        return True
+
+    new_text, changed = _set_blocking_mode_in_yaml(original, target)
+    if not changed:
+        info("AGH: режим блокировки не изменился")
+        return True
+
+    # Бэкап + запись (права как у finalize)
+    try:
+        AGH_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        bak = AGH_BACKUP_DIR / ("AdGuardHome.yaml."
+                                + datetime.now().strftime("%Y%m%d%H%M%S")
+                                + ".pre-blocking-mode.bak")
+        shutil.copy2(AGH_CONF, bak)
+        AGH_CONF.write_text(new_text)
+        subprocess.run(["chown", f"{AGH_USER}:{AGH_GROUP}", str(AGH_CONF)],
+                       capture_output=True, check=False)
+        AGH_CONF.chmod(0o640)
+    except Exception as e:
+        warn(f"AGH: не удалось записать конфиг: {e}")
+        return False
+
+    subprocess.run(["systemctl", "reset-failed", AGH_SERVICE_NAME],
+                   capture_output=True, check=False)
+    subprocess.run(["systemctl", "restart", AGH_SERVICE_NAME],
+                   capture_output=True, check=False)
+    if not _wait_service(AGH_SERVICE_NAME, 30):
+        # откат на бэкап: DNS важнее режима блокировки
+        warn("AGH: не поднялся после смены режима — откат конфига")
+        try:
+            shutil.copy2(bak, AGH_CONF)
+            subprocess.run(["chown", f"{AGH_USER}:{AGH_GROUP}", str(AGH_CONF)],
+                           capture_output=True, check=False)
+            subprocess.run(["systemctl", "restart", AGH_SERVICE_NAME],
+                           capture_output=True, check=False)
+            _wait_service(AGH_SERVICE_NAME, 20)
+        except Exception:
+            pass
+        return False
+    if not aghome_dns_ready():
+        warn("AGH: active, но :53 не слушается — проверьте journalctl")
+        return False
+
+    # state — финализация сохранит это значение (phase=finalized)
+    st = aghome_state_load()
+    aghome_state_save({**st, "blocking_mode": target})
+    success(f"AGH: режим блокировки → {target} "
+            f"({_blocking_mode_label(target)})")
+    info("AGH: финализация (пункт 5) сохранит этот выбор")
+    return True
+
+
+def pin_resolv_conf_interactive() -> bool:
+    """«Зафиксировать /etc/resolv.conf → 127.0.0.1» (меню A → R, баг 2.3b).
+
+    Точечное действие: системный DNS (glibc: curl/apt/git/ssh) идёт на
+    локальный AGH (:53 → dnscrypt). ГАРАНТИИ:
+      • AdGuardHome.yaml НЕ трогается (upstream'ы/фильтры пользователя
+        неприкосновенны) — реализовано в resolv_conf_fix.
+        fix_resolv_conf_local_only(): функция файл AGH не открывает;
+      • iptables НЕ трогается;
+      • бэкап /etc/resolv.conf.chimera.bak + black-hole guard (без
+        живого :53 фиксация отменяется);
+      • идемпотентно.
+    """
+    core = _core_module()
+    info, warn = core.info, core.warn
+    try:
+        from chimera.modules.resolv_conf_fix import (
+            fix_resolv_conf_local_only,
+            _get_resolv_conf_nameservers,
+        )
+    except Exception as e:
+        warn(f"resolv_conf_fix недоступен: {e}")
+        return False
+
+    nss = _get_resolv_conf_nameservers()
+    print()
+    from chimera.modules.box_renderer import _box_top, _box_row, _box_bottom
+    _box_top("📌  Зафиксировать /etc/resolv.conf → 127.0.0.1")
+    _box_row(f"  Сейчас:  {core.CYAN}{', '.join(nss) or '—'}{core.NC}")
+    _box_row()
+    _box_row(f"  {core.DIM}Системные запросы (curl/apt/git/ssh) пойдут на{NC}")
+    _box_row(f"  {core.DIM}127.0.0.1:53 → AdGuard Home → DNSCrypt.{NC}")
+    _box_row(f"  {core.DIM}AdGuardHome.yaml и iptables НЕ трогаются.{NC}")
+    _box_row(f"  {core.DIM}Бэкап: /etc/resolv.conf.chimera.bak{NC}")
+    _box_bottom()
+    print()
+    try:
+        ans = input("Зафиксировать /etc/resolv.conf → 127.0.0.1? [y/N]: "
+                    ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        ans = "n"
+    if ans not in ("y", "yes", "д", "да"):
+        info("AGH: фиксация resolv.conf отменена")
+        return False
+
+    result = fix_resolv_conf_local_only()
+    for a in result.get("actions", []):
+        info(f"AGH: {a}")
+    for w in result.get("warnings", []):
+        warn(f"AGH: {w}")
+    if result.get("ok"):
+        core.success("AGH: /etc/resolv.conf → 127.0.0.1 (системный DNS "
+                     "через AGH)")
+    else:
+        warn(f"AGH: фиксация не выполнена: {result.get('error')}")
+    return bool(result.get("ok"))
+
+
 def do_aghome_menu() -> None:
     """Меню AdGuard Home (Сеть → A)."""
     core = _core_module()
@@ -4210,6 +4521,16 @@ def do_aghome_menu() -> None:
                 _p = AGH_DOH_PORT
             _doh_hint = f"(текущий :{_p} — DoH + Web UI HTTPS)"
         _box_item("7", f"🔌 Сменить TLS-порт DoH{DIM}{_doh_hint}{NC}")
+        _bm_hint = ""
+        if phase == "finalized" and AGH_CONF.exists():
+            try:
+                _bm = _blocking_mode_from_yaml(AGH_CONF.read_text(errors="replace"))
+                if _bm:
+                    _bm_hint = f"(сейчас: {_bm})"
+            except Exception:
+                pass
+        _box_item("8", f"🧱 Режим блокировки{DIM}NXDOMAIN ↔ 0.0.0.0{_bm_hint}{NC}")
+        _box_item("R", f"📌 Зафиксировать /etc/resolv.conf → 127.0.0.1{DIM}(системный DNS → AGH; конфиг AGH не трогается){NC}")
         _box_sep()
         _box_item("9", f"🗑️  Удалить AdGuard Home{DIM}(откат к dnscrypt:5300){NC}")
         _box_row()
@@ -4293,6 +4614,21 @@ def do_aghome_menu() -> None:
             except Exception as e:
                 core.warn(f"AGH: ошибка смены DoH-порта: {e}")
             input(f"{core.BLUE}Нажмите Enter...{NC}")
+        elif ch == "8":
+            # режим блокировки AGH: NXDOMAIN (рекомендуется) ↔ 0.0.0.0
+            try:
+                change_blocking_mode_interactive()
+            except Exception as e:
+                core.warn(f"AGH: ошибка смены режима блокировки: {e}")
+            input(f"{core.BLUE}Нажмите Enter...{NC}")
+        elif ch == "r":
+            # точечная фиксация системного resolv.conf → 127.0.0.1 (баг 2.3):
+            # БЕЗ правки AdGuardHome.yaml (upstream'ы неприкосновенны)
+            try:
+                pin_resolv_conf_interactive()
+            except Exception as e:
+                core.warn(f"AGH: ошибка фиксации resolv.conf: {e}")
+            input(f"{core.BLUE}Нажмите Enter...{NC}")
         elif ch == "9":
             try:
                 ans = input(f"{RED}Удалить AdGuard Home полностью? [y/N]: {NC}").strip().lower()
@@ -4324,6 +4660,8 @@ __all__ = [
     "print_aghome_status",
     "do_aghome_menu",
     "change_doh_port_interactive",
+    "change_blocking_mode_interactive",
+    "pin_resolv_conf_interactive",
     "migrate_dnscrypt_off_53",
     "yaml_replace_sections",
     "AGH_CONF", "AGH_BIN", "AGH_WORK_DIR", "AGH_STATE_FILE",

@@ -2843,3 +2843,191 @@ class TestDohPortChange(unittest.TestCase):
         i_menu = src.index("def do_aghome_menu(")
         self.assertLess(i_val, i_ask)
         self.assertLess(i_change, i_menu)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  blocking_mode (баг 3.1): NXDOMAIN по умолчанию для СВЕЖИХ установок,
+#  существующие конфиги при переконфигурации НЕ перетираются.
+# ─────────────────────────────────────────────────────────────────────────────
+class TestBlockingMode(unittest.TestCase):
+    """Дефолт AGH (0.0.0.0/default) порождал шквал [Warning]
+    proxy/freedom: target blocked by a finalrule: tcp:0.0.0.0:443,
+    blackholing connection for 59s в логе Xray — для заблокированных
+    трекеров (googleads.g.doubleclick.net, app-measurement.com).
+    Канон Chimera для свежей установки — blocking_mode: nxdomain."""
+
+    def setUp(self):
+        from chimera.modules import aghome_setup
+        self.mod = aghome_setup
+
+    def test_fresh_dns_section_has_nxdomain(self):
+        """СВЕЖАЯ установка: секция dns содержит blocking_mode: nxdomain."""
+        s = self.mod.build_dns_section(dc_port=5300, public_ip="",
+                                       tls_enabled=False)
+        self.assertIn("blocking_mode: nxdomain", s)
+        # ровно один раз (дубли ключей = crash-loop AGH)
+        self.assertEqual(s.count("blocking_mode:"), 1)
+
+    def test_blocking_mode_param_passthrough(self):
+        """Переконфигурация: значение передаётся в шаблон как есть."""
+        s = self.mod.build_dns_section(dc_port=5300, public_ip="",
+                                       tls_enabled=False,
+                                       blocking_mode="refused")
+        self.assertIn("blocking_mode: refused", s)
+        self.assertNotIn("blocking_mode: nxdomain", s)
+
+    def test_read_blocking_mode_from_yaml(self):
+        text = ("dns:\n  port: 53\n  blocking_mode: zero_ip\n"
+                "users:\n  - name: admin\n")
+        self.assertEqual(self.mod._blocking_mode_from_yaml(text), "zero_ip")
+
+    def test_read_blocking_mode_none_when_absent(self):
+        text = "dns:\n  port: 53\nusers:\n  - name: admin\n"
+        self.assertIsNone(self.mod._blocking_mode_from_yaml(text))
+
+    def test_read_blocking_mode_ignores_outside_dns(self):
+        """blocking_mode вне секции dns: не читается (страховка)."""
+        text = ("dns:\n  port: 53\n"
+                "users:\n  - name: admin\n    blocking_mode: nxdomain\n")
+        self.assertIsNone(self.mod._blocking_mode_from_yaml(text))
+
+    def test_set_blocking_mode_replaces(self):
+        text = ("dns:\n  port: 53\n  blocking_mode: default\n"
+                "users:\n  - name: admin\n")
+        out, changed = self.mod._set_blocking_mode_in_yaml(text, "nxdomain")
+        self.assertTrue(changed)
+        self.assertIn("blocking_mode: nxdomain", out)
+        self.assertNotIn("blocking_mode: default", out)
+        # остальной yaml не тронут
+        self.assertIn("- name: admin", out)
+        self.assertIn("port: 53", out)
+
+    def test_set_blocking_mode_idempotent(self):
+        text = "dns:\n  blocking_mode: nxdomain\nusers: []\n"
+        out, changed = self.mod._set_blocking_mode_in_yaml(text, "nxdomain")
+        self.assertFalse(changed)
+        self.assertEqual(out, text)
+
+    def test_set_blocking_mode_inserts_when_missing(self):
+        text = "dns:\n  port: 53\n  ratelimit: 0\nusers: []\n"
+        out, changed = self.mod._set_blocking_mode_in_yaml(text, "nxdomain")
+        self.assertTrue(changed)
+        self.assertIn("blocking_mode: nxdomain", out)
+        # вставка ВНУТРИ dns:, не в чужую секцию
+        dns_part = out.split("users:")[0]
+        self.assertIn("blocking_mode: nxdomain", dns_part)
+        self.assertIn("ratelimit: 0", out)
+
+    def test_blocking_mode_label(self):
+        self.assertIn("NXDOMAIN", self.mod._blocking_mode_label("nxdomain"))
+        self.assertIn("0.0.0.0", self.mod._blocking_mode_label("default"))
+        self.assertIn("0.0.0.0", self.mod._blocking_mode_label("zero_ip"))
+
+    def test_finalize_decision_fresh_install(self):
+        """phase='wizard' (первая финализация) → канон nxdomain, даже если
+        мастер-конфиг AGH содержит свой заводской default."""
+        wizard_yaml = "dns:\n  blocking_mode: default\nusers:\n  - name: a\n"
+        self.assertEqual(
+            self.mod._blocking_mode_for_finalize(wizard_yaml, {"phase": "wizard"}),
+            "nxdomain")
+
+    def test_finalize_decision_reconfigure_preserves(self):
+        """phase='finalized' (переконфигурация живой установки) → значение
+        из yaml сохраняется (выбор пользователя из Web UI / меню 8)."""
+        live_yaml = "dns:\n  blocking_mode: zero_ip\nusers:\n  - name: a\n"
+        self.assertEqual(
+            self.mod._blocking_mode_for_finalize(live_yaml, {"phase": "finalized"}),
+            "zero_ip")
+        # осознанный возврат к nxdomain тоже сохраняется
+        live_nx = "dns:\n  blocking_mode: nxdomain\nusers:\n  - name: a\n"
+        self.assertEqual(
+            self.mod._blocking_mode_for_finalize(live_nx, {"phase": "finalized"}),
+            "nxdomain")
+
+    def test_finalize_decision_reconfigure_no_key(self):
+        """phase='finalized', но ключа нет (легаси-конфиг без ключа) → канон."""
+        live_yaml = "dns:\n  port: 53\nusers:\n  - name: a\n"
+        self.assertEqual(
+            self.mod._blocking_mode_for_finalize(live_yaml, {"phase": "finalized"}),
+            "nxdomain")
+
+
+class TestBlockingModeWiring(unittest.TestCase):
+    """Интеграционные проверки: меню 8/R подключены, экспортированы,
+    финализация использует решение _blocking_mode_for_finalize."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        import importlib
+        import chimera.modules.aghome_setup as ags
+        importlib.reload(ags)
+        self.mod = ags
+
+    def test_menu_items_8_and_r_wired(self):
+        import inspect
+        src = inspect.getsource(self.mod.do_aghome_menu)
+        self.assertIn('_box_item("8"', src)
+        self.assertIn("change_blocking_mode_interactive()", src)
+        self.assertIn('_box_item("R"', src)
+        self.assertIn("pin_resolv_conf_interactive()", src)
+        # подсказка пункта 8 показывает текущий режим из живого yaml
+        self.assertIn("_blocking_mode_from_yaml", src)
+
+    def test_finalize_uses_blocking_mode_decision(self):
+        import inspect
+        src = inspect.getsource(self.mod.finalize_aghome_config)
+        self.assertIn("_blocking_mode_for_finalize(", src)
+        self.assertIn("blocking_mode=dns_blocking_mode", src)
+
+    def test_blocking_mode_change_pipeline(self):
+        """Конвейер смены: чтение yaml → хирургическая правка → бэкап →
+        рестарт → откат при провале; экспорт в __all__."""
+        import inspect
+        src = inspect.getsource(self.mod.change_blocking_mode_interactive)
+        self.assertIn("_blocking_mode_from_yaml(", src)
+        self.assertIn("_set_blocking_mode_in_yaml(", src)
+        self.assertIn("pre-blocking-mode.bak", src)
+        self.assertIn("AGH_BLOCKING_MODE_NXDOMAIN", src)
+        self.assertIn("AGH_BLOCKING_MODE_ZEROIP", src)
+        self.assertIn("aghome_wizard_pending", src)
+        self.assertIn("change_blocking_mode_interactive", self.mod.__all__)
+
+    def test_pin_resolv_conf_pipeline(self):
+        """«Зафиксировать resolv.conf» — вызов ТОЧЕЧНОЙ функции
+        fix_resolv_conf_local_only (не трогает AdGuardHome.yaml)."""
+        import inspect
+        src = inspect.getsource(self.mod.pin_resolv_conf_interactive)
+        self.assertIn("fix_resolv_conf_local_only", src)
+        # полный fix (который мог бы править стек) НЕ вызывается
+        self.assertNotIn("fix_resolv_conf_to_localhost", src)
+        self.assertIn("pin_resolv_conf_interactive", self.mod.__all__)
+
+    def test_agh_unit_references_dns_fix_service(self):
+        """Юнит AGH ссылается на chimera-dns-fix.service (Before=) — имя
+        обязано совпадать с константой resolv_conf_fix (баг 2.3: без
+        юнита systemd сыплет «Unit ... could not be found»)."""
+        written = {}
+
+        class _FakePath(str):
+            def __getattr__(self, name):
+                return self
+            def mkdir(self, *a, **kw):
+                pass
+
+        with patch.object(self.mod, "AGH_SERVICE_UNIT", _FakePath()), \
+             patch.object(self.mod, "subprocess"):
+            def write_text(self, content, *a, **kw):
+                written["unit"] = content
+            _FakePath.write_text = write_text
+            _FakePath.parent = _FakePath()
+            ok = self.mod._write_aghome_unit()
+        self.assertTrue(ok)
+        from chimera.modules.resolv_conf_fix import _PERSIST_SVC_NAME
+        self.assertIn(_PERSIST_SVC_NAME, written.get("unit", ""))
+
+    def test_ensure_dns_fix_units_called_on_finalize(self):
+        """Финализация ставит юниты DNS-фикса даже если полный resolv-фикс
+        провалился (единая точка _ensure_dns_fix_units)."""
+        import inspect
+        src = inspect.getsource(self.mod.finalize_aghome_config)
+        self.assertIn("_ensure_dns_fix_units", src)

@@ -61,10 +61,15 @@ AGH (владелец :53 после финализации) умер через
 watchdog вместе с persist-сервисом (иначе борется с откатом).
 
 Публичное API:
-  do_fix_resolv_conf_interactive() — TUI-экран
+  do_fix_resolv_conf_interactive() — TUI-экран (+ self-heal юнитов)
   fix_resolv_conf_to_localhost()   — программный fix (+ watchdog)
+  fix_resolv_conf_local_only()     — ТОЧЕЧНО: только resolv.conf → 127.0.0.1
+                                     (без AGH-yaml/iptables/nsswitch; меню AGH)
   rollback_resolv_conf()           — программный rollback (− watchdog)
   diagnose_resolv_conf()           — диагностика
+  _ensure_dns_fix_units()          — идемпотентная установка юнитов
+                                     (persist + watchdog; единая точка,
+                                     закрывает баг 2.3 «Unit not found»)
 ───────────────────────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
@@ -106,6 +111,15 @@ _STUB_RESOLV_CONF     = Path("/run/systemd/resolve/stub-resolv.conf")
 # трафик у AGH). См. chimera/modules/aghome_setup.py.
 _AGH_SERVICE          = "AdGuardHome.service"
 _AGH_CONF             = Path("/opt/AdGuardHome/AdGuardHome.yaml")
+
+# Ядро Chimera хранит режим установки ("A" — обычный сервер / "B" — каскад)
+# в /var/lib/xray-installer/state.json (см. _core.py: STATE_FILE,
+# "install_mode"). Формулировки про «внешний DNS» в диагностике зависят от
+# режима: в Режиме A клиентский VPN-трафик резолвится конфигом Xray
+# (127.0.0.1:53 → AGH → DNSCrypt) независимо от /etc/resolv.conf, поэтому
+# внешний системный резолвер — не утечка клиентского трафика; в Режиме B
+# (entry-нода) формулировка утечки остаётся строгой (баг 2.3).
+_CORE_STATE_FILE      = Path("/var/lib/xray-installer/state.json")
 
 # Persist-сервис — Python-скрипт (не bash), перезаписывает resolv.conf +
 # nsswitch.conf после ребута если cloud-init их регенерировал.
@@ -194,6 +208,27 @@ def _core_module():
 # =============================================================================
 #  ДИАГНОСТИКА
 # =============================================================================
+def _install_mode() -> str:
+    """Режим установки из state.json ядра: 'A' (обычный сервер) или 'B' (каскад).
+
+    Читается ровно так же, как в других модулях (user_fp_manager.py,
+    speed_test.py, subscription_multinode.py): /var/lib/xray-installer/
+    state.json → поле install_mode. Любая ошибка (файла нет, битый JSON,
+    нет поля) → 'A' — дефолт ядра (INSTALL_MODE: str = "A" в _core.py).
+
+    Используется ТОЛЬКО для формулировок диагностики — решения о фиксе
+    diagnose_resolv_conf() принимает независимо от режима.
+    """
+    try:
+        if _CORE_STATE_FILE.exists():
+            data = json.loads(_CORE_STATE_FILE.read_text())
+            if isinstance(data, dict) and data.get("install_mode") == "B":
+                return "B"
+    except Exception:
+        pass
+    return "A"
+
+
 def _is_dnscrypt_service_active() -> bool:
     r = _run(["systemctl", "is-active", _DNSCRYPT_SERVICE],
              capture=True, check=False)
@@ -1050,6 +1085,78 @@ def _disable_persist_service() -> tuple:
 
 
 # =============================================================================
+#  ИДЕМПОТЕНТНАЯ УСТАНОВКА ЮНИТОВ (self-heal) — баг 2.3
+# =============================================================================
+def _dns_fix_units_present() -> bool:
+    """Оба юнита DNS-фикса существуют на диске (persist + watchdog-timer).
+
+    Проверка по ФАЙЛАМ (а не systemctl): юнит мог быть записан, но не
+    активирован — это отдельная проблема, а вот отсутствие файла = «Unit
+    … could not be found» в journal (на него ссылается Before= в юните
+    AdGuardHome) и гарантированная потеря фикса после ребута.
+    """
+    return _PERSIST_SVC_PATH.exists() and _WATCHDOG_TIMER_PATH.exists()
+
+
+def _ensure_dns_fix_units() -> Dict[str, Any]:
+    """Идемпотентно устанавливает/обновляет ВСЕ юниты DNS-фикса.
+
+    Баг 2.3 (живой сервер, Режим A): chimera-dns-fix.service и
+    chimera-dns-watchdog.timer ОТСУТСТВОВАЛИ, хотя модуль их создаёт —
+    юниты писались только ГЛУБОКО ВНУТРИ fix_resolv_conf_to_localhost()
+    (шаги 10/10.5), до которого путь не доходит, если:
+      • DNS Leak Test не видит «утечки» (зарубежный VPS: резолверы не в
+        РФ) — авто-фикс не предлагается, юниты не создаются;
+      • diagnose_resolv_conf() вернул fix_needed=False (DNSCrypt не
+        активен/не слушает) — фикс недоступен вовсе;
+      • pre-flight фикса провалился — ранний return ДО записи юнитов.
+    При этом юнит AdGuardHome ссылается на chimera-dns-fix.service в
+    Before= → systemd сыплет «Unit … could not be found» в journal.
+
+    Функция — единая точка установки юнитов (вызывается и из фикса, и
+    из self-heal интерактивного экрана, и из финализации AGH):
+
+      1. persist-скрипт + chimera-dns-fix.service (перезапись — файлы
+         генерируемые, свежая версия шаблона всегда правильнее);
+      2. watchdog: скрипт + .service + .timer (аналогично);
+      3. systemctl daemon-reload;
+      4. enable+start persist-сервиса, enable --now таймера.
+
+    Возвращает {"ok": bool, "actions": [..], "warnings": [..]}: ok=True
+    если ОБА юнита стоят (файлы есть + активация не провалилась).
+    """
+    actions: List[str] = []
+    warnings: List[str] = []
+
+    # ── 1. persist-сервис ────────────────────────────────────────────────
+    _script, _svc, perr = _write_persist_script_and_service()
+    if perr:
+        warnings.append(f"persist-сервис не создан: {perr}")
+    else:
+        ok_p, perr2 = _enable_persist_service()
+        if ok_p:
+            actions.append(f"persist-сервис установлен и активирован: "
+                           f"{_PERSIST_SVC_NAME}")
+        else:
+            warnings.append(f"persist-сервис создан, но не активирован: "
+                            f"{perr2}")
+
+    # ── 2. watchdog (скрипт + service + timer) ───────────────────────────
+    try:
+        wok, werr = _ensure_dns_watchdog()
+    except Exception as e:
+        wok, werr = False, str(e)
+    if wok:
+        actions.append(f"watchdog установлен и активирован: "
+                       f"{_WATCHDOG_TIMER_NAME}")
+    else:
+        warnings.append(f"watchdog не установлен: {werr}")
+
+    ok = (not warnings) and _dns_fix_units_present()
+    return {"ok": ok, "actions": actions, "warnings": warnings}
+
+
+# =============================================================================
 #  FIX — программная функция (БЕЗ networkctl, БЕЗ .network файлов)
 # =============================================================================
 def fix_resolv_conf_to_localhost(dry_run: bool = False,
@@ -1291,29 +1398,19 @@ def fix_resolv_conf_to_localhost(dry_run: bool = False,
     except Exception:
         pass
 
-    # ── 10. PERSIST — Python-скрипт + systemd-сервис ────────────────────────
-    script_path, svc_path, perr = _write_persist_script_and_service()
-    if perr:
-        warnings.append(f"persist-сервис не создан: {perr}")
-    elif script_path and svc_path:
-        ok_p, perr2 = _enable_persist_service()
-        if ok_p:
-            actions.append(f"создан и активирован persist-сервис: {_PERSIST_SVC_NAME}")
-        else:
-            warnings.append(f"persist-сервис создан, но не активирован: {perr2}")
-
-    # ── 10.5 WATCHDOG — DNS не должен умирать НАДОЛГО ─────────────────
+    # ── 10 + 10.5 PERSIST + WATCHDOG — единая точка установки юнитов ─────
+    # (баг 2.3): юниты chimera-dns-fix.service / chimera-dns-watchdog.timer
+    # ставятся идемпотентно через _ensure_dns_fix_units() — тот же путь
+    # используется self-heal'ом интерактивного экрана и финализацией AGH.
     # AGH умер через час после финализации (креш/OOM) → :53 без слушателя,
     # redirect уже снят → системный DNS мёртв. Watchdog каждую минуту
     # пробует 127.0.0.1:53 и сам чинит (рестарт AGH → dnscrypt-redirect).
     try:
-        wok, werr = _ensure_dns_watchdog()
+        units = _ensure_dns_fix_units()
     except Exception as e:
-        wok, werr = False, str(e)
-    if wok:
-        actions.append(f"watchdog активен: {_WATCHDOG_TIMER_NAME} (probe каждую минуту)")
-    else:
-        warnings.append(f"watchdog не установлен: {werr}")
+        units = {"ok": False, "actions": [], "warnings": [str(e)]}
+    actions.extend(units.get("actions", []))
+    warnings.extend(units.get("warnings", []))
 
     # ── Сохранить state ─────────────────────────────────────────────────────
     _state_save({
@@ -1461,6 +1558,118 @@ def rollback_resolv_conf() -> Dict[str, Any]:
     _ok("DNS откачен к прежнему состоянию")
     return {"ok": True, "method": "static_resolv_conf", "actions": actions,
             "warnings": warnings, "error": None}
+
+
+# =============================================================================
+#  ТОЧЕЧНЫЙ ФИКС — только /etc/resolv.conf → 127.0.0.1 (баг 2.3b)
+# =============================================================================
+def fix_resolv_conf_local_only() -> Dict[str, Any]:
+    """Зафиксировать /etc/resolv.conf → nameserver 127.0.0.1. ТОЧЕЧНО.
+
+    Отличие от fix_resolv_conf_to_localhost(): меняет ТОЛЬКО
+    /etc/resolv.conf (+ бэкап). НЕ трогает:
+      • AdGuardHome.yaml (upstream'ы пользователя неприкосновенны —
+        включая fallback_dns/bootstrap/ratelimit; функция вообще не
+        открывает файл _AGH_CONF);
+      • iptables (redirect 53→5300 не ставится и не снимается);
+      • /etc/nsswitch.conf, drop-in systemd-resolved, resolvectl.
+
+    Порядок:
+      1. Идемпотентность: resolv.conf уже указывает ТОЛЬКО на
+         127.0.0.1 → успех без изменений.
+      2. Black-hole guard: кто-то обязан обслуживать 127.0.0.1:53 —
+         AdGuard Home (владелец :53) ИЛИ dnscrypt на :53 ИЛИ активный
+         redirect 53→порт dnscrypt. Никого нет → ОТКАЗ (иначе после
+         записи DNS умрёт: git/apt/ssh перестанут резолвить).
+      3. Бэкап /etc/resolv.conf → /etc/resolv.conf.chimera.bak (по
+         конвенции модуля: существующий бэкап НЕ перезаписывается —
+         rollback всегда возвращает к ДО-Chimera состоянию).
+      4. Запись канонического resolv.conf.
+
+    Возвращает {"ok", "actions", "warnings", "error"}.
+    """
+    actions: List[str] = []
+    warnings: List[str] = []
+
+    nss = _get_resolv_conf_nameservers()
+
+    # ── 1. Идемпотентность ─────────────────────────────────────────────────
+    if nss and all(ip == _LOCAL_DNS for ip in nss):
+        _ok(f"/etc/resolv.conf уже зафиксирован → {_LOCAL_DNS}")
+        return {"ok": True, "actions": [f"уже зафиксирован: nameserver "
+                                        f"{_LOCAL_DNS} (без изменений)"],
+                "warnings": [], "error": None}
+
+    # ── 2. Black-hole guard ────────────────────────────────────────────────
+    # Кто обслуживает 127.0.0.1:53?
+    listener = None
+    if _is_aghome_serving_53():
+        listener = "AdGuard Home"
+    else:
+        listen = _get_dnscrypt_listen_addr_port()
+        if listen and listen[1] == _DNS_PORT and _is_dnscrypt_listening(*listen):
+            listener = "DNSCrypt (:53)"
+        elif listen and _is_dns_redirect_active(listen[1]):
+            listener = f"redirect 53→{listen[1]} (DNSCrypt)"
+    if not listener:
+        err = ("никто не обслуживает 127.0.0.1:53 (AdGuard Home не активен, "
+               "dnscrypt не слушает :53, redirect отсутствует) — фиксация "
+               "создаст black-hole; сначала запустите DNS-стек "
+               "(AdGuard Home / DNSCrypt)")
+        _err(err)
+        return {"ok": False, "actions": actions, "warnings": warnings,
+                "error": err}
+
+    # ── 3. Бэкап (конвенция модуля: существующий не трогаем) ───────────────
+    if not _BACKUP_RESOLV.exists() and _RESOLV_CONF.exists():
+        try:
+            shutil.copy2(str(_RESOLV_CONF), str(_BACKUP_RESOLV))
+            actions.append(f"бэкап: {_RESOLV_CONF} → {_BACKUP_RESOLV}")
+        except Exception as e:
+            warnings.append(f"не удалось создать бэкап resolv.conf: {e}")
+    elif _BACKUP_RESOLV.exists():
+        actions.append(f"бэкап resolv.conf уже существует: {_BACKUP_RESOLV}")
+
+    # ── 4. Запись resolv.conf → 127.0.0.1 ──────────────────────────────────
+    try:
+        if _RESOLV_CONF.is_symlink():
+            _RESOLV_CONF.unlink()
+            actions.append("удалён симлинк /etc/resolv.conf")
+        new_resolv = (
+            "# Chimera Project — фиксация системного DNS на локальном резолвере\n"
+            "# (действие «Зафиксировать /etc/resolv.conf» меню AdGuard Home).\n"
+            "# Серверный DNS: glibc/curl/apt/ssh → 127.0.0.1:53 → "
+            f"{listener}.\n"
+            "# Восстановление: cp /etc/resolv.conf.chimera.bak /etc/resolv.conf\n"
+            f"nameserver {_LOCAL_DNS}\n"
+            "options timeout:1 attempts:1\n"
+        )
+        _RESOLV_CONF.write_text(new_resolv)
+        actions.append(f"записан /etc/resolv.conf → nameserver {_LOCAL_DNS} "
+                       f"(обслуживает: {listener})")
+    except PermissionError:
+        err = "нет прав на запись /etc/resolv.conf (нужен root)"
+        _err(err)
+        return {"ok": False, "actions": actions, "warnings": warnings,
+                "error": err}
+    except Exception as e:
+        err = f"не удалось записать resolv.conf: {e}"
+        _err(err)
+        return {"ok": False, "actions": actions, "warnings": warnings,
+                "error": err}
+
+    # ── 5. State (НЕ фиксируем полный фикс — меняли только resolv.conf) ────
+    try:
+        st = _state_load()
+        st["resolv_conf_pinned"] = True
+        st["resolv_conf_pinned_at"] = datetime.now().isoformat()
+        _state_save(st)
+    except Exception:
+        pass
+
+    _ok(f"/etc/resolv.conf зафиксирован → {_LOCAL_DNS} (обслуживает: {listener})")
+    return {"ok": True, "actions": actions, "warnings": warnings,
+            "error": None}
 
 
 # =============================================================================
@@ -1714,7 +1923,23 @@ def _print_diagnosis(diag: Dict[str, Any]) -> None:
                 elif ip == _LOCAL_DNS:
                     _box_row(f"    nameserver {GREEN}{ip}{NC} {GREEN}← DNSCrypt ✓{NC}")
                 else:
-                    _box_row(f"    nameserver {RED}{ip}{NC} {RED}← внешний DNS{NC}")
+                    # (баг 2.3) Формулировка зависит от режима установки:
+                    # Режим B (entry-нода) — системные DNS обязаны идти через
+                    # туннель, внешний резолвер = утечка;
+                    # Режим A + живой AGH на :53 — клиентский VPN-трафик
+                    # резолвится конфигом Xray (127.0.0.1:53 → AGH →
+                    # DNSCrypt), внешний резолвер касается только
+                    # серверных процессов (apt/curl/git).
+                    if _install_mode() == "B":
+                        _box_row(f"    nameserver {RED}{ip}{NC} {RED}← внешний DNS — "
+                                 f"утечка (запросы минуют Xray tunnel){NC}")
+                    elif diag.get("aghome_serving_53"):
+                        _box_row(f"    nameserver {YELLOW}{ip}{NC} {YELLOW}← внешний DNS "
+                                 f"(только системные запросы;{NC}")
+                        _box_row(f"    {YELLOW}клиентский VPN-трафик идёт через "
+                                 f"127.0.0.1:53 → AGH → DNSCrypt){NC}")
+                    else:
+                        _box_row(f"    nameserver {RED}{ip}{NC} {RED}← внешний DNS{NC}")
         else:
             _box_row(f"    {DIM}nameserver — не задан{NC}")
         if diag["resolv_conf_on_localhost"]:
@@ -1776,7 +2001,28 @@ def _print_diagnosis(diag: Dict[str, Any]) -> None:
     _box_sep()
 
     # Итог
-    if diag["fix_needed"]:
+    # (баг 2.3) Режим A + живой AGH: внешний системный резолвер — НЕ
+    # утечка клиентского трафика (VPN-клиенты резолвятся через конфиг
+    # Xray → 127.0.0.1:53 → AGH → DNSCrypt). Условие = единственная
+    # причина — «внешние NS» (без stub/nsswitch/redirect-причин).
+    _mode_a_soft = (
+        _install_mode() == "A"
+        and diag.get("aghome_serving_53")
+        and bool(diag.get("resolv_conf_nameservers"))
+        and not diag.get("resolv_conf_on_localhost")
+        and not diag.get("resolv_conf_on_stub")
+        and not diag.get("nsswitch_has_resolve")
+    )
+    if diag["fix_needed"] and _mode_a_soft:
+        _box_row(f"  {YELLOW}⚠ Системный DNS идёт напрямую (внешние NS){NC}")
+        _box_row(f"    {YELLOW}• Режим A: клиентский VPN-трафик резолвится через{NC}")
+        _box_row(f"    {YELLOW}  127.0.0.1:53 → AdGuard Home → DNSCrypt — это НЕ утечка{NC}")
+        _box_row(f"    {YELLOW}• напрямую идут только запросы сервера (apt/curl/git){NC}")
+        _box_sep()
+        _box_row(f"  {GREEN}✓ Можно исправить автоматически — системные запросы{NC}")
+        _box_row(f"  {GREEN}  тоже пойдут через локальный DNS (AGH: фильтры+кеш){NC}")
+        _box_row(f"    Метод:  {CYAN}static /etc/resolv.conf + nsswitch.conf{NC}")
+    elif diag["fix_needed"]:
         _box_row(f"  {RED}⚠ УТЕЧКА DNS ОБНАРУЖЕНА{NC}")
         for reason in diag["leak_reasons"]:
             _box_row(f"    {RED}• {reason}{NC}")
@@ -1801,7 +2047,12 @@ def _print_fix_state_badge(state: dict) -> None:
     _box_row(f"  {GREEN}✓ Фикс применён:{NC} {CYAN}{method}{NC}  "
              f"{DIM}({applied_short}){NC}")
     _box_row(f"  {DIM}DNS → 127.0.0.1 (DNSCrypt-proxy){NC}")
-    if state.get("persist_service"):
+    if not _dns_fix_units_present():
+        # (баг 2.3) живая проверка ФАЙЛОВ юнитов, а не только state —
+        # state мог «запомнить» persist_service=True, а юниты — исчезнуть.
+        _box_row(f"  {YELLOW}⚠ юниты {_PERSIST_SVC_NAME} / {_WATCHDOG_TIMER_NAME} "
+                 f"не найдены — переустанавливаю (self-heal){NC}")
+    elif state.get("persist_service"):
         _box_row(f"  {DIM}Persist: {_PERSIST_SVC_NAME} активен (переживёт ребут){NC}")
     else:
         _box_row(f"  {YELLOW}⚠ persist-сервис не активен — после ребута фикс может сброситься{NC}")
@@ -1958,11 +2209,40 @@ def _screen_rollback() -> None:
     input(f"{BLUE}Нажмите Enter для возврата в меню...{NC}")
 
 
+def _screen_units_self_heal() -> Optional[str]:
+    """Self-heal юнитов фикса (баг 2.3). Возвращает строку-итог или None.
+
+    Вызывается из цикла do_fix_resolv_conf_interactive(): если фикс
+    фактически применён (state.fixed или resolv.conf → 127.0.0.1), а
+    юниты chimera-dns-fix.service / chimera-dns-watchdog.timer на диске
+    отсутствуют (ранняя установка до появления фикса, ручное удаление,
+    обрыв установки) — переустанавливает их ИДЕМПОТЕНТНО, не требуя от
+    пользователя ручного re-apply. Молчит (None), когда юниты на месте.
+    """
+    try:
+        if _dns_fix_units_present():
+            return None
+        result = _ensure_dns_fix_units()
+        if result["ok"]:
+            _ok(f"self-heal: юниты {_PERSIST_SVC_NAME} + "
+                f"{_WATCHDOG_TIMER_NAME} переустановлены")
+            return (f"self-heal: юниты {_PERSIST_SVC_NAME} + "
+                    f"{_WATCHDOG_TIMER_NAME} переустановлены (были утрачены)")
+        return ("self-heal юнитов не удался: "
+                + "; ".join(result.get("warnings", []) or ["неизвестно"]))
+    except Exception as e:
+        return f"self-heal юнитов не удался: {e}"
+
+
 def do_fix_resolv_conf_interactive() -> None:
     """Интерактивный TUI-экран управления /etc/resolv.conf.
 
     Зацикленный: после каждого действия экран перерисовывается.
     Меню: [F] Fix / [U] Re-apply / [R] Rollback / [D] Diagnose / [Q] Exit.
+
+    Каждый проход цикла делает self-heal юнитов (баг 2.3): фикс
+    применён, а chimera-dns-fix.service / chimera-dns-watchdog.timer
+    отсутствуют → юниты переустанавливаются идемпотентно.
     """
     while True:
         os.system("clear")
@@ -1971,6 +2251,11 @@ def do_fix_resolv_conf_interactive() -> None:
         diag = diagnose_resolv_conf()
         state = _state_load()
         already_fixed = state.get("fixed", False)
+
+        # ── Self-heal юнитов (баг 2.3) ─────────────────────────────────────
+        units_note: Optional[str] = None
+        if already_fixed or diag["resolv_conf_on_localhost"]:
+            units_note = _screen_units_self_heal()
 
         # Нужен ли re-apply? Если фикс применён, но resolv.conf не на localhost
         # или nsswitch всё ещё имеет resolve.
@@ -1992,6 +2277,12 @@ def do_fix_resolv_conf_interactive() -> None:
         if already_fixed:
             _box_sep()
             _print_fix_state_badge(state)
+        if units_note:
+            _box_sep()
+            if units_note.startswith("self-heal юнитов не удался"):
+                _box_row(f"  {YELLOW}⚠ {units_note}{NC}")
+            else:
+                _box_row(f"  {GREEN}✓ {units_note}{NC}")
         _box_bottom()
 
         print()
@@ -2038,6 +2329,7 @@ def do_fix_resolv_conf_interactive() -> None:
 __all__ = [
     "diagnose_resolv_conf",
     "fix_resolv_conf_to_localhost",
+    "fix_resolv_conf_local_only",
     "rollback_resolv_conf",
     "do_fix_resolv_conf_interactive",
 ]

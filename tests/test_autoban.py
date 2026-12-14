@@ -839,7 +839,17 @@ class TestFwUnbanBatch(unittest.TestCase):
              patch.object(core, "_run", self._runner()):
             n = autoban._fw_unban_batch(["1.2.3.4", "5.6.7.8"])
         self.assertEqual(n, 3)
-        self.assertEqual(len(self._calls), 3)
+        # 5 вызовов: ufw status + reload + iptables -S (файловый батч) +
+        # ipset del × 2 — чистка зеркала xray_autoban для обоих IP (bug 1.1)
+        self.assertEqual(len(self._calls), 5)
+        self.assertEqual(self._calls[0][:2], ["ufw", "status"])
+        self.assertEqual(self._calls[1][:2], ["ufw", "reload"])
+        self.assertEqual(self._calls[2], ["iptables", "-S", "ufw-user-input"])
+        ipset_dels = [c for c in self._calls
+                      if c[:3] == ["ipset", "del", "xray_autoban"]]
+        self.assertEqual(len(ipset_dels), 2)
+        self.assertTrue(any("1.2.3.4" in c for c in ipset_dels))
+        self.assertTrue(any("5.6.7.8" in c for c in ipset_dels))
 
     def test_single_ip_uses_cli(self):
         import sys as _sys
@@ -850,9 +860,11 @@ class TestFwUnbanBatch(unittest.TestCase):
              patch.object(core, "_run", self._runner()):
             n = autoban._fw_unban_batch(["9.9.9.9"])
         self.assertEqual(n, 1)
-        # одиночный IP — CLI delete, файл не трогаем
+        # одиночный IP — CLI delete, файл не трогаем; bug 1.1: разбан
+        # чистит и зеркало xray_autoban (иначе бан жил бы на PK-портах)
         self.assertEqual(self._calls,
-                         [["ufw", "delete", "deny", "from", "9.9.9.9", "to", "any"]])
+                         [["ufw", "delete", "deny", "from", "9.9.9.9", "to", "any"],
+                          ["ipset", "del", "xray_autoban", "9.9.9.9"]])
 
     def test_no_ufw_uses_iptables_per_ip(self):
         import sys as _sys
@@ -863,8 +875,15 @@ class TestFwUnbanBatch(unittest.TestCase):
              patch.object(core, "_run", self._runner()):
             n = autoban._fw_unban_batch(["1.2.3.4", "9.9.9.9"])
         self.assertEqual(n, 2)
-        for c in self._calls:
-            self.assertEqual(c[0], "iptables")
+        # каждый IP: iptables -D (снятие правила) + ipset del xray_autoban
+        # (чистка зеркала — bug 1.1: иначе бан жил бы на PK-портах)
+        ipt_calls = [c for c in self._calls if c[0] == "iptables"]
+        self.assertEqual(len(ipt_calls), 2)
+        for c in ipt_calls:
+            self.assertEqual(c[1:3], ["-D", "INPUT"])
+        ipset_dels = [c for c in self._calls
+                      if c[:3] == ["ipset", "del", "xray_autoban"]]
+        self.assertEqual(len(ipset_dels), 2)
 
     def test_cli_fallback_when_file_missing(self):
         import sys as _sys

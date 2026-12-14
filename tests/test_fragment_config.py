@@ -759,5 +759,400 @@ class TestClientFragmentSettings(unittest.TestCase):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+class TestResolveGenerationUuid(unittest.TestCase):
+    """resolve_generation_uuid — валидация UUID из state.json (баг 1.2).
+
+    Сценарий бага: после установки state.json['uuid'] указывает на
+    дефолтного пользователя; админ создаёт реальных пользователей и
+    удаляет дефолтного — генераторы продолжали писать конфиги с мёртвым
+    UUID («invalid request user id» у клиентов).
+    """
+
+    UUID_DEAD = "deadbeef-0000-0000-0000-000000000000"
+    UUID_A    = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_B    = "bbbbbbbb-0000-0000-0000-000000000002"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._state     = self._tmpdir / "state.json"
+        self._frag_dir  = self._tmpdir / "fragment"
+        self._xray_cfg  = self._tmpdir / "config.json"
+        self._users     = self._tmpdir / "users.json"
+        self._frag_dir.mkdir()
+        # Живой config.json: два клиента (в разных inbounds)
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [
+                {"tag": "vless-in", "protocol": "vless",
+                 "settings": {"clients": [
+                     {"id": self.UUID_A, "email": "alice@example.com"},
+                     {"id": self.UUID_B, "email": "bob@example.com"},
+                 ]}},
+            ],
+        }))
+        self._users.write_text(json.dumps([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+            {"uuid": self.UUID_B, "email": "bob@example.com", "name": "bob"},
+        ]))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patches(self):
+        return (
+            patch("chimera.modules.fragment_config._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._FRAGMENT_DIR", self._frag_dir),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                  (self._xray_cfg,)),
+            patch("chimera.modules.fragment_config._USERS_FILE", self._users),
+        )
+
+    def _run(self, state, interactive=False, input_side=None):
+        from chimera.modules import fragment_config
+        patches = list(self._patches())
+        patches.append(patch("chimera.modules.fragment_config._is_interactive",
+                             return_value=interactive))
+        if input_side is not None:
+            patches.append(patch("builtins.input", side_effect=input_side))
+        with patches[0], patches[1], patches[2], patches[3]:
+            with patches[4]:
+                if input_side is not None:
+                    with patches[5]:
+                        return fragment_config.resolve_generation_uuid(state)
+                return fragment_config.resolve_generation_uuid(state)
+
+    def test_live_uuid_returned_as_is_no_prompt(self):
+        """Валидный uuid → uuid без промптов и БЕЗ записи state.json
+        (обратная совместимость: живые установки ничего не замечают)."""
+        self._state.write_text(json.dumps({
+            "domain": "vpn.example.com", "uuid": self.UUID_A}))
+        state = {"domain": "vpn.example.com", "uuid": self.UUID_A}
+        with patch("builtins.input",
+                   side_effect=AssertionError("промпт не должен вызываться")):
+            got = self._run(state, interactive=True)
+        self.assertEqual(got, self.UUID_A)
+        # state.json не перезаписан валидатором
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+        self.assertNotIn("uuid_note", st)
+
+    def test_dead_uuid_noninteractive_refuses(self):
+        """Мёртвый uuid без TTY → отказ (None): файлы с мёртвым UUID
+        не создаются (fail-safe для скриптовых точек входа)."""
+        state = {"domain": "vpn.example.com", "uuid": self.UUID_DEAD}
+        got = self._run(state, interactive=False)
+        self.assertIsNone(got)
+
+    def test_dead_uuid_interactive_select_writes_back(self):
+        """Мёртвый uuid в TUI → выбор живого пользователя (по номеру),
+        выбранный uuid пишется в state.json с пояснением (uuid_note)."""
+        self._state.write_text(json.dumps({
+            "domain": "vpn.example.com", "uuid": self.UUID_DEAD,
+            "public_key": "PUBKEY"}))
+        state = {"domain": "vpn.example.com", "uuid": self.UUID_DEAD}
+        got = self._run(state, interactive=True, input_side=["2"])
+        self.assertEqual(got, self.UUID_B)
+        # state dict замьютирован консистентно
+        self.assertEqual(state["uuid"], self.UUID_B)
+        # state.json перепривязан персистентно, остальные ключи целы
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_B)
+        self.assertEqual(st["domain"], "vpn.example.com")
+        self.assertEqual(st["public_key"], "PUBKEY")
+        self.assertIn("uuid_note", st)
+        self.assertIn("перепривязан", st["uuid_note"])
+
+    def test_dead_uuid_interactive_cancel(self):
+        """Мёртвый uuid + отмена выбора (0) → None, state.json не трогаем."""
+        self._state.write_text(json.dumps({"uuid": self.UUID_DEAD}))
+        state = {"uuid": self.UUID_DEAD}
+        got = self._run(state, interactive=True, input_side=["0"])
+        self.assertIsNone(got)
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_DEAD)
+
+    def test_empty_uuid_with_live_users_prompts(self):
+        """Пустой uuid при живых пользователях — тоже «мёртвый»:
+        интерактивно предлагаем выбор."""
+        state = {"domain": "vpn.example.com", "uuid": ""}
+        got = self._run(state, interactive=True, input_side=["1"])
+        self.assertEqual(got, self.UUID_A)
+
+    def test_no_live_config_falls_back_to_state_uuid(self):
+        """Живой config.json недоступен (нет сервера/клиентов) —
+        валидация невозможна: прежнее поведение (state uuid как есть).
+        Обратная совместимость тестовых/частичных окружений."""
+        missing = self._tmpdir / "missing_config.json"
+        state = {"domain": "vpn.example.com", "uuid": "whatever-uuid"}
+        from chimera.modules import fragment_config
+        with patch("chimera.modules.fragment_config._STATE_FILE", self._state), \
+             patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                   (missing,)), \
+             patch("chimera.modules.fragment_config._USERS_FILE", self._users):
+            got = fragment_config.resolve_generation_uuid(state)
+        self.assertEqual(got, "whatever-uuid")
+
+    def test_live_users_emails_from_users_json(self):
+        """live_users_for_generation: email берётся из users.json
+        (режим B), порядок — порядок clients в config.json."""
+        from chimera.modules import fragment_config
+        with patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                   (self._xray_cfg,)), \
+             patch("chimera.modules.fragment_config._USERS_FILE", self._users):
+            live = fragment_config.live_users_for_generation()
+        self.assertEqual([u["uuid"] for u in live],
+                         [self.UUID_A, self.UUID_B])
+        self.assertEqual([u["email"] for u in live],
+                         ["alice@example.com", "bob@example.com"])
+
+    def test_placeholder_uuid_not_live(self):
+        """Плейсхолдер 000…0 (все пользователи отключены) — живым
+        пользователем не считается."""
+        cfg = self._tmpdir / "cfg_ph.json"
+        cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": "00000000-0000-0000-0000-000000000000",
+                 "email": "disabled@placeholder"}]}}],
+        }))
+        from chimera.modules import fragment_config
+        with patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                   (cfg,)):
+            self.assertEqual(fragment_config._read_live_clients(), {})
+
+
+class TestGenerateFragmentConfigUuidGuard(unittest.TestCase):
+    """generate_fragment_client_config + мёртвый state uuid (баг 1.2):
+    файлы с мёртвым UUID не создаются; валидный uuid — без промптов."""
+
+    UUID_A = "aaaaaaaa-0000-0000-0000-000000000001"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._state    = self._tmpdir / "state.json"
+        self._frag_dir = self._tmpdir / "fragment"
+        self._xray_cfg = self._tmpdir / "config.json"
+        self._frag_dir.mkdir()
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": self.UUID_A, "email": "alice@example.com"}]}}],
+        }))
+        self._state_payload = {
+            "domain": "vpn.example.com",
+            "uuid": self.UUID_A,
+            "protocol_mode": "reality",
+            "public_key": "PUBKEY",
+            "short_id": "abcd1234",
+        }
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patches(self):
+        return (
+            patch("chimera.modules.fragment_config._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._FRAGMENT_DIR", self._frag_dir),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                  (self._xray_cfg,)),
+            patch("chimera.modules.fragment_config._USERS_FILE",
+                  self._tmpdir / "users.json"),
+        )
+
+    def test_valid_uuid_generates_without_prompt(self):
+        """Валидный uuid + живые клиенты → файл создаётся, промптов нет
+        (обратная совместимость)."""
+        from chimera.modules.fragment_config import generate_fragment_client_config
+        self._state.write_text(json.dumps(self._state_payload))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("builtins.input",
+                   side_effect=AssertionError("промпт не должен вызываться")):
+            result = generate_fragment_client_config(
+                "1-3", "3-7", "10-20", label="valid_uuid")
+        self.assertIsNotNone(result)
+        data = json.loads(result.read_text())
+        self.assertEqual(data["outbounds"][0]["settings"]["vnext"][0]
+                         ["users"][0]["id"], self.UUID_A)
+
+    def test_dead_uuid_refuses_no_file(self):
+        """Мёртвый uuid (не в clients живого config.json) → None и НИ
+        ОДНОГО файла: fail-safe неинтерактивного запуска."""
+        from chimera.modules.fragment_config import generate_fragment_client_config
+        payload = dict(self._state_payload,
+                       uuid="deadbeef-0000-0000-0000-000000000000")
+        self._state.write_text(json.dumps(payload))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3]:
+            result = generate_fragment_client_config(
+                "1-3", "3-7", "10-20", label="dead_uuid")
+        self.assertIsNone(result)
+        self.assertEqual(list(self._frag_dir.glob("*.json")), [])
+
+    def test_dead_uuid_interactive_rebound_and_generated(self):
+        """Мёртвый uuid в TUI → выбор пользователя → state.json перепривязан
+        → конфиг создаётся с выбранным ЖИВЫМ uuid."""
+        from chimera.modules.fragment_config import generate_fragment_client_config
+        payload = dict(self._state_payload,
+                       uuid="deadbeef-0000-0000-0000-000000000000")
+        self._state.write_text(json.dumps(payload))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("chimera.modules.fragment_config._is_interactive",
+                   return_value=True), \
+             patch("builtins.input", side_effect=["1"]):
+            result = generate_fragment_client_config(
+                "1-3", "3-7", "10-20", label="rebound_uuid")
+        self.assertIsNotNone(result)
+        data = json.loads(result.read_text())
+        self.assertEqual(data["outbounds"][0]["settings"]["vnext"][0]
+                         ["users"][0]["id"], self.UUID_A)
+        # state.json перепривязан персистентно
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", st)
+
+
+class TestFragmentConfigsSummary(unittest.TestCase):
+    """fragment_configs_summary / render / status_line (баг 2.2)."""
+
+    UUID_A = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_B = "bbbbbbbb-0000-0000-0000-000000000002"
+    UUID_STALE = "cccccccc-0000-0000-0000-000000000003"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._frag_dir = self._tmpdir / "fragment_configs"
+        self._xray_cfg = self._tmpdir / "config.json"
+        self._frag_dir.mkdir()
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": self.UUID_A, "email": "alice@example.com"},
+                {"id": self.UUID_B, "email": "bob@example.com"},
+            ]}}],
+        }))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _client_cfg(self, uuid_val):
+        return {"outbounds": [
+            {"tag": "proxy", "protocol": "vless",
+             "settings": {"vnext": [{"address": "vpn.example.com", "port": 443,
+                                     "users": [{"id": uuid_val,
+                                                "encryption": "none"}]}]}},
+            {"tag": "direct", "protocol": "freedom"},
+        ]}
+
+    def _write(self, name, payload):
+        (self._frag_dir / name).write_text(json.dumps(payload, indent=2))
+
+    def _patches(self, live=True):
+        cfg = (self._xray_cfg,) if live else (self._tmpdir / "missing.json",)
+        return (
+            patch("chimera.modules.fragment_config._FRAGMENT_DIR", self._frag_dir),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS", cfg),
+        )
+
+    def test_empty_dir_summary(self):
+        from chimera.modules.fragment_config import fragment_configs_summary
+        with self._patches()[0], self._patches()[1]:
+            s = fragment_configs_summary()
+        self.assertEqual(s["total"], 0)
+        self.assertEqual(s["stale"], 0)
+        self.assertEqual(s["valid"], 0)
+        self.assertTrue(s["live_clients_readable"])
+
+    def test_counts_attribution_and_validity(self):
+        """11 frag_* (валидные) + 8 fuzz_* (устаревшие) + прочие —
+        атрибуция по имени, валидность против живых clients."""
+        from chimera.modules.fragment_config import fragment_configs_summary
+        for i in range(11):
+            self._write(f"frag_{i:02d}_preset.json", self._client_cfg(self.UUID_A))
+        for i in range(8):
+            self._write(f"fuzz_{i:02d}_label.json", self._client_cfg(self.UUID_STALE))
+        self._write("fragment_recommended.json", self._client_cfg(self.UUID_B))
+        with self._patches()[0], self._patches()[1]:
+            s = fragment_configs_summary()
+        self.assertEqual(s["total"], 20)
+        self.assertEqual(s["by_module"], {"presets": 11, "fuzzer": 8, "other": 1})
+        self.assertEqual(s["valid"], 12)   # 11 frag_* + fragment_recommended
+        self.assertEqual(s["stale"], 8)
+        self.assertEqual(s["unknown"], 0)
+        self.assertTrue(s["live_clients_readable"])
+        self.assertEqual(s["live_users"], 2)
+        # per-file: у fuzz-файла мёртвый uuid
+        fuzz_file = next(f for f in s["files"] if f["name"] == "fuzz_00_label.json")
+        self.assertEqual(fuzz_file["uuid"], self.UUID_STALE)
+        self.assertIs(fuzz_file["valid"], False)
+
+    def test_unknown_validity_when_no_live_config(self):
+        """Живой config.json недоступен → valid=None (unknown) для всех."""
+        from chimera.modules.fragment_config import fragment_configs_summary
+        self._write("frag_01_x.json", self._client_cfg(self.UUID_A))
+        with self._patches(live=False)[0], self._patches(live=False)[1]:
+            s = fragment_configs_summary()
+        self.assertEqual(s["total"], 1)
+        self.assertEqual(s["valid"], 0)
+        self.assertEqual(s["stale"], 0)
+        self.assertEqual(s["unknown"], 1)
+        self.assertIsNone(s["files"][0]["valid"])
+        self.assertFalse(s["live_clients_readable"])
+
+    def test_file_without_uuid_counts_unknown(self):
+        """Файл без vless-outbound (битый/чужой) — unknown, не stale."""
+        from chimera.modules.fragment_config import fragment_configs_summary
+        self._write("frag_01_broken.json", {"outbounds": [
+            {"tag": "direct", "protocol": "freedom"}]})
+        with self._patches()[0], self._patches()[1]:
+            s = fragment_configs_summary()
+        self.assertEqual(s["unknown"], 1)
+        self.assertIsNone(s["files"][0]["uuid"])
+
+    def test_status_line_variants(self):
+        from chimera.modules.fragment_config import fragment_configs_status_line
+        # пустая папка
+        with self._patches()[0], self._patches()[1]:
+            line = fragment_configs_status_line()
+        self.assertIn("пуста", line)
+        # все валидны
+        self._write("frag_01_x.json", self._client_cfg(self.UUID_A))
+        with self._patches()[0], self._patches()[1]:
+            line = fragment_configs_status_line()
+        self.assertIn("1 файлов", line)
+        self.assertIn("все UUID валидны", line)
+        # есть устаревшие
+        self._write("fuzz_01_x.json", self._client_cfg(self.UUID_STALE))
+        with self._patches()[0], self._patches()[1]:
+            line = fragment_configs_status_line()
+        self.assertIn("2 файлов", line)
+        self.assertIn("1 с устаревшим UUID", line)
+
+    def test_render_smoke(self):
+        """render_fragment_configs_summary: box-вывод не падает и содержит
+        итоговую строку с counts (smoke в духе box-рендеров репо)."""
+        import io
+        import contextlib
+        from chimera.modules.fragment_config import (
+            fragment_configs_summary, render_fragment_configs_summary,
+        )
+        self._write("frag_01_x.json", self._client_cfg(self.UUID_A))
+        self._write("fuzz_01_x.json", self._client_cfg(self.UUID_STALE))
+        buf = io.StringIO()
+        with self._patches()[0], self._patches()[1]:
+            s = fragment_configs_summary()
+            with contextlib.redirect_stdout(buf):
+                render_fragment_configs_summary(s)
+        out = buf.getvalue()
+        self.assertIn("СВОДКА FRAGMENT_CONFIGS", out)
+        self.assertIn("Всего файлов: 2", out)
+        self.assertIn("1 frag_*", out)
+        self.assertIn("1 fuzz_*", out)
+        self.assertIn("устарел", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -732,7 +732,10 @@ def run_subnet_table_flow() -> None:
             _warp.warn(f"Нода {rows[idx]['colo']} в чёрном списке — "
                        f"применение завершится автооткатом.")
         if input(f"{YELLOW}Применить Endpoint {chosen}? [y/N]:{NC} ").strip().lower() == "y":
-            _warp._change_warp_endpoint(chosen)
+            # rtt_ms — для сообщения «RTT-кандидат найден (X мс)» в
+            # _change_warp_endpoint; живость кандидатам проверяет
+            # handshake-проба (bug 1.4).
+            _warp._change_warp_endpoint(chosen, rtt_ms=rows[idx].get("rtt_ms"))
         input(f"{BLUE}Нажмите Enter...{NC}")
         return
 

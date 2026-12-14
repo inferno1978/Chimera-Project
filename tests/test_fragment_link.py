@@ -507,5 +507,93 @@ class TestLoadState(unittest.TestCase):
         self.assertEqual(st["domain"], "x.com")
 
 
+class TestLoadStateUuidValidation(unittest.TestCase):
+    """_load_state — валидация UUID из state.json (баг 1.2) в меню [F].
+
+    Сценарий бага: дефолтный пользователь удалён, state.json['uuid']
+    мёртвый → все ссылки и JSON-конфиги [F] получали мёртвый uuid
+    («invalid request user id» у клиентов).
+    """
+
+    UUID_A    = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_DEAD = "deadbeef-0000-0000-0000-000000000000"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._state    = self._tmpdir / "state.json"
+        self._xray_cfg = self._tmpdir / "config.json"
+        self._users    = self._tmpdir / "users.json"
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": self.UUID_A, "email": "alice@example.com"}]}}],
+        }))
+        self._users.write_text(json.dumps([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ]))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patches(self):
+        return (
+            patch("chimera.modules.fragment_link._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                  (self._xray_cfg,)),
+            patch("chimera.modules.fragment_config._USERS_FILE", self._users),
+        )
+
+    def _payload(self, uuid_val):
+        return {
+            "domain": "vpn.example.com",
+            "uuid": uuid_val,
+            "protocol_mode": "reality",
+            "public_key": "PUBKEY",
+            "short_id": "abcd1234",
+        }
+
+    def test_valid_uuid_returns_state_no_prompt(self):
+        """Валидный uuid → state как есть, промптов нет (обратная
+        совместимость живых установок)."""
+        from chimera.modules.fragment_link import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_A)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("builtins.input",
+                   side_effect=AssertionError("промпт не должен вызываться")):
+            st = _load_state()
+        self.assertIsNotNone(st)
+        self.assertEqual(st["uuid"], self.UUID_A)
+
+    def test_dead_uuid_refuses_noninteractive(self):
+        """Мёртвый uuid → None: ссылки/конфиги с мёртвым UUID [F] не
+        генерируются (fail-safe)."""
+        from chimera.modules.fragment_link import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3]:
+            st = _load_state()
+        self.assertIsNone(st)
+
+    def test_dead_uuid_interactive_rebinds_state(self):
+        """Мёртвый uuid в TUI → выбор живого пользователя → state.json
+        перепривязан, генератор [F] работает с живым uuid."""
+        from chimera.modules.fragment_link import _load_state
+        self._state.write_text(json.dumps(self._payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], \
+             patch("chimera.modules.fragment_config._is_interactive",
+                   return_value=True), \
+             patch("builtins.input", side_effect=["1"]):
+            st = _load_state()
+        self.assertIsNotNone(st)
+        self.assertEqual(st["uuid"], self.UUID_A)
+        on_disk = json.loads(self._state.read_text())
+        self.assertEqual(on_disk["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", on_disk)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

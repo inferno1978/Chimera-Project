@@ -80,18 +80,43 @@ from chimera.modules.box_renderer import (
 # ── Паттерны распознавания событий ────────────────────────────────────────
 # Каждый паттерн: (regex, status_icon, status_color, event_label)
 # Матч производится по строке лога (без временно́й метки).
+#
+# Баг 1.3 (ложные ✗ RST на firstLen): прежние паттерны искали ПОДСТРОКИ
+# без границ слова — «rst» матчилось внутри слова firstLen (штатная
+# [Info]-строка Xray «proxy/vless/inbound: firstLen = …» светилась
+# красным как Connection reset), «ok» — внутри broker/lookup, «new» —
+# внутри renewed. Все короткие токены теперь обязаны стоять на границах
+# слова (\b…\b); классификация реальных строк семантически не изменилась
+# (connection reset / reset by peer / RST / RST_STREAM / connection
+# refused / broken pipe / eof по-прежнему матчатся).
+
+# Явный guard (defense in depth, требование баг-репорта 1.3): строки,
+# содержащие firstLen, НИКОГДА не классифицируются как ✗ RST — даже если
+# какой-то из паттернов класса RST совпал по другой части строки.
+_RE_FIRSTLEN = re.compile(r"firstLen", re.I)
+
+# Скомпилированный RST-паттерн вынесен в модульную константу: в цикле
+# классификации сравниваем по identity (pat is _RE_RST), чтобы guard
+# не зависел от текста подписи класса.
+_RE_RST = re.compile(
+    r"\bconnection reset\b|\brst\b|\breset by peer\b|\brst_stream\b"
+    r"|\bconnection refused\b|\bbroken pipe\b|\beof\b",
+    re.I,
+)
 
 _PATTERNS: list[tuple[re.Pattern, str, str, str]] = [
     # TLS Handshake успешен
-    (re.compile(r"tls.*handshake|handshake.*ok|tls.*established", re.I),
+    (re.compile(r"\btls\b.*\bhandshake\b|\bhandshake\b.*\bok\b|\btls\b.*\bestablished\b", re.I),
      "✓ TLS OK", "green", "TLS Handshake"),
 
     # Connection reset / RST
-    (re.compile(r"connection reset|rst|connection.*refused|broken pipe|eof", re.I),
+    (_RE_RST,
      "✗ RST", "red", "Connection reset / RST"),
 
     # Фрагментация — Xray логирует fragment при отправке сегментов
-    (re.compile(r"fragment|split.*packet|packet.*split", re.I),
+    # (граница только слева: «fragment/fragmented/fragmentation» — валидные
+    # совпадения, «xfragment» — нет)
+    (re.compile(r"\bfragment|\bsplit.*\bpacket|\bpacket.*\bsplit", re.I),
      "⚡ Frag", "cyan", "Fragment sent"),
 
     # TLS-ошибки (alert, certificate и т.п.)
@@ -107,7 +132,7 @@ _PATTERNS: list[tuple[re.Pattern, str, str, str]] = [
      "→ Dial", "cyan", "Outbound dial"),
 
     # Accepted inbound connection
-    (re.compile(r"accepted|new.*connection|inbound.*accept", re.I),
+    (re.compile(r"\baccepted|\bnew\b.*\bconnection|\binbound\b.*\baccept", re.I),
      "↓ Accept", "green", "Inbound accepted"),
 
     # Xray general error
@@ -161,9 +186,15 @@ def _parse_log_line(raw: str) -> Optional[dict]:
     # Определяем тип события
     icon, color, event = _PATTERN_INFO
     for pat, p_icon, p_color, p_event in _PATTERNS:
-        if pat.search(body):
-            icon, color, event = p_icon, p_color, p_event
-            break
+        if not pat.search(body):
+            continue
+        # Баг 1.3: guard — строки с firstLen никогда не RST (defense in
+        # depth поверх границ слова: «rst» внутри firstLen — подстрока
+        # штатной [Info]-диагностики Xray, а не сброс соединения).
+        if pat is _RE_RST and _RE_FIRSTLEN.search(body):
+            continue
+        icon, color, event = p_icon, p_color, p_event
+        break
 
     # Извлекаем домен/адрес
     dm = _RE_DOMAIN.search(body)

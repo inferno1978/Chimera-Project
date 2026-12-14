@@ -353,8 +353,10 @@ class TestInstallAtomic(_PortKnockingAtomicBase):
         ufw_allow = [c for c in self._calls
                      if c[:3] == ["ufw", "allow", "443/tcp"]]
         self.assertEqual(ufw_allow, [])
-        # Правила применены: IPv4 6 шт (3 INSERT + 3 APPEND), IPv6 5 шт
-        self.assertEqual(len(self._iptables_rules), 6)
+        # Правила применены: IPv4 7 шт (4 INSERT-tier: ban+autoban+wl+
+        # knocked, scanners пропущен; + 3 хвостовых INSERT), IPv6 5 шт
+        # (ban6 + knocked6 + 3 хвостовых; scanners6 пропущен) — bug 1.1
+        self.assertEqual(len(self._iptables_rules), 7)
         self.assertEqual(len(self._ip6tables_rules), 5)
         # state включён
         state = _pk_state_load()

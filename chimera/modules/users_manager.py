@@ -14,6 +14,9 @@ Region A — базовый CRUD пользователей (clients в xray con
   • ``do_user_list()``                               — список пользователей.
   • ``do_user_add()``                                — добавить пользователя.
   • ``do_user_delete()``                             — удалить пользователя.
+  • ``rebind_after_user_delete()``                   — баг 1.2: чистка висячих
+    привязок удалённого пользователя (state.json['uuid'] → перепривязка/
+    очистка; tg_client_bot_map.json → удаление записей-трупов).
   • ``_show_qr(link, label, png_path)``              — QR-код в боксе.
   • ``_gen_vless_link(host, uuid_str, pbk, sid, ...)``— сборщик VLESS-ссылки.
   • ``generate_client_links()``                      — генерация всех ссылок
@@ -420,9 +423,15 @@ def do_user_delete() -> None:
             json.dump(c, f, indent=2, ensure_ascii=False)
 
         success(f"Пользователь '{del_email}' удалён")
+        # Файлы ссылок (канон _users_canonical_delete в _core.py): осечка
+        # удаления косметических файлов НЕ должна ронять удаление —
+        # missing_ok не ловит PermissionError (не-root окружения/тесты).
         for p in (f"/root/vless_link_{del_email}.txt",
                   f"/root/vless_qr_{del_email}.png"):
-            Path(p).unlink(missing_ok=True)
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
         _users_apply_config(cfg)
 
         # ── Аддитивный блок: удаление теневого iOS-клиента ────────────────
@@ -482,8 +491,204 @@ def do_user_delete() -> None:
             _sb_remove_user(del_uuid)
         except Exception:
             pass  # модуль может быть недоступен — не критично
+
+        # ── Баг 1.2: висячие привязки state.json / tg_client_bot_map ────
+        # Удалённый пользователь мог быть тем, на кого указывает
+        # state.json['uuid'] (его вслепую читают ВСЕ генераторы клиентских
+        # конфигов: fragment_config [F1], fragment_fuzzer [F2],
+        # fragment_presets [F4], fragment_link [F]) и/или состоять в
+        # привязках клиентского TG-бота. Оставленный указатель = конфиги
+        # с несуществующим UUID («invalid request user id» у клиентов).
+        # Чистим/перепривязываем (функция идемпотентна и не требует
+        # файлов: отсутствие state.json/карты — не ошибка).
+        try:
+            rebind_after_user_delete(del_uuid, del_email)
+        except Exception as _rebind_e:
+            try:
+                warn(f"Предупреждение: не удалось перепривязать state.json/"
+                     f"tg_client_bot_map.json: {_rebind_e}")
+            except Exception:
+                pass
     except Exception as e:
         warn(f"Ошибка при удалении: {e}")
+
+
+def rebind_after_user_delete(del_uuid: str, del_email: str = "") -> None:
+    """
+    Чистит «висячие» привязки удалённого пользователя (баг 1.2).
+
+    Удаление пользователя оставляло два dangling-указателя:
+      1. ``state.json['uuid']`` — его вслепую читают все генераторы
+         клиентских конфигов с фрагментацией ([F1]/[F2]/[F4]/[F]):
+         19 файлов (11 frag_* + 8 fuzz_*) создавались с несуществующим
+         UUID → в клиентах EOF на URL-тесте, Xray рвёт соединение
+         «proxy/vless/encoding: invalid request user id».
+      2. ``tg_client_bot_map.json`` — привязки TG-аккаунтов
+         (``{tg_id: {uuid, email, bound_at}}``): после удаления
+         пользователя бот отвечает «вы не зарегистрированы», но запись-
+         труп вечно висит в списке привязок и в счётчике меню.
+
+    Семантика (state.json):
+      • uuid/email удалённого совпадает с ``state['uuid']`` (или email —
+        с ``state['email']``/``state['user_email']``) И state-uuid НЕ
+        среди оставшихся живых пользователей → перепривязываем
+        ``state['uuid']`` на ПЕРВОГО оставшегося пользователя users.json
+        (приоритет — uuid, присутствующий в clients живого config.json);
+      • живых пользователей не осталось → очищаем ``state['uuid']`` с
+        явным предупреждением (генераторы потребуют выбора пользователя
+        после создания нового);
+      • state-uuid жив (совпадает с оставшимся) → state.json не трогаем.
+      Поля ``email``/``user_email``/``user_name`` не меняем: email в
+      state — контакт Let's Encrypt, user_email/user_name — историческая
+      запись о начальном пользователе (восстановление при переустановке).
+      Пояснение о перепривязке пишется в ``state['uuid_note']``.
+
+    Семантика (tg_client_bot_map.json): записи с uuid/email удалённого —
+    удаляются (``tg_client_bot.cleanup_dead_bindings``). Перепривязка
+    TG-аккаунта на чужого пользователя НЕ выполняется — это была бы
+    подмена учётки; пользователь привяжется заново invite-токеном.
+
+    Идемпотентно: повторный вызов — no-op. Отсутствие файлов — не ошибка
+    (свежая установка без бота / без state.json). Исключения наружу не
+    пробрасывает — cleanup не должен ронять удаление пользователя.
+
+    Публичная точка переиспользования: вызывается из ``do_user_delete``
+    и рекомендуется к вызову из ``_users_canonical_delete`` (_core.py) /
+    ``user_lifecycle.remove_user`` после успешного удаления (см. отчёт
+    BUGFIX-FRAG, баг 1.2a).
+    """
+    # helpers ядра могут быть недоступны (unit-окружения) — не роняем cleanup
+    try:
+        core = _core_module()
+        _warn_fn  = core.warn
+        _ok_fn    = core.success
+    except Exception:
+        _warn_fn = lambda *a, **k: None   # noqa: E731
+        _ok_fn   = lambda *a, **k: None   # noqa: E731
+
+    # ── 1. state.json: перепривязка/очистка uuid ──────────────────────────
+    try:
+        state_file = None
+        try:
+            state_file = getattr(_core_module(), "STATE_FILE", None)
+        except Exception:
+            state_file = None
+        if state_file is None:
+            state_file = Path("/var/lib/xray-installer/state.json")
+
+        if state_file.exists():
+            try:
+                state = json.loads(state_file.read_text())
+            except Exception:
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+
+            state_uuid = str(state.get("uuid", "") or "").strip()
+            state_emails = {
+                str(state.get("email", "") or "").strip().lower(),
+                str(state.get("user_email", "") or "").strip().lower(),
+            }
+            state_emails.discard("")
+
+            # Оставшиеся живые пользователи (users.json + config.json,
+            # без ios-shadow и disabled — их uuid Xray не принимает).
+            # iOS-shadow детектим и по email-суффиксу __ios (запись могла
+            # прийти из users.json, а не из config.json — как в
+            # _unified_load_users для clients).
+            remaining = []
+            try:
+                remaining = [
+                    u for u in _unified_load_users()
+                    if u.get("uuid")
+                    and u.get("uuid") != del_uuid
+                    and u.get("email", "") != del_email
+                    and not u.get("disabled")
+                    and not u.get("is_ios_shadow")
+                    and not str(u.get("email", "")).endswith("__ios")
+                ]
+            except Exception:
+                remaining = []
+
+            live_uuids = {u.get("uuid", "") for u in remaining}
+            uuid_match  = bool(del_uuid) and del_uuid == state_uuid
+            email_match = bool(del_email) and del_email.strip().lower() in state_emails
+
+            if state_uuid and state_uuid in live_uuids:
+                # state-uuid жив — файл не трогаем (email-поля могли
+                # описывать удалённого, но указатель uuid актуален).
+                pass
+            elif uuid_match or email_match:
+                # Приоритет — пользователь, чей uuid есть в clients живого
+                # config.json (Xray его примет); иначе первый из users.json.
+                primary = None
+                try:
+                    config_uuids = set()
+                    for _cp in (Path("/etc/xray/config.json"),
+                                Path("/usr/local/etc/xray/config.json")):
+                        if not _cp.exists():
+                            continue
+                        _cfg = json.loads(_cp.read_text())
+                        for _inb in _cfg.get("inbounds", []) or []:
+                            for _cl in (_inb.get("settings", {}) or {}).get("clients", []) or []:
+                                _uid = str(_cl.get("id", "") or "")
+                                if _uid:
+                                    config_uuids.add(_uid)
+                        break
+                    primary = next(
+                        (u for u in remaining if u.get("uuid") in config_uuids),
+                        None)
+                except Exception:
+                    primary = None
+                if primary is None and remaining:
+                    primary = remaining[0]
+
+                _ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                if primary:
+                    state["uuid"] = primary.get("uuid", "")
+                    _who = del_email or ((del_uuid[:8] + "…") if del_uuid else "?")
+                    state["uuid_note"] = (
+                        "перепривязан при удалении пользователя "
+                        f"{_who} на {primary.get('email', '?')} ({_ts})")
+                    state_file.write_text(
+                        json.dumps(state, indent=2, ensure_ascii=False))
+                    _ok_fn(f"state.json['uuid'] перепривязан на пользователя "
+                           f"{primary.get('email', '?')} — генераторы конфигов "
+                           f"фрагментации продолжат работать")
+                else:
+                    if state_uuid:
+                        state["uuid"] = ""
+                        state["uuid_note"] = (
+                            "очищен при удалении последнего пользователя "
+                            f"({del_email or '?'}, {_ts})")
+                        state_file.write_text(
+                            json.dumps(state, indent=2, ensure_ascii=False))
+                    _warn_fn(
+                        "Живых пользователей не осталось — state.json['uuid'] "
+                        "очищен. Генераторы конфигов с фрагментацией "
+                        "потребуют выбора пользователя: сначала создайте "
+                        "нового (Меню 2 → 1)")
+    except Exception as _e:
+        try:
+            _warn_fn(f"Предупреждение: не удалось перепривязать state.json: {_e}")
+        except Exception:
+            pass
+
+    # ── 2. tg_client_bot_map.json: удаление привязок-трупов ───────────────
+    try:
+        from chimera.modules.tg_client_bot import cleanup_dead_bindings
+        _removed = cleanup_dead_bindings(
+            dead_uuids={del_uuid} if del_uuid else set(),
+            dead_emails={del_email} if del_email else set(),
+        )
+        if _removed:
+            _ok_fn(f"tg_client_bot_map.json: удалено привязок удалённого "
+                   f"пользователя: {_removed}")
+    except Exception as _e:
+        try:
+            _warn_fn(f"Предупреждение: не удалось очистить tg_client_bot_map.json: {_e}")
+        except Exception:
+            pass
 
 
 # do_user_show_link() и do_user_menu() удалены в патче №5.

@@ -318,5 +318,128 @@ class TestGenerateAllPresets(unittest.TestCase):
             self.assertIn(expected, tags)
 
 
+class TestUuidValidationBugs12(unittest.TestCase):
+    """Баг 1.2 в [F4]: мёртвый UUID из state.json → честный отказ по всей
+    матрице (файлы с мёртвым UUID не создаются); валидный → генерация без
+    промптов; интерактивный выбор → перепривязка state.json (один промпт
+    на всю матрицу, а не на каждый пресет)."""
+
+    UUID_A    = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_DEAD = "deadbeef-0000-0000-0000-000000000000"
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._state    = self._tmpdir / "state.json"
+        self._frag_dir = self._tmpdir / "fragment"
+        self._xray_cfg = self._tmpdir / "config.json"
+        self._users    = self._tmpdir / "users.json"
+        self._frag_dir.mkdir()
+        # Живой config.json с одним клиентом (сценарий бага: дефолтный
+        # пользователь удалён, остался один реальный)
+        self._xray_cfg.write_text(json.dumps({
+            "inbounds": [{"settings": {"clients": [
+                {"id": self.UUID_A, "email": "alice@example.com"}]}}],
+        }))
+        self._users.write_text(json.dumps([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ]))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patches(self):
+        # Пресеты читают свои константы И константы fragment_config
+        # (generate_fragment_client_config / resolve_generation_uuid).
+        return (
+            patch("chimera.modules.fragment_presets._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_presets._FRAGMENT_DIR", self._frag_dir),
+            patch("chimera.modules.fragment_config._STATE_FILE", self._state),
+            patch("chimera.modules.fragment_config._FRAGMENT_DIR", self._frag_dir),
+            patch("chimera.modules.fragment_config._XRAY_CONFIG_PATHS",
+                  (self._xray_cfg,)),
+            patch("chimera.modules.fragment_config._USERS_FILE", self._users),
+        )
+
+    def _state_payload(self, uuid_val):
+        return {
+            "domain": "vpn.example.com",
+            "uuid": uuid_val,
+            "protocol_mode": "reality",
+            "public_key": "PUBKEY",
+            "short_id": "abcd1234",
+        }
+
+    def test_dead_uuid_all_presets_fail_no_files(self):
+        """Мёртвый state uuid + живые клиенты (неинтерактивно) → вся
+        матрица ok=False, НИ ОДНОГО файла в fragment_configs."""
+        from chimera.modules.fragment_presets import generate_all_presets
+        self._state.write_text(json.dumps(self._state_payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], p[4], p[5]:
+            results = generate_all_presets()
+        self.assertEqual(len(results), 11)
+        self.assertTrue(all(r["ok"] is False for r in results))
+        self.assertEqual(list(self._frag_dir.glob("*.json")), [])
+        # state.json не перепривязан (выбора не было)
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_DEAD)
+
+    def test_valid_uuid_generates_all_without_prompt(self):
+        """Валидный uuid → все 11 пресетов генерируются без промптов
+        (обратная совместимость живых установок)."""
+        from chimera.modules.fragment_presets import generate_all_presets
+        self._state.write_text(json.dumps(self._state_payload(self.UUID_A)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], p[4], p[5], \
+             patch("builtins.input",
+                   side_effect=AssertionError("промпт не должен вызываться")):
+            results = generate_all_presets()
+        self.assertEqual(sum(1 for r in results if r["ok"]), 11)
+        # все файлы несут ЖИВОЙ uuid
+        for r in results:
+            if r["ok"]:
+                data = json.loads(r["path"].read_text())
+                self.assertEqual(data["outbounds"][0]["settings"]["vnext"][0]
+                                 ["users"][0]["id"], self.UUID_A)
+
+    def test_dead_uuid_interactive_single_prompt_rebinds_state(self):
+        """Мёртвый uuid в TUI → ОДИН выбор на всю матрицу (state.json
+        перепривязан первым вызовом, остальные пресеты читают уже живой
+        uuid) → все 11 файлов с выбранным uuid."""
+        from chimera.modules.fragment_presets import generate_all_presets
+        self._state.write_text(json.dumps(self._state_payload(self.UUID_DEAD)))
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], p[4], p[5], \
+             patch("chimera.modules.fragment_config._is_interactive",
+                   return_value=True), \
+             patch("builtins.input", side_effect=["1"]):
+            results = generate_all_presets()
+        self.assertEqual(sum(1 for r in results if r["ok"]), 11)
+        # state.json перепривязан персистентно с пояснением
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", st)
+        # файлы несут выбранный живой uuid
+        for r in results:
+            if r["ok"]:
+                data = json.loads(r["path"].read_text())
+                self.assertEqual(data["outbounds"][0]["settings"]["vnext"][0]
+                                 ["users"][0]["id"], self.UUID_A)
+
+    def test_baseline_preset_dead_uuid_refuses(self):
+        """baseline-пресет (собственная ветка _generate_one): мёртвый
+        uuid → None, файл не создаётся."""
+        from chimera.modules.fragment_presets import _generate_one, PRESET_MATRIX
+        self._state.write_text(json.dumps(self._state_payload(self.UUID_DEAD)))
+        baseline = next(p for p in PRESET_MATRIX if p["packets"] is None)
+        p = self._patches()
+        with p[0], p[1], p[2], p[3], p[4], p[5]:
+            path = _generate_one(baseline)
+        self.assertIsNone(path)
+        self.assertEqual(list(self._frag_dir.glob("*.json")), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

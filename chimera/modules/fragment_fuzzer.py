@@ -24,6 +24,15 @@ chimera/modules/fragment_fuzzer.py
   • FP берётся из state.json, а не захардкожен как chrome.
   • Принцип «одна функция — один файл» соблюдён.
 
+Баг 1.2: UUID из state.json валидируется против живых клиентов config.json
+(resolve_generation_uuid из fragment_config) в _load_state — оба режима
+получают только живой uuid (мёртвый → выбор живого пользователя в TUI с
+записью в state.json, либо отказ; пробы/файлы с мёртвым UUID не выполняются).
+
+Баг 2.2: режим B перед генерацией показывает сводку fragment_configs
+(fragment_configs_summary) и при наличии файлов с устаревшим UUID — явный
+запрос «будут пересозданы под актуального пользователя — продолжить?».
+
 Публичное API:
     do_fragment_fuzzer_menu()   → точка входа из _core.py (Меню 4 → F2)
 ───────────────────────────────────────────────────────────────────────────────
@@ -98,6 +107,9 @@ from chimera.modules.fragment_config import (
     build_fragment_outbound,
     build_fragment_sockopt,
     generate_fragment_client_config,
+    resolve_generation_uuid,
+    fragment_configs_summary,
+    render_fragment_configs_summary,
 )
 
 # ── Константы ─────────────────────────────────────────────────────────────
@@ -155,6 +167,17 @@ def _wait_port_open(port: int, timeout: float = 6.0) -> bool:
 
 
 def _load_state() -> Optional[dict]:
+    """
+    Читает state.json для фаззера + валидация UUID (баг 1.2).
+
+    Баг 1.2: UUID из state.json раньше брался вслепую — после удаления
+    дефолтного пользователя оба режима фаззера (A: временные конфиги,
+    B: fuzz_*.json в fragment_configs/) получали мёртвый uuid: все
+    TLS-пробы падали в EOF («invalid request user id"). Теперь uuid
+    валидируется против живых клиентов config.json
+    (resolve_generation_uuid): мёртвый → интерактивный выбор живого
+    пользователя (персистится в state.json) либо отказ.
+    """
     if not _STATE_FILE.exists():
         _warn("state.json не найден — сначала установите VLESS-сервер")
         return None
@@ -166,6 +189,12 @@ def _load_state() -> Optional[dict]:
     if not data.get("domain") or not data.get("uuid"):
         _warn("В state.json нет domain/uuid — сначала завершите установку сервера")
         return None
+    # Баг 1.2: валидация/выбор живого uuid (fail-safe: файлы и пробы с
+    # мёртвым UUID не выполняются).
+    uuid_val = resolve_generation_uuid(data)
+    if uuid_val is None:
+        return None
+    data["uuid"] = uuid_val
     return data
 
 
@@ -620,13 +649,35 @@ def _print_collector_table(generated: list[dict]) -> Optional[dict]:
 
 
 def run_client_fuzzer(state: dict) -> None:
-    """Режим B: генерация конфигов + опциональный HTTP-коллектор."""
+    """Режим B: генерация конфигов + опциональный HTTP-коллектор.
+
+    Баг 2.2: перед генерацией показывает сводку fragment_configs
+    (сколько файлов уже есть, от каких модулей, валиден ли их UUID) и
+    при наличии устаревших — явный запрос «будут пересозданы — продолжить?».
+    """
     global _collector_results, _collector_done
 
     server_ip = _get_server_ip(state)
 
     os.system("clear")
     print()
+
+    # ── Баг 2.2: сводка fragment_configs ДО генерации ──────────────
+    # (отдельным закрытым блоком до основного box'а режима B)
+    _sum = fragment_configs_summary()
+    render_fragment_configs_summary(_sum)
+    if _sum["stale"] > 0:
+        try:
+            _ans = input(
+                f"{CYAN}Файлы с устаревшим UUID ({_sum['stale']} шт.) будут "
+                f"пересозданы под актуального пользователя — продолжить? [Y/n]:{NC}"
+            ).strip().lower()
+        except KeyboardInterrupt:
+            return
+        if _ans in ("n", "no", "н", "нет"):
+            return
+        print()
+
     _box_top(f"  {CYAN}FUZZER — РЕЖИМ B: ТЕСТ С КЛИЕНТА{NC}")
     _box_desc(
         "Генерируются конфиги для всех комбинаций матрицы. "

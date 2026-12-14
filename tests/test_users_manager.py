@@ -13,6 +13,11 @@ Unit-тесты для chimera/modules/users_manager.py — управление
   5. _unified_load_users — объединение пользователей из users.json + config.json.
   6. _unified_save_users — синхронизация в users.json + config.json.
   7. _unified_show_links — генерация IPv4/IPv6/Domain ссылок для пользователя.
+  8. rebind_after_user_delete — баг 1.2: перепривязка/очистка state.json['uuid']
+     + чистка tg_client_bot_map.json при удалении пользователя (идемпотентность,
+     отсутствующие файлы, disabled/iOS-shadow исключаются).
+  9. do_user_delete — end-to-end (баг 1.2): удаление перепривязывает state и
+     чистит карту TG-бота.
 """
 from __future__ import annotations
 
@@ -1122,6 +1127,277 @@ class TestUsersGenLink(unittest.TestCase):
         self._state.write_text(json.dumps({}))
         link = _users_gen_link(self._cfg, "u", "e@x")
         self.assertEqual(link, "")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  rebind_after_user_delete — баг 1.2: висячие привязки удалённого юзера
+# ══════════════════════════════════════════════════════════════════════════════
+class TestRebindAfterUserDelete(unittest.TestCase):
+    """rebind_after_user_delete: state.json['uuid'] перепривязывается/
+    очищается при удалении привязанного пользователя; tg_client_bot_map
+    вычищается от записей-трупов. Идемпотентно, отсутствующие файлы —
+    не ошибка."""
+
+    UUID_DEAD  = "deadbeef-0000-0000-0000-000000000000"
+    UUID_A     = "aaaaaaaa-0000-0000-0000-000000000001"
+    UUID_B     = "bbbbbbbb-0000-0000-0000-000000000002"
+
+    def setUp(self):
+        self._fake_core = _setup_core_in_sysmodules()
+        self._tmpdir = tempfile.mkdtemp()
+        self._state     = Path(self._tmpdir) / "state.json"
+        self._users     = Path(self._tmpdir) / "users.json"
+        self._map_file  = Path(self._tmpdir) / "tg_client_bot_map.json"
+        # fake core: STATE_FILE/USERS_FILE → tmp (как TestUsersLoad)
+        self._fake_core.STATE_FILE = self._state
+        self._fake_core.USERS_FILE = self._users
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _write_state(self, uuid_val, email="le@example.com",
+                     user_email="gone@example.com"):
+        self._state.write_text(json.dumps({
+            "domain": "vpn.example.com",
+            "uuid": uuid_val,
+            "email": email,
+            "user_email": user_email,
+            "fingerprint": "chrome",
+        }))
+
+    def _write_users(self, users):
+        self._users.write_text(json.dumps(users))
+
+    def _write_map(self, entries):
+        self._map_file.write_text(json.dumps(entries, indent=2))
+
+    def _tg_patches(self):
+        return (
+            patch("chimera.modules.tg_client_bot._CLIENT_MAP_FILE", self._map_file),
+            patch("chimera.modules.tg_client_bot._USERS_FILE", self._users),
+        )
+
+    def test_rebinds_state_uuid_to_first_remaining_user(self):
+        """state.uuid == uuid удалённого, есть оставшиеся → перепривязка
+        на первого пользователя users.json + пояснение (uuid_note)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_DEAD, user_email="default.user@example.com")
+        self._write_users([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+            {"uuid": self.UUID_B, "email": "bob@example.com", "name": "bob"},
+        ])
+        self._write_map({})
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", st)
+        self.assertIn("alice@example.com", st["uuid_note"])
+        # остальные ключи state сохранены
+        self.assertEqual(st["domain"], "vpn.example.com")
+        self.assertEqual(st["fingerprint"], "chrome")
+        # email-поля НЕ тронуты (LE-контакт + историческая запись)
+        self.assertEqual(st["email"], "le@example.com")
+        self.assertEqual(st["user_email"], "default.user@example.com")
+
+    def test_clears_state_uuid_when_no_users_left(self):
+        """Живых пользователей не осталось → state['uuid'] очищен с
+        предупреждением (генераторы потребуют выбора)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_DEAD)
+        self._write_users([])
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], "")
+        self.assertIn("uuid_note", st)
+
+    def test_keeps_state_when_uuid_alive(self):
+        """state.uuid указывает на ОСТАВШЕГОСЯ пользователя → state.json
+        не трогаем (даже если email-поля описывали удалённого)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_A, user_email="gone@example.com")
+        self._write_users([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ])
+        before = self._state.read_text()
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_B, "gone@example.com")
+        self.assertEqual(self._state.read_text(), before)
+
+    def test_noop_when_uuid_does_not_match(self):
+        """Удалённый не совпадает с state.uuid/email → state не трогаем."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_A, user_email="alice@example.com")
+        self._write_users([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ])
+        before = self._state.read_text()
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_B, "stranger@example.com")
+        self.assertEqual(self._state.read_text(), before)
+
+    def test_cleans_tg_map_entries_of_deleted_user(self):
+        """tg_client_bot_map: записи с uuid/email удалённого вычищаются,
+        чужие живые привязки остаются."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_DEAD)
+        self._write_users([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ])
+        self._write_map({
+            "111": {"uuid": self.UUID_DEAD, "email": "default.user@example.com",
+                    "bound_at": "2025-09-01T00:00:00+00:00"},
+            "222": {"uuid": self.UUID_A, "email": "alice@example.com",
+                    "bound_at": "2025-09-02T00:00:00+00:00"},
+        })
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        data = json.loads(self._map_file.read_text())
+        self.assertEqual(list(data.keys()), ["222"])
+        # state перепривязан на оставшегося пользователя
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+
+    def test_idempotent_second_call(self):
+        """Повторный вызов — no-op (state уже перепривязан, карта чиста)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_DEAD)
+        self._write_users([
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ])
+        self._write_map({
+            "111": {"uuid": self.UUID_DEAD, "email": "default.user@example.com",
+                    "bound_at": "t"},
+        })
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        snapshot_state = self._state.read_text()
+        snapshot_map = self._map_file.read_text()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        self.assertEqual(self._state.read_text(), snapshot_state)
+        self.assertEqual(self._map_file.read_text(), snapshot_map)
+
+    def test_missing_files_no_error(self):
+        """Ни state.json, ни users.json, ни карты → тихий no-op
+        (удаление не должно падать на частичных установках)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        self.assertFalse(self._state.exists())
+
+    def test_skips_disabled_and_ios_shadow_for_rebind(self):
+        """Disabled и iOS-shadow не выбираются целью перепривязки: их
+        uuid Xray не принимает (снова мёртвый указатель)."""
+        from chimera.modules.users_manager import rebind_after_user_delete
+        self._write_state(self.UUID_DEAD)
+        self._write_users([
+            {"uuid": "dddddddd-0000-0000-0000-000000000004",
+             "email": "dis@example.com", "name": "dis", "disabled": True},
+            {"uuid": "eeeeeeee-0000-0000-0000-000000000005",
+             "email": "shadow@example.com__ios", "name": "shadow"},
+            {"uuid": self.UUID_A, "email": "alice@example.com", "name": "alice"},
+        ])
+        p = self._tg_patches()
+        with p[0], p[1]:
+            rebind_after_user_delete(self.UUID_DEAD, "default.user@example.com")
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+
+
+class TestUserDeleteRebindIntegration(unittest.TestCase):
+    """do_user_delete end-to-end (баг 1.2): после удаления пользователя,
+    на которого указывал state.json['uuid'], state перепривязан на
+    оставшегося, карта TG-бота вычищена. Паттерн test_ios_shadow_client."""
+
+    UUID_DEAD = "deadbeef-0000-0000-0000-000000000000"
+    UUID_A    = "aaaaaaaa-0000-0000-0000-000000000001"
+
+    def setUp(self):
+        self._fake_core = _setup_core_in_sysmodules()
+        self._tmpdir = tempfile.mkdtemp()
+        self._cfg      = Path(self._tmpdir) / "config.json"
+        self._state    = Path(self._tmpdir) / "state.json"
+        self._users    = Path(self._tmpdir) / "users.json"
+        self._map_file = Path(self._tmpdir) / "tg_client_bot_map.json"
+        self._fake_core.STATE_FILE = self._state
+        self._fake_core.USERS_FILE = self._users
+        self._fake_core._run = MagicMock()
+        # config.json: два клиента — дефолтный (удаляем) + реальный
+        self._cfg.write_text(json.dumps({
+            "inbounds": [{
+                "tag": "vless-in", "protocol": "vless", "port": 443,
+                "settings": {"clients": [
+                    {"id": self.UUID_DEAD, "email": "default.user@example.com",
+                     "flow": "xtls-rprx-vision"},
+                    {"id": self.UUID_A, "email": "alice@example.com",
+                     "flow": "xtls-rprx-vision"},
+                ]},
+            }],
+        }, indent=2))
+        self._users.write_text(json.dumps([
+            {"uuid": self.UUID_DEAD, "email": "default.user@example.com",
+             "name": "default", "created": "2026-01-01"},
+            {"uuid": self.UUID_A, "email": "alice@example.com",
+             "name": "alice", "created": "2026-01-02"},
+        ]))
+        self._state.write_text(json.dumps({
+            "domain": "vpn.example.com",
+            "uuid": self.UUID_DEAD,
+            "user_email": "default.user@example.com",
+        }))
+        self._map_file.write_text(json.dumps({
+            "111": {"uuid": self.UUID_DEAD, "email": "default.user@example.com",
+                    "bound_at": "2025-09-01T00:00:00+00:00"},
+        }, indent=2))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def test_delete_rebinds_state_and_cleans_map(self):
+        from chimera.modules import users_manager
+        with patch.object(users_manager, "_users_get_config",
+                          return_value=self._cfg), \
+             patch.object(users_manager, "_users_apply_config",
+                          lambda cfg: None), \
+             patch.object(users_manager, "_core_module",
+                          return_value=self._fake_core), \
+             patch("chimera.modules.tg_client_bot._CLIENT_MAP_FILE",
+                   self._map_file), \
+             patch("chimera.modules.tg_client_bot._USERS_FILE", self._users), \
+             patch("builtins.input", side_effect=["default.user@example.com", "y"]):
+            try:
+                users_manager.do_user_delete()
+            except StopIteration:
+                pass  # лишние промпты не интересуют этот тест
+
+        # config.json: удалённый исчез, остался реальный
+        cfg = json.loads(self._cfg.read_text())
+        clients = cfg["inbounds"][0]["settings"]["clients"]
+        self.assertEqual([c["email"] for c in clients], ["alice@example.com"])
+
+        # state.json перепривязан на оставшегося пользователя (баг 1.2)
+        st = json.loads(self._state.read_text())
+        self.assertEqual(st["uuid"], self.UUID_A)
+        self.assertIn("uuid_note", st)
+
+        # users.json без удалённого
+        users = json.loads(self._users.read_text())
+        self.assertEqual([u["uuid"] for u in users], [self.UUID_A])
+
+        # tg_client_bot_map вычищен от привязки удалённого (баг 1.2)
+        data = json.loads(self._map_file.read_text())
+        self.assertEqual(data, {})
 
 
 if __name__ == "__main__":

@@ -1,3 +1,45 @@
+# v37: +192 теста — fix(bugreport-2026-12-14): внешний багрепорт,
+# семь позиций. (1.1) PK обходит rkn-guard/AutoBan: tier-порядок INPUT
+# (баны ipban+autoban → wl → SCANNERS-BLOCK → knocked → хвосты → ufw),
+# сет xray_autoban (контейнер AutoBan, snapshot+boot), УСЛОВНЫЕ
+# scanners-правила + pk_ensure_guard_rules (ленивый hook rkn-guard),
+# ДИНАМИЧЕСКАЯ нумерация guard-INSERT (skip не раздвигает tiers —
+# доведка: knocked уезжал под ufw, DROP выше него, knocking умирал),
+# TUI-предупреждение PK+RG+AutoBan, подменю clients_wl в [PK] (Режим A).
+# test_port_knocking +22 (tiers/условные/ensure/re-apply/порядок-в-
+# INPUT-моке с позиционной семантикой -I), test_autoban 3 обновлены
+# (unban чистит зеркало xray_autoban). (1.2) висячий UUID:
+# test_users_manager +9 (удаление → rebind/clear state.json+tg_map),
+# test_fragment_config +17 / test_fragment_presets +4 /
+# test_fragment_fuzzer +5 (валидация живого юзера, выбор, отказ
+# писать мёртвый UUID, writeback в state), test_tg_client_bot +6
+# (чистка мёртвых записей карты). (1.3) ложные ✗ RST на firstLen:
+# test_fragment_log_viewer +20 (границы слов, firstLen-гард, все
+# классы паттернов). (1.4) WARP: test_warp +50 (probe = настоящий
+# WG-handshake через wg set на живом интерфейсе + восстановление
+# endpoint, никакого TCP-гейта; apply-flow пишет конфиг/верифицирует/
+# откатывает; диагностика SELECTIVE разделяет endpoint_dead /
+# service_blocked / not_routed / ok с текстами-рекомендациями;
+# DoH-первый резолв + честный отказ при ошибке, cron-sync с отчётом).
+# (2.3) test_resolv_conf_fix +17 (юниты chimera-dns-fix.service+
+# watchdog.timer ставятся идемпотентно+self-heal; «Зафиксировать
+# resolv.conf → 127.0.0.1» без правки AdGuardHome.yaml; формулировки
+# по install_mode). (3.1) test_aghome_setup +18 (blocking_mode
+# nxdomain для свежих установок, сохранение пользовательского режима
+# при финализации, меню-переключатель 8 + pin R). (3.2)
+# test_connection_audit +21 (классификация входящих/исходящих по
+# inbound-портам Xray из живого конфига, нейтральная метка «исходящее»,
+# «(не сопоставлен)» только для входящих без email). Смежные:
+# test_ipban 61 OK (allowlist-порядок не задет), test_diagnostics 69 +
+# test_diagnostics_errorlog 12 OK (режим-зависимая формулировка DNS
+# Leak в _core), test_rkn_guard 21 + test_user_ip_whitelist 64 OK,
+# test_warp_curated_lists 22 / test_warp_install 11 / test_warp_ssh_
+# guard 32 / test_warp_subnet_table 61 / test_warp_telegram_probe 45 /
+# test_warp_scan_pools 27 / test_fragment_link 43 /
+# test_tg_client_bot_inner_script 22 OK — регресс, зелёные; verify.py
+# 439 OK (10/10); leak_guard 33 OK (LEAK: 0); tests_index FRESH после
+# регена.
+
 # v36: +32 теста (+1 модуль) — fix(mieru): «фантомы Mieru» — юзер
 # удалён из панели, но аккаунт жил в server.json и продолжал
 # принимать подключения (ссылка работала). НОВЫЙ модуль:

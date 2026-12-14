@@ -16,7 +16,13 @@ chimera/modules/connection_audit.py
   • _audit_user_summary()        — сводка по пользователям (email / IP / время)
   • _audit_recent_connections(n) — последние N подключений в хронологии
   • _audit_suspicious()          — топ-IP по ошибкам + последние строки error.log
-  • _audit_active_now()          — `ss -tnp` established соединения с процессом xray
+  • _audit_active_now()          — `ss -tnp` established соединения с процессом
+                                    xray, РАЗДЕЛЁННЫЕ по направлению (баг 3.2):
+                                    «Входящие (клиенты)» — на inbound-портах
+                                    Xray, с email-маппингом; «Исходящие (сервер)»
+                                    — сокеты xray наружу, нейтральная метка
+                                    «исходящее» (метка «(не сопоставлен)» —
+                                    только у входящих без email в access.log)
 
 Точки входа из _core.py:
     from chimera.modules.connection_audit import (
@@ -36,6 +42,7 @@ helpers) — через importlib (lazy binding), как и в других из
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import re
 import time
@@ -48,6 +55,17 @@ from typing import Optional
 # ── Пути access-логов (модуль-level константы — патчатся в тестах) ───────────
 _ACCESS_LOG = Path("/var/log/xray/access.log")
 _ACCESS_LOG_ROTATIONS = 14   # синхронно с setup_logrotate() в _core.py: rotate 14
+
+# ── Конфиг Xray: откуда брать inbound-порты для классификации направления
+# соединений (баг 3.2). Кандидаты — те же, что в _core.py
+# (_xray_config_path_for_verify): /etc/xray/config.json (CONFIG_DIR) и
+# /usr/local/etc/xray/config.json (официальный установщик Xray).
+_XRAY_CONFIG_CANDIDATES = (
+    Path("/etc/xray/config.json"),
+    Path("/usr/local/etc/xray/config.json"),
+)
+# state.json ядра — fallback (server_port), см. _core.py: STATE_FILE.
+_XRAY_STATE_FILE = Path("/var/lib/xray-installer/state.json")
 
 
 # ── Ленивый доступ к ядру ────────────────────────────────────────────────────
@@ -435,19 +453,123 @@ def _audit_suspicious() -> None:
     _box_bottom()
 
 
+# ============================================================================
+#  НАПРАВЛЕНИЕ СОЕДИНЕНИЙ (баг 3.2)
+# ============================================================================
+def _parse_port_spec(spec) -> "set[int]":
+    """Спецификация порта inbound'а Xray → множество int-портов.
+
+    Xray допускает: int (443), str ("443"), диапазон-строку ("1000-1002"),
+    список ([443, 8443]). Некорректное/пустое → пустое множество.
+    """
+    ports: set = set()
+
+    def _add(value) -> None:
+        if isinstance(value, bool):
+            return
+        if isinstance(value, int):
+            if 0 < value < 65536:
+                ports.add(value)
+            return
+        if isinstance(value, str):
+            m = re.fullmatch(r"(\d+)-(\d+)", value.strip())
+            if m:
+                lo, hi = int(m.group(1)), int(m.group(2))
+                if 0 < lo <= hi < 65536:
+                    ports.update(range(lo, hi + 1))
+                return
+            if value.strip().isdigit():
+                _add(int(value.strip()))
+
+    if isinstance(spec, (list, tuple, set)):
+        for item in spec:
+            _add(item)
+    else:
+        _add(spec)
+    return ports
+
+
+def _get_xray_inbound_ports() -> "set[int]":
+    """Inbound-порты Xray из живого конфига (баг 3.2).
+
+    Порядок источников:
+      1. config.json → inbounds[].port (int | "N" | "N-M" | список) —
+         единственный ПОЛНЫЙ источник (все inbound'ы, включая кастомные
+         порты и dokodemo);
+      2. state.json → server_port (fallback: конфиг недоступен/бит);
+      3. пусто → вызывающий код использует эвристику (vps_ip).
+
+    Ошибки (нет файлов, битый JSON, нет поля) молчат: экран аудита
+    доступен и без конфига — просто с менее точной классификацией.
+    """
+    # 1) живой config.json
+    for cand in _XRAY_CONFIG_CANDIDATES:
+        try:
+            if not cand.exists():
+                continue
+            cfg = json.loads(cand.read_text(errors="replace"))
+            inbounds = cfg.get("inbounds") or []
+            ports: set = set()
+            for inb in inbounds:
+                if not isinstance(inb, dict):
+                    continue
+                ports |= _parse_port_spec(inb.get("port"))
+            if ports:
+                return ports
+        except Exception:
+            continue
+    # 2) state.json
+    try:
+        if _XRAY_STATE_FILE.exists():
+            st = json.loads(_XRAY_STATE_FILE.read_text(errors="replace"))
+            return _parse_port_spec(st.get("server_port"))
+    except Exception:
+        pass
+    return set()
+
+
+def _classify_conn_direction(local_ip: str, local_port: int,
+                             inbound_ports: "set[int]",
+                             vps_ip: str = "") -> str:
+    """Направление TCP-соединения процесса xray: "in" | "out".
+
+    Основной сигнал (inbound-порты известны): локальный порт ∈ портам,
+    на которых xray ПРИНИМАЕТ клиентов. Исходящие сокеты xray всегда
+    имеют ЭФЕМЕРНЫЙ локальный порт (ip_local_port_range 32768-60999) —
+    совпадение с inbound-портом практически исключено.
+
+    Fallback (порты определить не удалось — нет config.json/state.json):
+    старая эвристика «локальный адрес = IP сервера → входящее». Она
+    склонна ошибаться на исходящих (у них local_ip ТОЖЕ = IP сервера) —
+    поэтому вызывающий код в этом режиме рисует подсказку-предупреждение.
+
+    Чистая функция (без побочных эффектов) — легко тестируется.
+    """
+    if inbound_ports:
+        return "in" if local_port in inbound_ports else "out"
+    if vps_ip and local_ip == vps_ip:
+        return "in"
+    return "out"
+
+
 def _audit_active_now() -> None:
-    """Показывает активные TCP-соединения процесса xray с привязкой к VLESS-юзерам.
+    """Активные TCP-соединения xray, РАЗДЕЛЁННЫЕ по направлению (баг 3.2).
 
     Алгоритм:
       1. ss -tnpH state established → все TCP-соединения в состоянии ESTABLISHED.
       2. Фильтр по процессу xray (по users:(("xray",...)) ).
       3. Парсинг через regex — надёжно работает на всех версиях iproute2
          (старые с 1 числовым столбцом Recv-Q, новые с Recv-Q + Send-Q).
-      4. Для каждого соединения: если локальный порт = 443 (или другой VLESS
-         inbound), то удалённый адрес = клиентский IP.
+      4. Классификация направления (_classify_conn_direction): локальный
+         порт ∈ inbound-портам Xray (из живого config.json/state.json) →
+         «Входящие (клиенты)»; иначе (эphemeral локальный порт) →
+         «Исходящие (сервер)».
       5. Через _parse_access_log() строим map: client_IP → email (по последним
-         записям access.log). Сопоставляем — получаем email юзера для каждого
-         активного соединения.
+         записям access.log). Email сопоставляется ТОЛЬКО входящим —
+         исходящие принадлежат мультиплексированному трафику всех юзеров.
+      6. Таблица рисуется ДВУМЯ секциями; у исходящих нейтральная метка
+         «исходящее» вместо тревожной «(не сопоставлен)» (её настоящая
+         роль — входящее соединение на inbound-порту без email в логе).
     """
     core = _core_module()
     _box_top    = core._box_top
@@ -513,18 +635,17 @@ def _audit_active_now() -> None:
         except Exception:
             pass
 
-        # Внешний IP VPS (чтобы отличать входящие от исходящих)
+        # Внешний IP VPS — для fallback-эвристики направления (когда
+        # inbound-порты из конфига определить не удалось).
         try:
             from chimera._core import get_server_ip
             vps_ip = get_server_ip("4") or ""
         except Exception:
             vps_ip = ""
 
-        _box_top("Активные соединения Xray")
-        _box_row(f"  {BOLD}{'Локал. адрес':<28} {'Удал. адрес':<28} {'VLESS юзер':<28}{NC}")
-        _box_sep()
-        shown = 0
-        no_email_count = 0
+        # ── Inbound-порты Xray из живого конфига (баг 3.2) ────────────────
+        inbound_ports = _get_xray_inbound_ports()
+        ports_known = bool(inbound_ports)
 
         def _norm_addr_for_display(addr: str) -> str:
             """Нормализация адреса для display в таблице:
@@ -545,82 +666,122 @@ def _audit_active_now() -> None:
                 return addr
             return addr
 
-        for line in lines[:50]:
+        # ── Разбор + классификация всех строк ─────────────────────────────
+        # conn = (local_disp, peer_disp, kind, email)
+        incoming: list = []   # kind="in": клиенты → inbound-порты Xray
+        outgoing: list = []   # kind="out": сокеты, инициированные xray наружу
+        unparsed = 0
+        for line in lines:
             m = pat.match(line.strip())
             if not m:
+                unparsed += 1
                 continue
             local = m.group("local")
             peer  = m.group("peer")
 
-            # Извлекаем IP из peer (без порта, без IPv6-скобок)
-            peer_ip = peer
-            if peer_ip.startswith("["):
-                peer_ip = peer_ip[1:].split("]")[0]
+            # IP+порт из адресов (без IPv6-скобок, ::ffff: нормализуется)
+            def _ip_of(addr: str) -> str:
+                if addr.startswith("["):
+                    ip = addr[1:].split("]")[0]
+                else:
+                    ip = addr.rsplit(":", 1)[0]
+                if ip.startswith("::ffff:"):
+                    ip = ip[7:]
+                return ip
+
+            def _port_of(addr: str) -> int:
+                tail = addr.split("]", 1)[1] if addr.startswith("[") else addr
+                try:
+                    return int(tail.rsplit(":", 1)[1])
+                except (IndexError, ValueError):
+                    return 0
+
+            local_ip = _ip_of(local)
+            local_port = _port_of(local)
+            peer_ip = _ip_of(peer)
+
+            kind = _classify_conn_direction(local_ip, local_port,
+                                            inbound_ports, vps_ip)
+            if kind == "in":
+                incoming.append((local, peer, peer_ip))
             else:
-                peer_ip = peer_ip.rsplit(":", 1)[0]
-            if peer_ip.startswith("::ffff:"):
-                peer_ip = peer_ip[7:]
+                outgoing.append((local, peer))
 
-            # Если локальный адрес = VPS IP — значит это входящее соединение
-            # от клиента (peer = клиентский IP). Иначе — исходящее от Xray.
-            local_ip = local
-            if local_ip.startswith("["):
-                local_ip = local_ip[1:].split("]")[0]
-            else:
-                local_ip = local_ip.rsplit(":", 1)[0]
-            if local_ip.startswith("::ffff:"):
-                local_ip = local_ip[7:]
+        # ── Отрисовка: ДВЕ секции ─────────────────────────────────────────
+        _MAX_PER_SECTION = 25   # суммарный бюджет строк ≈ прежние 50
 
-            # Определяем email юзера по клиентскому IP
-            email = ""
-            if vps_ip and local_ip == vps_ip:
-                # Входящее соединение: peer = клиент
-                email = ip_to_email.get(peer_ip, "")
-            else:
-                # Исходящее соединение: local = клиент (Xray к exit-ноде)
-                email = ip_to_email.get(local_ip, "")
+        _box_top("Активные соединения Xray")
 
-            if not email:
-                no_email_count += 1
-                email_display = f"{DIM}(не сопоставлен){NC}"
-            else:
-                email_display = f"{YELLOW}{email[:26]}{NC}"
+        def _email_cell(local_disp: str, peer_disp: str, email: str) -> str:
+            """Третья колонка ВХОДЯЩИХ с динамическим обрезанием (layout ≤ 66).
 
-            # Нормализуем для display — убираем IPv4-mapped IPv6 overhead
-            # чтобы строка помещалась в box width 66.
-            local_disp = _norm_addr_for_display(local)
-            peer_disp  = _norm_addr_for_display(peer)
-
-            # Динамическое обрезание email — чтобы вся строка помещалась в box.
-            # Раньше использовался padding {local:<28}, который делал короткие IPv4
-            # адреса (19 chars) padded до 28 chars — суммарная длина строки получалась
-            # 86 chars и не помещалась в box width 66 → email уезжал на новую строку.
-            # Теперь: убираем padding, считаем доступное место под email динамически.
-            # Layout: 2 leading + local + 1 sep + peer + 1 sep + email ≤ 66
+            email="" → «(не сопоставлен)» — настоящая роль этой метки:
+            входящее соединение на inbound-порту, чей IP не найден в
+            access.log (loglevel < info / давняя ротация).
+            """
             local_w = len(local_disp)
             peer_w = len(peer_disp)
-            max_email = max(8, 62 - local_w - peer_w)  # минимум 8, иначе будет пусто
-            max_email = min(max_email, 26)              # не больше 26
-            if not email:
-                email_short = "(не сопоставлен)"
-            elif len(email) > max_email:
-                email_short = email[:max_email - 1] + "…"
-            else:
-                email_short = email
-            email_display = f"{YELLOW}{email_short}{NC}" if email else f"{DIM}{email_short}{NC}"
+            max_email = max(8, 62 - local_w - peer_w)
+            max_email = min(max_email, 26)
+            if email:
+                label = (email[:max_email - 1] + "…") if len(email) > max_email \
+                    else email
+                return f"{YELLOW}{label}{NC}"
+            return f"{DIM}(не сопоставлен){NC}"
 
-            _box_row(
-                f"  {CYAN}{local_disp}{NC} {GREEN}{peer_disp}{NC} {email_display}"
-            )
-            shown += 1
+        # Секция 1: входящие (клиенты)
+        _box_row(f"  {BOLD}ВХОДЯЩИЕ — клиенты → inbound Xray{NC} "
+                 f"{DIM}(порты: {', '.join(str(p) for p in sorted(inbound_ports)) or '?'}){NC}")
+        if incoming:
+            for local, peer, peer_ip in incoming[:_MAX_PER_SECTION]:
+                local_disp = _norm_addr_for_display(local)
+                peer_disp = _norm_addr_for_display(peer)
+                email = ip_to_email.get(peer_ip, "")
+                cell = _email_cell(local_disp, peer_disp, email)
+                _box_row(f"  {CYAN}{local_disp}{NC} {GREEN}{peer_disp}{NC} {cell}")
+            if len(incoming) > _MAX_PER_SECTION:
+                _box_row(f"  {DIM}…и ещё {len(incoming) - _MAX_PER_SECTION} "
+                         f"входящих{NC}")
+        else:
+            _box_row(f"  {DIM}нет входящих клиентских соединений{NC}")
 
-        if shown == 0:
-            _box_row(f"  {DIM}Не удалось распарсить ни одной строки ss{NC}")
-            _box_row(f"  {DIM}(проверьте формат вывода `ss -tnpH`){NC}")
         _box_sep()
-        _box_row(f"  {DIM}Всего: {len(lines)} соединений (показано {shown}){NC}")
+
+        # Секция 2: исходящие (сервер)
+        _box_row(f"  {BOLD}ИСХОДЯЩИЕ — Xray → наружу{NC} "
+                 f"{DIM}(трафик юзеров к сайтам/exit-нодам){NC}")
+        if outgoing:
+            for local, peer in outgoing[:_MAX_PER_SECTION]:
+                local_disp = _norm_addr_for_display(local)
+                peer_disp = _norm_addr_for_display(peer)
+                # нейтральная метка: сокет принадлежит мультиплексированному
+                # трафику — приписать его конкретному юзеру нельзя
+                cell = f"{DIM}исходящее{NC}"
+                _box_row(f"  {DIM}{local_disp}{NC} {CYAN}{peer_disp}{NC} {cell}")
+            if len(outgoing) > _MAX_PER_SECTION:
+                _box_row(f"  {DIM}…и ещё {len(outgoing) - _MAX_PER_SECTION} "
+                         f"исходящих{NC}")
+        else:
+            _box_row(f"  {DIM}нет исходящих соединений{NC}")
+
+        # ── Итоги ──────────────────────────────────────────────────────────
+        shown = (min(len(incoming), _MAX_PER_SECTION)
+                 + min(len(outgoing), _MAX_PER_SECTION))
+        no_email_count = sum(1 for _, _, peer_ip in incoming
+                             if not ip_to_email.get(peer_ip))
+        _box_sep()
+        _box_row(f"  {DIM}Всего: {len(lines)} соединений — входящих: "
+                 f"{len(incoming)}, исходящих: {len(outgoing)}"
+                 f"{f', показано {shown}' if shown < len(lines) else ''}{NC}")
+        if unparsed:
+            _box_row(f"  {DIM}не распознано строк ss: {unparsed}{NC}")
+        if not ports_known:
+            _box_row(f"  {YELLOW}⚠ inbound-порты Xray не определены "
+                     f"(config.json/state.json недоступны) —{NC}")
+            _box_row(f"  {YELLOW}разделение по эвристике «локальный адрес = "
+                     f"IP сервера»{NC}")
         if no_email_count > 0:
-            _box_row(f"  {DIM}Без email: {no_email_count} (нет в access.log или loglevel < info){NC}")
+            _box_row(f"  {DIM}Входящих без email: {no_email_count} (нет в access.log или loglevel < info){NC}")
         if not ip_to_email:
             _box_row()
             _box_row(f"  {YELLOW}⚠ access.log пуст или loglevel < info — email не сопоставлены{NC}")
