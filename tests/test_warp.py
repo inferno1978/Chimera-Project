@@ -431,9 +431,13 @@ class TestProbeEndpointHandshake(_ProbeCase):
         self.assertEqual(res["status"], "dead")
         self.assertIn("handshake", res["reason"])
         self.assertIn("не проходит", res["reason"])
-        # bounded: 12.0 c / 0.5 c = 24 poll-итерации (окно 5→12 с, ≥2×REKEY:
-        # ретрансмит initiation на 5-й секунде обязан попадать в окно)
-        self.assertEqual(len(fake_time.sleeps), 24, msg=fake_time.sleeps)
+        # bounded: 12.0 с × 2 попытки / 0.5 с = 48 poll-итераций
+        # (окно 12 с ≥ 2×REKEY_TIMEOUT — ретрансмит initiation успевает;
+        #  между попытками пир пересоздаётся — свежий initiation)
+        expected = int(self.warp.ENDPOINT_HANDSHAKE_WAIT_SEC
+                       / self.warp.ENDPOINT_HANDSHAKE_POLL_SEC) \
+            * self.warp.ENDPOINT_HANDSHAKE_RETRIES
+        self.assertEqual(len(fake_time.sleeps), expected, msg=fake_time.sleeps)
         # исходный endpoint всё равно восстановлен
         restore = [s for s in runner.wg_sets
                    if "endpoint 162.159.192.1:2408" in s]

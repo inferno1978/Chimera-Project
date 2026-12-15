@@ -861,6 +861,460 @@ class TestGeneratedNodeBoard(unittest.TestCase):
         ast.parse(self._script())
 
 
+class TestDeployHelperScripts(unittest.TestCase):
+    """Модульный _deploy_helper_scripts (инцидент 15.12.2026).
+
+    chimera-remote-cmd.py / chimera-remote-status.py нужны ботам в
+    /usr/local/bin, но раньше их не деплоил НИКТО — все каскадные
+    секции админ-бота сыпали «[Errno 2] No such file or directory».
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._dst = self._tmpdir / "bin"
+        self._dst.mkdir()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _deploy(self, src_roots=None):
+        from chimera.modules.tg_bot import _deploy_helper_scripts
+        if src_roots is None:
+            src_roots = [_PROJECT_ROOT]
+        return _deploy_helper_scripts(dst_root=self._dst, src_roots=src_roots)
+
+    def test_deploys_both_scripts_from_repo_tree(self):
+        """Оба helper'а копируются из scripts/ проекта с правами 0o755."""
+        status = self._deploy()
+        self.assertEqual(status["chimera-remote-cmd.py"], "deployed")
+        self.assertEqual(status["chimera-remote-status.py"], "deployed")
+        for name in ("chimera-remote-cmd.py", "chimera-remote-status.py"):
+            dst = self._dst / name
+            self.assertTrue(dst.is_file(), f"{name} не задеплоен")
+            src = _PROJECT_ROOT / "scripts" / name
+            self.assertEqual(dst.read_bytes(), src.read_bytes(),
+                             f"{name}: содержимое отличается от источника")
+            self.assertEqual(dst.stat().st_mode & 0o111, 0o111,
+                             f"{name}: нет исполняемого бита")
+
+    def test_idempotent_kept_and_mtime_untouched(self):
+        """Повторный деплой — «kept», файл не переписывается (mtime тот же)."""
+        self._deploy()
+        before = (self._dst / "chimera-remote-cmd.py").stat().st_mtime_ns
+        status = self._deploy()
+        self.assertEqual(status["chimera-remote-cmd.py"], "kept")
+        self.assertEqual(status["chimera-remote-status.py"], "kept")
+        after = (self._dst / "chimera-remote-cmd.py").stat().st_mtime_ns
+        self.assertEqual(before, after, "идемпотентный деплой переписал файл")
+
+    def test_stale_copy_replaced(self):
+        """Отличающееся содержимое в /usr/local/bin — заменяется на источник."""
+        stale = self._dst / "chimera-remote-cmd.py"
+        stale.write_bytes(b"#!/usr/bin/env python3\n# stale old version\n")
+        status = self._deploy()
+        self.assertEqual(status["chimera-remote-cmd.py"], "deployed")
+        src = _PROJECT_ROOT / "scripts" / "chimera-remote-cmd.py"
+        self.assertEqual(stale.read_bytes(), src.read_bytes())
+
+    def test_missing_source_reports_and_skips(self):
+        """Источника нет — «missing-source», файлы не создаются, исключений нет."""
+        empty_root = self._tmpdir / "empty-install"
+        empty_root.mkdir()
+        status = self._deploy(src_roots=[empty_root])
+        self.assertEqual(status["chimera-remote-cmd.py"], "missing-source")
+        self.assertEqual(status["chimera-remote-status.py"], "missing-source")
+        self.assertFalse((self._dst / "chimera-remote-cmd.py").exists())
+
+    def test_install_and_regenerate_call_deploy(self):
+        """Source-scan контракт: установка и перегенерация ОБЕИХ ботов
+        вызывают _deploy_helper_scripts (упущение любой — регресс к Errno 2)."""
+        import ast as _ast
+
+        def _fn_src(path, fn_name):
+            tree = _ast.parse(Path(path).read_text())
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.FunctionDef) and node.name == fn_name:
+                    return node
+            return None
+
+        tg_bot = _PROJECT_ROOT / "chimera" / "modules" / "tg_bot.py"
+        tg_client = _PROJECT_ROOT / "chimera" / "modules" / "tg_client_bot.py"
+        for path, fns in (
+            (tg_bot, ("_install_bot_service", "_regenerate_bot")),
+            (tg_client, ("install_client_bot_service", "regenerate_client_bot")),
+        ):
+            for fn_name in fns:
+                node = _fn_src(path, fn_name)
+                self.assertIsNotNone(node, f"{fn_name} не найден в {path.name}")
+                called = any(
+                    isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)
+                    and n.func.id == "_deploy_helper_scripts"
+                    for n in _ast.walk(node)
+                )
+                self.assertTrue(
+                    called,
+                    f"{path.name}:{fn_name} не вызывает _deploy_helper_scripts — "
+                    "каскадные команды бота снова лягут с Errno 2 "
+                    "(инцидент 15.12.2026)")
+
+
+class TestGeneratedScriptSelfHeal(unittest.TestCase):
+    """Self-heal helper'ов В СГЕНЕРИРОВАННОМ inner-скрипте (инцидент
+    15.12.2026): восстановление chimera-remote-cmd.py локально, автодеплой
+    на peer через SSH и внятные ошибки вместо сырого Errno 2.
+
+    Паттерн TestGeneratedScriptVlessLink: скрипт исполняется через exec(),
+    REMOTE_BIN/INSTALLER_ROOT подменяются на tmp — тесты герметичны
+    (реальный /usr/local/bin не трогается).
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._bin = self._tmpdir / "bin"
+        self._bin.mkdir()
+        self._root = self._tmpdir / "install"
+        self._root.mkdir()
+        self._log = self._tmpdir / "chimera.log"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _ns(self, with_source: bool):
+        """exec inner-скрипта + подмена путей на tmp.
+
+        with_source=True — в дереве установки есть scripts/
+        chimera-remote-cmd.py (self-heal может развернуть).
+        Кандидаты источника сужены до INSTALLER_ROOT — тест не зависит
+        от /opt/chimera и $HOME машины прогона.
+        """
+        from chimera.modules.tg_bot import _generate_bot_script
+        script = _generate_bot_script(
+            {"token": "123456:ABC-DEF", "admin_id": "111111111",
+             "allowed_users": [], "invite_tokens": {}},
+            {"token": "", "chat_id": ""})
+        ns = {}
+        exec(compile(script, "inner_bot.py", "exec"), ns)
+        ns["REMOTE_BIN"] = self._bin
+        ns["REMOTE_CMD"] = self._bin / "chimera-remote-cmd.py"
+        ns["INSTALLER_ROOT"] = self._root
+        ns["LOG_F"] = self._log
+        ns["_local_script_candidates"] = (
+            lambda name: [self._root / "scripts" / name])
+        if with_source:
+            scripts = self._root / "scripts"
+            scripts.mkdir(exist_ok=True)
+            (scripts / "chimera-remote-cmd.py").write_bytes(
+                b"#!/usr/bin/env python3\n# fake remote-cmd for self-heal test\n")
+            (scripts / "chimera-remote-status.py").write_bytes(
+                b"#!/usr/bin/env python3\n# fake remote-status for self-heal test\n")
+        return ns
+
+    # ── маркеры структуры ──────────────────────────────────────────────────
+
+    def test_selfheal_helpers_present(self):
+        """Хелперы self-heal + константы в сгенерированном скрипте."""
+        ns = self._ns(with_source=False)
+        for name in ("_ensure_local_script", "_deploy_script_to_peer",
+                     "_is_missing_script_error", "_local_script_candidates"):
+            self.assertIn(name, ns, f"{name} отсутствует в inner-скрипте")
+        self.assertIn("_REMOTE_CMD_MISSING_HINT", ns)
+        self.assertTrue(str(ns["REMOTE_CMD"]).endswith("chimera-remote-cmd.py"))
+        # INSTALLER_ROOT — реальный корень на момент генерации (не пустышка)
+        self.assertTrue(ns["INSTALLER_ROOT"].is_absolute())
+
+    # ── _ensure_local_script ───────────────────────────────────────────────
+
+    def test_ensure_local_script_present_true(self):
+        """Скрипт уже на месте — True, ничего не делает."""
+        ns = self._ns(with_source=True)
+        (self._bin / "chimera-remote-cmd.py").write_bytes(b"#!/usr/bin/env python3\n# existing\n")
+        self.assertTrue(ns["_ensure_local_script"]("chimera-remote-cmd.py"))
+        # содержимое не тронуто (это НЕ источник)
+        self.assertIn(b"existing",
+                      (self._bin / "chimera-remote-cmd.py").read_bytes())
+
+    def test_ensure_local_script_deploys_from_installer_tree(self):
+        """Скрипта нет — разворачивается из дерева установки (chmod 755)."""
+        ns = self._ns(with_source=True)
+        self.assertFalse((self._bin / "chimera-remote-cmd.py").exists())
+        self.assertTrue(ns["_ensure_local_script"]("chimera-remote-cmd.py"))
+        deployed = self._bin / "chimera-remote-cmd.py"
+        self.assertTrue(deployed.is_file())
+        self.assertEqual(
+            deployed.read_bytes(),
+            (self._root / "scripts" / "chimera-remote-cmd.py").read_bytes())
+        self.assertEqual(deployed.stat().st_mode & 0o111, 0o111)
+
+    def test_ensure_local_script_nowhere_false(self):
+        """Скрипта нет нигде — False без исключений (только лог)."""
+        ns = self._ns(with_source=False)
+        self.assertFalse(ns["_ensure_local_script"]("chimera-remote-cmd.py"))
+        self.assertFalse((self._bin / "chimera-remote-cmd.py").exists())
+
+    def test_ensure_local_script_empty_file_replaced(self):
+        """Пустой файл (0 байт) считается отсутствующим — заменяется."""
+        ns = self._ns(with_source=True)
+        (self._bin / "chimera-remote-cmd.py").write_bytes(b"")
+        self.assertTrue(ns["_ensure_local_script"]("chimera-remote-cmd.py"))
+        self.assertGreater(
+            (self._bin / "chimera-remote-cmd.py").stat().st_size, 0)
+
+    # ── _is_missing_script_error ───────────────────────────────────────────
+
+    def test_missing_script_error_signatures(self):
+        """Оба реальных формата: root-peer (Errno 2/127) и sudo-peer
+        (sudo: command not found); прочие ошибки — False."""
+        ns = self._ns(with_source=False)
+        f = ns["_is_missing_script_error"]
+        self.assertTrue(f(
+            "/usr/local/bin/chimera-remote-cmd.py: No such file or directory",
+            "chimera-remote-cmd.py"))
+        self.assertTrue(f(
+            "sudo: /usr/local/bin/chimera-remote-cmd.py: command not found",
+            "chimera-remote-cmd.py"))
+        self.assertFalse(f("ssh: connect to host 1.2.3.4: Connection timed out",
+                           "chimera-remote-cmd.py"))
+        self.assertFalse(f(None, "chimera-remote-cmd.py"))
+        self.assertFalse(f("", "chimera-remote-cmd.py"))
+
+    # ── _deploy_script_to_peer ─────────────────────────────────────────────
+
+    def test_deploy_to_peer_root_argv(self):
+        """Root-peer: tee + chmod, без sudo; контент передаётся в stdin."""
+        import types as _types
+        from subprocess import CompletedProcess
+        ns = self._ns(with_source=True)
+        ns["_ensure_local_script"]("chimera-remote-cmd.py")
+        calls = []
+
+        def _fake_run(*a, **kw):
+            calls.append((a, kw))
+            return CompletedProcess(args=list(a[0]) if a else [], returncode=0)
+
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        peer = {"host": "203.0.113.9", "user": "root", "port": 22, "sudo": False}
+        self.assertTrue(ns["_deploy_script_to_peer"](peer, "chimera-remote-cmd.py"))
+        argv, kwargs = calls[0]
+        ssh_cmd = list(argv[0])
+        self.assertEqual(ssh_cmd[0], "ssh")
+        self.assertIn("203.0.113.9", ssh_cmd)
+        self.assertNotIn("sudo", ssh_cmd)
+        self.assertEqual(
+            ssh_cmd[-1],
+            "tee /usr/local/bin/chimera-remote-cmd.py > /dev/null && "
+            "chmod 755 /usr/local/bin/chimera-remote-cmd.py")
+        self.assertEqual(
+            kwargs.get("input"),
+            (self._bin / "chimera-remote-cmd.py").read_bytes())
+
+    def test_deploy_to_peer_sudo_argv(self):
+        """Sudo-peer: sudo -n tee + sudo -n chmod, target user@host."""
+        import types as _types
+        from subprocess import CompletedProcess
+        ns = self._ns(with_source=True)
+        ns["_ensure_local_script"]("chimera-remote-cmd.py")
+        calls = []
+
+        def _fake_run(*a, **kw):
+            calls.append((a, kw))
+            return CompletedProcess(args=list(a[0]) if a else [], returncode=0)
+
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        peer = {"host": "203.0.113.9", "user": "ops", "port": 2222, "sudo": True}
+        self.assertTrue(ns["_deploy_script_to_peer"](peer, "chimera-remote-cmd.py"))
+        ssh_cmd = list(calls[0][0][0])
+        self.assertIn("ops@203.0.113.9", ssh_cmd)
+        self.assertIn("-p", ssh_cmd)
+        self.assertEqual(
+            ssh_cmd[-1],
+            "sudo -n tee /usr/local/bin/chimera-remote-cmd.py > /dev/null && "
+            "sudo -n chmod 755 /usr/local/bin/chimera-remote-cmd.py")
+
+    def test_deploy_to_peer_empty_host_false(self):
+        """Пир без host — False, subprocess не вызывается."""
+        import types as _types
+        ns = self._ns(with_source=True)
+        ns["_ensure_local_script"]("chimera-remote-cmd.py")
+        calls = []
+        ns["subprocess"] = _types.SimpleNamespace(
+            run=lambda *a, **kw: calls.append((a, kw)))
+        self.assertFalse(ns["_deploy_script_to_peer"]({"host": ""}, "chimera-remote-cmd.py"))
+        self.assertEqual(len(calls), 0)
+
+    # ── _exec_cascade (локальная ветка primary) ────────────────────────────
+
+    def test_exec_cascade_local_missing_script_hint(self):
+        """Скрипта нет и source нет — внятный вердикт вместо Errno 2
+        (регрессия инцидента 15.12.2026: сырой [Errno 2] уходил в чат)."""
+        import types as _types
+        ns = self._ns(with_source=False)
+        calls = []
+        ns["subprocess"] = _types.SimpleNamespace(
+            run=lambda *a, **kw: calls.append((a, kw)))
+        results = ns["_exec_cascade"](None, "f2b")
+        self.assertEqual(len(results), 1)
+        name, result = results[0]
+        self.assertEqual(name, "primary")
+        self.assertFalse(result["ok"])
+        self.assertIn("chimera-remote-cmd.py", result["output"])
+        self.assertNotIn("Errno", result["output"])
+        # локальный exec даже не пытался стартовать
+        self.assertEqual(len(calls), 0)
+
+    def test_exec_cascade_local_selfheal_then_exec(self):
+        """Скрипта нет, но source есть — self-heal разворачивает и команда
+        исполняется (argv[0] = REMOTE_CMD, не хардкод пути)."""
+        import types as _types
+        from subprocess import CompletedProcess
+        ns = self._ns(with_source=True)
+        calls = []
+
+        def _fake_run(*a, **kw):
+            calls.append((a, kw))
+            return CompletedProcess(args=a[0] if a else [], returncode=0,
+                                    stdout='{"ok": true, "output": "fine"}')
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        results = ns["_exec_cascade"](None, "f2b")
+        self.assertEqual(len(results), 1)
+        name, result = results[0]
+        self.assertEqual(name, "primary")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], "fine")
+        # скрипт реально развёрнут self-heal'ом и исполнен
+        self.assertTrue((self._bin / "chimera-remote-cmd.py").is_file())
+        argv = calls[0][0][0]
+        self.assertEqual(str(ns["REMOTE_CMD"]), argv[0])
+        self.assertIn("f2b", argv)
+
+    # ── _exec_remote_via_ssh (retry на peer) ───────────────────────────────
+
+    def test_exec_remote_via_ssh_missing_script_retry(self):
+        """Peer без скрипта: деплой через SSH + повтор — команда проходит."""
+        import types as _types
+        from subprocess import CompletedProcess
+        from unittest.mock import MagicMock
+        ns = self._ns(with_source=True)
+        deploys = MagicMock(return_value=True)
+        ns["_deploy_script_to_peer"] = deploys
+        runs = []
+
+        def _fake_run(cmd, **kw):
+            runs.append(list(cmd))
+            if len(runs) == 1:
+                return CompletedProcess(args=cmd, returncode=127,
+                    stderr="/usr/local/bin/chimera-remote-cmd.py: "
+                           "No such file or directory")
+            return CompletedProcess(args=cmd, returncode=0,
+                                    stdout='{"ok": true, "output": "peer fine"}')
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        peer = {"host": "203.0.113.9", "user": "root", "port": 22, "sudo": False}
+        result = ns["_exec_remote_via_ssh"](peer, "f2b")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], "peer fine")
+        self.assertEqual(deploys.call_count, 1)
+        self.assertEqual(len(runs), 2, "после деплоя — ровно один повтор")
+
+    def test_exec_remote_via_ssh_other_error_no_retry(self):
+        """Недоступность peer — НЕ триггерит автодеплой (только missing-script)."""
+        import types as _types
+        from subprocess import CompletedProcess
+        from unittest.mock import MagicMock
+        ns = self._ns(with_source=True)
+        deploys = MagicMock(return_value=True)
+        ns["_deploy_script_to_peer"] = deploys
+        ns["subprocess"] = _types.SimpleNamespace(
+            run=lambda cmd, **kw: CompletedProcess(
+                args=cmd, returncode=255,
+                stderr="ssh: connect to host 203.0.113.9 port 22: "
+                       "Connection timed out"))
+        peer = {"host": "203.0.113.9", "user": "root", "port": 22, "sudo": False}
+        result = ns["_exec_remote_via_ssh"](peer, "f2b")
+        self.assertFalse(result["ok"])
+        self.assertIn("SSH exit=255", result["output"])
+        deploys.assert_not_called()
+
+    def test_exec_remote_via_ssh_deploy_fails_friendly_error(self):
+        """Деплой не удался — внятная причина с рецептом, не сырой stderr."""
+        import types as _types
+        from subprocess import CompletedProcess
+        from unittest.mock import MagicMock
+        ns = self._ns(with_source=True)
+        ns["_deploy_script_to_peer"] = MagicMock(return_value=False)
+        ns["subprocess"] = _types.SimpleNamespace(
+            run=lambda cmd, **kw: CompletedProcess(
+                args=cmd, returncode=127,
+                stderr="/usr/local/bin/chimera-remote-cmd.py: "
+                       "No such file or directory"))
+        peer = {"host": "203.0.113.9", "user": "root", "port": 22, "sudo": False}
+        result = ns["_exec_remote_via_ssh"](peer, "f2b")
+        self.assertFalse(result["ok"])
+        self.assertIn("не установлен на peer", result["output"])
+        self.assertIn("scripts/chimera-remote-cmd.py", result["output"])
+
+    # ── _remote_status_dict (sudo-сигнатура + retry) ───────────────────────
+
+    def test_remote_status_dict_sudo_missing_retry(self):
+        """Sudo-peer без remote-status.py (sudo: command not found) —
+        деплой + повтор собирает сводку."""
+        import types as _types
+        from subprocess import CompletedProcess
+        from unittest.mock import MagicMock
+        ns = self._ns(with_source=True)
+        ns["_deploy_script_to_peer"] = MagicMock(return_value=True)
+        runs = []
+
+        def _fake_run(cmd, **kw):
+            runs.append(list(cmd))
+            if len(runs) == 1:
+                return CompletedProcess(args=cmd, returncode=1,
+                    stderr="sudo: /usr/local/bin/chimera-remote-status.py: "
+                           "command not found")
+            return CompletedProcess(args=cmd, returncode=0,
+                                    stdout='{"host": "s2", "xray": "active"}')
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        peer = {"host": "203.0.113.9", "user": "ops", "port": 22,
+                "sudo": True, "name": "Server 2"}
+        data = ns["_remote_status_dict"](peer)
+        self.assertNotIn("error", data)
+        self.assertEqual(data["name"], "Server 2")
+        self.assertEqual(data["ip"], "203.0.113.9")
+        self.assertFalse(data["local"])
+        self.assertEqual(len(runs), 2)
+
+    # ── _fetch_remote_config (retry) ───────────────────────────────────────
+
+    def test_fetch_remote_config_missing_script_retry(self):
+        """Фетч конфига с peer без скрипта — деплой + повтор отдаёт конфиг."""
+        import types as _types
+        from subprocess import CompletedProcess
+        from unittest.mock import MagicMock
+        ns = self._ns(with_source=True)
+        ns["_deploy_script_to_peer"] = MagicMock(return_value=True)
+        runs = []
+        inner = '{"vless": "vless://link"}'
+
+        def _fake_run(cmd, **kw):
+            runs.append(list(cmd))
+            if len(runs) == 1:
+                return CompletedProcess(args=cmd, returncode=127,
+                    stderr="bash: /usr/local/bin/chimera-remote-cmd.py: "
+                           "No such file or directory")
+            return CompletedProcess(args=cmd, returncode=0,
+                                    stdout='{"ok": true, "output": '
+                                           + f'"{inner.replace(chr(34), chr(92)+chr(34))}"'
+                                           + '}')
+        ns["subprocess"] = _types.SimpleNamespace(run=_fake_run)
+        peer = {"host": "203.0.113.9", "user": "root", "port": 22, "sudo": False}
+        cfg = ns["_fetch_remote_config"](peer)
+        self.assertNotIn("error", cfg)
+        self.assertEqual(cfg["vless"], "vless://link")
+        self.assertEqual(len(runs), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

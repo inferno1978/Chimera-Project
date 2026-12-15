@@ -1,26 +1,26 @@
-# v39: +62 теста (+2 модуля) — feat(warp-health/awg): движок слоёных
-# вердиктов L0-L4 + транспорт WARP-over-AmneziaWG — лечение «одинакового
-# варнинга на всех эндпоинтах» и слепоты Endpoint Manager. НОВЫЕ модули:
-# test_warp_endpoint_health +35 (настройки/вердикты working-torn_down-
-# dead-unverified/скоринг с весами/фильтры colo+страны/парсер ping/
-# отчёт-дедуп+журнал/жизненный цикл wg-probe с ПОРЯДКОМ команд и cleanup/
-# t0-гард/монитор с анти-флапом и FULL-отказом/cron-файл); test_warp_awg
-# +27 (пресеты БЕЗ S1-S4/H1-H4 — пир CF vanilla-WG, ground truth warpscout
-# -p awg; билдеры junk DNS/STUN/QUIC/SIP; round-trip конфига add↔strip
-# побайтово; юнит с ЯВНЫМ путём + state; scout/probe junk-аргументы; CPS;
-# enable/disable с ПОЛНЫМ откатом в обе стороны; движок-first цепочки
-# _change_warp_endpoint; транспорт-aware таблица подсетей). ИНТЕГРАЦИЯ в
-# warp.py: транспорт-хелперы _wg_bin/_wg_link_type/_warp_service_name/
-# _transport_label/_awg_scout_junk_args (все вызовы wg/WG_SERVICE через
-# них), окно handshake 5→12 с + t0-гард, сканер ports/early_stop/
-# hosts_per_subnet/tcp_timeout, CPS-бёрст при AWG, история с метриками
-# (rtt/loss/colo/reason — контракт test_warp обновлён), журнал движка,
-# меню Endpoint Manager 9-12 (здоровье/тест-драйв/диагностика-развилка/
-# отчёт+настройки) + WARP 14 (транспорт) и 15 (движок здоровья),
-# статус-экран runtime≠конфиг/handshake/RX-TX/транспорт, uninstall чистит
-# ОБА юнита + AWG-директивы + state: test_warp 86 OK, warp-семейство
-# (11 модулей) 467 OK — регресс, зелёные; tests_index FRESH после регена.
-
+# v40: +21 тест — fix(tg_bots) helper-деплой (инцидент 15.12.2026: все
+# секции админ-бота сыпали «[Errno 2] No such file or directory:
+# /usr/local/bin/chimera-remote-cmd.py» — скрипт не деплоился никем):
+# авто-деплой chimera-remote-{cmd,status}.py → /usr/local/bin при каждой
+# установке/перегенерации обоих ботов + self-heal в inner-скрипте
+# (локально из дерева установки + автозаливка на peers по SSH stdin→tee
+# + внятные вердикты вместо сырого Errno 2; сигнатуры missing-script
+# root/sudo-пиров, retry-один-раз). test_tg_bot +21 (модульный деплой:
+# идемпотентность/содержимое/0o755/source-scan 4 точек вызова обоих
+# ботов; exec inner-скрипта: ensure/deploy-to-peer/retry-ветки всех
+# четырёх SSH-хелперов). Модули не менялись — манифест-список тот же.
+# v39: +62 теста (+2 модуля) — feat(warp-endpoint-health/warp-awg):
+# движок слоёных вердиктов L0-L4 (baseline/TCP/handshake wg-probe/
+# потери-в-туннеле/скорость), экран здоровья, тест-драйв до применения,
+# диагностика «ничего не работает» (ключи vs UDP vs сеть, альт-аккаунты
+# пула), фоновый монитор с анти-флапом (cron --monitor, FULL — только
+# человек), персистентный отчёт/журнал/настройки; транспорт
+# WARP-over-AmneziaWG (Jc/Jmin/Jmax+I1-I5, БЕЗ S/H — vanilla-WG пир CF,
+# ground truth warpscout), пресеты/кастом, unit chimera-warp-awg с
+# явным путём, CPS-бёрст, wg/awg-абстракция в warp.py + scout-пробы
+# транспорт-aware; окно handshake-пробы 5с→12с×2 (REKEY-ретрансмит
+# успевает) + t0-гард от ложного alive; тест-контракты обновлены.
+# НОВЫЕ модули: test_warp_endpoint_health +35, test_warp_awg +27.
 # v38: +196 тестов (+3 модуля) — feat(warp-pool/ai-probe/exit-memory):
 # смена выходов WARP + точная диагностика Google AI. НОВЫЕ модули:
 # test_ai_probe +62 (анонимная проба Gemini: сессия-поля публичной

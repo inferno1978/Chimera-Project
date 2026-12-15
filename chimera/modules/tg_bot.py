@@ -83,6 +83,76 @@ _BOT_SVC     = Path("/etc/systemd/system/xray-tg-bot.service")
 _BOT_SCRIPT  = Path("/usr/local/bin/xray-tg-bot.py")
 _MONITOR_SVC = Path("/etc/cron.d/xray-tg-monitor")
 
+# ── Авто-деплой helper-скриптов каскада ────────────────────────────────────────
+# Инцидент 15.12.2026 (скрин юзера): админ-бот на свежей установке отвечал
+# на ВСЕ каскадные команды (/geo /f2b /users /ban …) одинаковым
+#   «[Errno 2] No such file or directory: '/usr/local/bin/chimera-remote-cmd.py'»
+# — скрипт нужен и локально (primary), и на peers (SSH-выполнение), но
+# НИКТО его не деплоил: он лежал только в scripts/ дерева проекта.
+# Тот же класс проблемы у chimera-remote-status.py (сводка /status по peers —
+# FAQ утверждал «деплоится автоматически», что не соответствовало коду).
+# Деплоим оба helper'а при каждой (пере)установке бота — идемпотентно,
+# по содержимому (см. _deploy_helper_scripts + self-heal в inner-скрипте).
+_REMOTE_HELPERS    = ("chimera-remote-cmd.py", "chimera-remote-status.py")
+_REMOTE_HELPER_DST = Path("/usr/local/bin")
+
+
+def _deploy_helper_scripts(dst_root: Optional[Path] = None,
+                           src_roots: Optional[list] = None) -> dict:
+    """Деплоит scripts/chimera-remote-{cmd,status}.py → /usr/local/bin.
+
+    Источник — дерево текущей установки (parents[2] от этого файла —
+    канон tg_client_bot.PROJECT_ROOT), фолбэк — /opt/chimera. Идемпотентно:
+    перезапись только при отличии содержимого (mtime без причины не
+    трогаем — боты на peers сверяются по содержимому, а не по дате),
+    права 0o755 (исполняемый, читаемый всеми — peer-сценарий sudo).
+
+    dst_root/src_roots — точки внедрения для тестов (по умолчанию —
+    продовые значения).
+
+    Возвращает {имя_скрипта: "deployed"|"kept"|"missing-source"|"error: …"}.
+    Ошибка деплоя одного скрипта НЕ блокирует остальные и НЕ падает —
+    бот ставится в любом случае (деплой подхватит self-heal при первом
+    каскадном запросе).
+    """
+    here = Path(__file__).resolve()
+    # here = .../chimera/modules/tg_bot.py → parents[2] = корень проекта
+    default_roots = [here.parents[2], Path("/opt/chimera")]
+    roots = list(src_roots) if src_roots is not None else default_roots
+    dst_dir = Path(dst_root) if dst_root is not None else _REMOTE_HELPER_DST
+
+    status: dict = {}
+    for name in _REMOTE_HELPERS:
+        dst = dst_dir / name
+        src = None
+        for root in roots:
+            cand = Path(root) / "scripts" / name
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    src = cand
+                    break
+            except OSError:
+                continue
+        if src is None:
+            status[name] = "missing-source"
+            continue
+        try:
+            data = src.read_bytes()
+            if dst.is_file():
+                try:
+                    if dst.read_bytes() == data:
+                        status[name] = "kept"
+                        continue
+                except OSError:
+                    pass
+            dst.write_bytes(data)
+            dst.chmod(0o755)
+            status[name] = "deployed"
+            _log("SUCCESS", f"helper-деплой: {src} → {dst}")
+        except Exception as e:  # noqa: BLE001 — деплой не должен ронять установку
+            status[name] = f"error: {e}"[:120]
+    return status
+
 # ── box_renderer ───────────────────────────────────────────────────────────────
 from chimera.modules.box_renderer import (
     _box_top, _box_sep, _box_bottom, _box_row, _box_item,
@@ -616,6 +686,14 @@ def _generate_bot_script(bot_cfg: dict, notif_cfg: dict) -> str:
     local_ip   = repr(bot_cfg.get("local_ip", ""))
     state_file   = str(_STATE_FILE)
     bot_file     = str(_BOT_FILE)
+    # Корень установки — для self-heal деплоя helper-скриптов каскада
+    # (инцидент 15.12.2026: chimera-remote-cmd.py не был задеплоен никем —
+    # все каскадные секции бота сыпали [Errno 2]). Канон tg_client_bot
+    # PROJECT_ROOT: путь вычисляется В МОМЕНТ ГЕНЕРАЦИИ (inner-скрипт лежит
+    # в /usr/local/bin — Path(__file__) внутри него бесполезен);
+    # fallback-кандидаты в самом inner-скрипте: /opt/chimera, ~/chimera.
+    installer_root = json.dumps(str(Path(__file__).resolve().parents[2]),
+                                ensure_ascii=False)
 
     script = f'''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -647,6 +725,16 @@ ADMIN_ID = {admin_id}
 CASCADE_PEERS = {cascade_peers}
 LOCAL_NAME = {local_name}
 LOCAL_IP   = {local_ip}
+# ── Helper-скрипты каскада + self-heal (инцидент 15.12.2026) ──────────
+# Каскадные команды (/geo /f2b /users /ban …) исполняют
+# /usr/local/bin/chimera-remote-cmd.py локально (primary) и на peers
+# (SSH); скрипт раньше не деплоился никем — на свежих установках ВСЕ
+# секции бота сыпали «[Errno 2] No such file or directory».
+# INSTALLER_ROOT — корень установки на момент генерации (source для
+# self-heal); REMOTE_BIN — каталог helper'ов (точка внедрения тестов).
+INSTALLER_ROOT = Path({installer_root})
+REMOTE_BIN     = Path("/usr/local/bin")
+REMOTE_CMD     = REMOTE_BIN / "chimera-remote-cmd.py"
 BOT_FILE = Path("{bot_file}")
 STATE_F  = Path("{state_file}")
 LOG_F    = Path("/var/log/chimera.log")
@@ -664,6 +752,112 @@ def _log(msg):
             f.write(f"[{{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}}] [BOT] {{msg}}\\n")
     except Exception:
         pass
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  SELF-HEAL HELPER-СКРИПТОВ КАСКАДА (инцидент 15.12.2026)
+#  chimera-remote-cmd.py / chimera-remote-status.py раньше не деплоились
+#  в /usr/local/bin никем → все каскадные секции сыпали Errno 2. Бот
+#  восстанавливает скрипты сам: локально (из дерева установки) и на
+#  peers (SSH stdin → tee, root или sudo -n).
+# ══════════════════════════════════════════════════════════════════════════════
+
+_REMOTE_CMD_MISSING_HINT = (
+    "chimera-remote-cmd.py отсутствует на этой ноде и не восстановлен "
+    "из дерева установки. Обновите Chimera на сервере (TUI → Обновление) "
+    "или скопируйте scripts/chimera-remote-cmd.py → /usr/local/bin/ "
+    "(chmod 755) и перегенерируйте бота (меню Telegram)."
+)
+
+def _local_script_candidates(name):
+    """Кандидаты исходника helper-скрипта: дерево установки + каноны."""
+    return [
+        INSTALLER_ROOT / "scripts" / name,
+        Path("/opt/chimera/scripts") / name,
+        Path("/root/chimera/scripts") / name,
+        Path.home() / "chimera" / "scripts" / name,
+    ]
+
+def _ensure_local_script(name):
+    """Гарантирует наличие /usr/local/bin/<name> (self-heal).
+
+    При отсутствии/пустом файле — восстановление из кандидатов
+    (дерево установки в первую очередь). Возвращает True, когда
+    скрипт на месте. Ошибки не бросает — только лог.
+    """
+    dst = REMOTE_BIN / name
+    try:
+        if dst.is_file() and dst.stat().st_size > 0:
+            return True
+    except Exception:
+        pass
+    for src in _local_script_candidates(name):
+        try:
+            if not (src.is_file() and src.stat().st_size > 0):
+                continue
+            data = src.read_bytes()
+            dst.write_bytes(data)
+            dst.chmod(0o755)
+            _log(f"self-heal: {{name}} развёрнут из {{src}}")
+            return True
+        except Exception as e:
+            _log(f"self-heal {{name}}: {{src}}: {{e}}")
+    return False
+
+def _deploy_script_to_peer(peer, name):
+    """Заливает локальный helper-скрипт на peer через SSH (stdin → tee).
+
+    Источник — локальная /usr/local/bin/<name> (при отсутствии —
+    self-heal). Root-peer: tee + chmod; sudo-peer: sudo -n. Возвращает
+    True при успехе. Ошибки не бросает — только лог.
+    """
+    if not _ensure_local_script(name):
+        return False
+    local = REMOTE_BIN / name
+    try:
+        data = local.read_bytes()
+    except Exception:
+        return False
+    host = peer.get("host", "")
+    if not host:
+        return False
+    user = peer.get("user", "root")
+    port = peer.get("port", 22)
+    use_sudo = peer.get("sudo", False)
+    ssh_target = f"{{user}}@{{host}}" if user != "root" else host
+    remote_path = f"/usr/local/bin/{{name}}"
+    if use_sudo:
+        remote_cmd = (f"sudo -n tee {{remote_path}} > /dev/null && "
+                      f"sudo -n chmod 755 {{remote_path}}")
+    else:
+        remote_cmd = f"tee {{remote_path}} > /dev/null && chmod 755 {{remote_path}}"
+    ssh_cmd = [
+        "ssh", "-o", "StrictHostKeyChecking=no",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        "-p", str(port), ssh_target, remote_cmd,
+    ]
+    try:
+        r = subprocess.run(ssh_cmd, input=data, capture_output=True, timeout=30)
+        if r.returncode == 0:
+            _log(f"self-heal: {{name}} развёрнут на peer {{host}}")
+            return True
+        _log(f"self-heal peer {{host}}: exit={{r.returncode}}: "
+             f"{{r.stderr.decode('utf-8', 'replace')[:120]}}")
+        return False
+    except Exception as e:
+        _log(f"self-heal peer {{host}}: {{e}}")
+        return False
+
+def _is_missing_script_error(stderr_text, script_name):
+    """True, если ошибка SSH — отсутствие helper-скрипта на peer.
+
+    Покрывает оба реальных формата: root-peer
+    («/usr/local/bin/…: No such file or directory», exit 127) и
+    sudo-peer («sudo: …: command not found», exit 1). Прочие ошибки
+    (таймаут/недоступность/авторизация) — False.
+    """
+    s = (stderr_text or "").lower()
+    return (script_name in s
+            and ("no such file" in s or "not found" in s))
 
 def _bot_load():
     try:
@@ -1015,7 +1209,14 @@ def _remote_status_dict(peer):
     try:
         r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
-            return {{"error": f"exit={{r.returncode}}: {{r.stderr.strip()[:80]}}"}}
+            # Self-heal (инцидент 15.12.2026): на peer нет
+            # chimera-remote-status.py (никем не деплоился) — заливаем
+            # через SSH и повторяем ОДИН раз; прочие ошибки — как раньше.
+            if _is_missing_script_error(r.stderr, "chimera-remote-status.py"):
+                if _deploy_script_to_peer(peer, "chimera-remote-status.py"):
+                    r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                return {{"error": f"exit={{r.returncode}}: {{r.stderr.strip()[:80]}}"}}
         out = r.stdout.strip()
         # Output is single JSON line (chimera-remote-status.py:print(json.dumps(...)))
         try:
@@ -1346,7 +1547,13 @@ def _fetch_remote_config(peer):
     try:
         r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
-            return {{"error": f"SSH exit={{r.returncode}}: {{r.stderr.strip()[:80]}}"}}
+            # Self-heal (инцидент 15.12.2026): на peer нет
+            # chimera-remote-cmd.py — деплой через SSH + один повтор.
+            if _is_missing_script_error(r.stderr, "chimera-remote-cmd.py"):
+                if _deploy_script_to_peer(peer, "chimera-remote-cmd.py"):
+                    r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                return {{"error": f"SSH exit={{r.returncode}}: {{r.stderr.strip()[:80]}}"}}
         out = r.stdout.strip()
         # Output is JSON: wrapper with ok+output keys
         try:
@@ -1536,7 +1743,20 @@ def _exec_remote_via_ssh(peer, command, *cmd_args):
     try:
         r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
-            return {{"ok": False, "output": f"SSH exit={{r.returncode}}: {{r.stderr.strip()[:200]}}"}}
+            # Self-heal (инцидент 15.12.2026): на peer нет
+            # chimera-remote-cmd.py (никем не деплоился) — заливаем
+            # через SSH и повторяем ОДИН раз.
+            if _is_missing_script_error(r.stderr, "chimera-remote-cmd.py"):
+                if _deploy_script_to_peer(peer, "chimera-remote-cmd.py"):
+                    r = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                err = r.stderr.strip()[:200]
+                if _is_missing_script_error(err, "chimera-remote-cmd.py"):
+                    err = ("chimera-remote-cmd.py не установлен на peer "
+                           f"({{host}}) и автодеплой по SSH не удался — "
+                           "обновите Chimera на той ноде или скопируйте "
+                           "scripts/chimera-remote-cmd.py → /usr/local/bin/")
+                return {{"ok": False, "output": f"SSH exit={{r.returncode}}: {{err}}"}}
         out = r.stdout.strip()
         # Try to parse as JSON (chimera-remote-cmd.py returns single JSON line)
         try:
@@ -1563,19 +1783,24 @@ def _exec_cascade(server_target, command, *cmd_args):
     # Primary (local execution через chimera-remote-cmd.py на primary)
     if server_target in (None, "local", "1", "all"):
         primary_name = LOCAL_NAME or "primary"
-        # Execute locally
-        try:
-            local_argv = ["/usr/local/bin/chimera-remote-cmd.py", command] + [str(a) for a in cmd_args]
-            r = subprocess.run(local_argv, capture_output=True, text=True, timeout=30)
-            if r.returncode == 0:
-                try:
-                    result = json.loads(r.stdout.strip().split("\\n")[-1])
-                except Exception:
-                    result = {{"ok": False, "output": f"parse fail: {{r.stdout.strip()[:200]}}"}}
-            else:
-                result = {{"ok": False, "output": f"local exit={{r.returncode}}: {{r.stderr.strip()[:200]}}"}}
-        except Exception as e:
-            result = {{"ok": False, "output": str(e)[:100]}}
+        # Self-heal (инцидент 15.12.2026): скрипт не задеплоен —
+        # восстановить из дерева установки; не вышло — внятный вердикт
+        # вместо сырого «[Errno 2] No such file or directory».
+        if not _ensure_local_script("chimera-remote-cmd.py"):
+            result = {{"ok": False, "output": _REMOTE_CMD_MISSING_HINT}}
+        else:
+            try:
+                local_argv = [str(REMOTE_CMD), command] + [str(a) for a in cmd_args]
+                r = subprocess.run(local_argv, capture_output=True, text=True, timeout=30)
+                if r.returncode == 0:
+                    try:
+                        result = json.loads(r.stdout.strip().split("\\n")[-1])
+                    except Exception:
+                        result = {{"ok": False, "output": f"parse fail: {{r.stdout.strip()[:200]}}"}}
+                else:
+                    result = {{"ok": False, "output": f"local exit={{r.returncode}}: {{r.stderr.strip()[:200]}}"}}
+            except Exception as e:
+                result = {{"ok": False, "output": str(e)[:100]}}
         results.append((primary_name, result))
         if server_target in (None, "local", "1"):
             return results  # only primary
@@ -2537,6 +2762,14 @@ def _install_bot_service(bot_cfg: dict) -> bool:
     _BOT_SCRIPT.write_text(script_content)
     _BOT_SCRIPT.chmod(0o700)
 
+    # Авто-деплой helper-скриптов каскада (инцидент 15.12.2026): без
+    # них все каскадные команды бота отвечали Errno 2. Деплой не должен
+    # ронять установку бота — ошибки глотаются внутри и логируются.
+    try:
+        _deploy_helper_scripts()
+    except Exception as e:  # noqa: BLE001
+        _log("WARN", f"helper-деплой при установке бота: {e}")
+
     svc = (
         "[Unit]\n"
         "Description=VLESS Telegram Config Bot\n"
@@ -2577,6 +2810,12 @@ def _regenerate_bot() -> bool:
     script_content = _generate_bot_script(bot_cfg, notif_cfg)
     _BOT_SCRIPT.write_text(script_content)
     _BOT_SCRIPT.chmod(0o700)
+    # Self-heal helper'ов каскада — вместе с каждой перегенерацией
+    # (инцидент 15.12.2026; идемпотентно — "kept" при свежих копиях).
+    try:
+        _deploy_helper_scripts()
+    except Exception as e:  # noqa: BLE001
+        _log("WARN", f"helper-деплой при перегенерации бота: {e}")
     if _bot_running():
         _run(["systemctl", "restart", "xray-tg-bot"], quiet=True)
         time.sleep(1)

@@ -104,8 +104,11 @@ Primary-бот имеет опциональное поле `cascade_peers` в `
 **Зависимости для cascade_peers:**
 1. Passwordless SSH-ключ на primary к каждому peer (`/root/.ssh/id_ed25519`
    → добавлен в `authorized_keys` на peer)
-2. Скрипт `/usr/local/bin/chimera-remote-status.py` на каждом peer
-   (standalone Python, возвращает JSON со статусом; v3 — с AWG-каскадом)
+2. Скрипты `/usr/local/bin/chimera-remote-status.py` и
+   `/usr/local/bin/chimera-remote-cmd.py` на каждом peer — деплоятся
+   автоматически при установке/обновлении Chimera на ноде (инцидент
+   15.12.2026: раньше не деплоились никем); если на peer скрипта нет —
+   primary-бот зальёт его сам по SSH при первом же запросе (self-heal)
 3. Для non-root SSH user (например `<user>@server3`) — `sudo: true`
    в peer-конфиге, чтобы вызывать скрипт через `sudo -n`
 
@@ -212,8 +215,17 @@ ssh-copy-id <user>@<server3-ip>
 # /root/.ssh/authorized_keys (или /home/<user>/.ssh/authorized_keys)
 ```
 
-Также установить `/usr/local/bin/chimera-remote-status.py` на каждый peer
-(chimera деплоит его автоматически при установке, см. scripts/chimera-remote-status.py).
+Скрипты `/usr/local/bin/chimera-remote-status.py` и
+`/usr/local/bin/chimera-remote-cmd.py` на каждый peer деплоятся
+автоматически при установке/обновлении Chimera и перегенерации ботов
+(инцидент 15.12.2026 — раньше требовалась ручная копия, см. §10 и Q&A).
+Ручная проверка/восстановление на peer:
+```bash
+ls -l /usr/local/bin/chimera-remote-*.py   # должны быть, chmod 755
+# при отсутствии — с ноды с деревом Chimera:
+cp /opt/chimera/scripts/chimera-remote-{cmd,status}.py /usr/local/bin/
+chmod 755 /usr/local/bin/chimera-remote-*.py
+```
 
 ### Шаг 5: Добавить server_ip в telegram.json (для IP в уведомлениях)
 
@@ -487,6 +499,19 @@ ssh <user>@<server3-ip> 'id'    # должно показать uid=1000
 
 На **каждом** сервере должен быть установлен
 `/usr/local/bin/chimera-remote-status.py` (chmod 755, owner root).
+Деплой — автоматический: при установке/обновлении Chimera и при каждой
+(пере)установке/перегенерации TG-ботов модуль копирует оба helper'а из
+`scripts/` дерева проекта (идемпотентно, по содержимому). Если скрипт
+на peer всё же отсутствует (старая установка) — primary-бот при первом
+же `/status` зальёт его сам через SSH (stdin → tee; root-peer и
+sudo-peer) и повторит запрос; в логе появится
+`self-heal: chimera-remote-status.py развёрнут на peer …`.
+
+Рядом живёт второй helper — `/usr/local/bin/chimera-remote-cmd.py`:
+исполнитель каскадных команд бота (/geo /f2b /users /ban /restart
+/logs /traffic …) и выдача конфигов для client-бота (`config`).
+Механика деплоя и self-heal — та же (инцидент 15.12.2026: до фикса
+этот скрипт не деплоился НИКЕМ — все секции бота сыпали Errno 2).
 
 Этот standalone Python-скрипт:
 1. Читает `/var/lib/xray-installer/state.json` (поля protocol_mode,
@@ -620,7 +645,8 @@ Client-бот не имеет ни одной команды, которая м�
 
 | Файл | Назначение |
 |---|---|
-| `/usr/local/bin/chimera-remote-status.py` | Standalone Python-скрипт, возвращает JSON со статусом сервера (вызывается primary-ботом через SSH при /status); v3 — с сегментами mieru/awg каскадов |
+| `/usr/local/bin/chimera-remote-status.py` | Standalone Python-скрипт, возвращает JSON со статусом сервера (вызывается primary-ботом через SSH при /status); v3 — с сегментами mieru/awg каскадов; авто-деплой из scripts/ при установке/обновлении Chimera + self-heal бота (инцидент 15.12.2026) |
+| `/usr/local/bin/chimera-remote-cmd.py` | Standalone-исполнитель каскадных команд (/geo /f2b /users /ban /unban /banlist /whitelist /wl_add /wl_del /restart /reload_nginx /logs /users_active /user /traffic /status /version) и конфиг для client-бота; whitelist-команды без shutdown/reboot; тот же авто-деплой + self-heal |
 
 ### Логи
 
@@ -669,6 +695,25 @@ journalctl -u xray-tg-bot -n 30 --no-pager
 О: `systemctl restart xray-tg-bot` (admin) или `xray-tg-client` (client).
 Systemd-unit имеет `Restart=always` + `RestartSec=10`, так что бот
 должен сам перезапускаться. Если падает в loop — проверь логи.
+
+**В: Все секции бота отвечают «❌ primary — [Errno 2] No such file or
+directory: '/usr/local/bin/chimera-remote-cmd.py'» — что это?**
+О: Инцидент 15.12.2026 (живой скрин): каскадным командам бота нужен
+standalone-исполнитель `/usr/local/bin/chimera-remote-cmd.py`, но до
+фикса его не деплоил НИКТО — на свежих установках все секции (/geo,
+/f2b, /users, /ban…) сыпали одинаковый Errno 2. Лечение тремя слоями:
+(1) авто-деплой обоих helper'ов (cmd + status) при каждой установке/
+обновлении Chimera и перегенерации ботов — из `scripts/` дерева,
+идемпотентно; (2) self-heal бота: при первом каскадном запросе бот
+восстанавливает скрипт из дерева установки сам (в логе —
+`self-heal: chimera-remote-cmd.py развёрнут из …`), а на peers —
+заливает по SSH и повторяет команду; (3) если восстановить не вышло
+(дерева нет) — бот отвечает внятным вердиктом с рецептом вместо
+сырого Errno. Ручной рецепт на проблемной ноде:
+```bash
+cp /opt/chimera/scripts/chimera-remote-cmd.py /usr/local/bin/
+chmod 755 /usr/local/bin/chimera-remote-cmd.py
+```
 
 ### По admin-боту
 

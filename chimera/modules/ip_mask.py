@@ -44,7 +44,9 @@ ipaddress.* в модулях. Wildcard-маска — это лишь НОТА�
 Двойники (SYNC: держать в актуальном состоянии):
     chimera/modules/tg_bot.py        — _normalize_ip_input() в шаблоне бота
                                        (standalone-скрипт, без импортов chimera)
-    scripts/chimera-remote-cmd.py    — _normalize_ip_input() (deployed в /usr/local/bin)
+    scripts/chimera-remote-cmd.py    — _normalize_ip_input() (авто-деплой
+                                       в /usr/local/bin при установке ботов —
+                                       tg_bot._deploy_helper_scripts, инцидент 15.12.2026)
     chimera/modules/autoban.py       — inline-парсер CIDR в cron-скрипте
 Двойники сознательно урезаны (только mask_to_cidr) и помечены комментарием
 «SYNC: ip_mask.py».

@@ -438,6 +438,8 @@ HANDSHAKE_VERIFY_RETRIES      = 3     #  кол-во попыток генера
 # одинаковый варнинг»). 12 с покрывает два ретрансмита — тот же канон,
 # что у движка здоровья (warp_endpoint_health.HANDSHAKE_WINDOW_SEC).
 ENDPOINT_HANDSHAKE_WAIT_SEC   = 12.0  # сек, bounded-ожидание handshake с кандидатом (≥2×REKEY)
+ENDPOINT_HANDSHAKE_RETRIES    = 2     # попыток (между ними пир пересоздаётся —
+                                    # свежий initiation, не ждём REKEY_AFTER_TIME)
 ENDPOINT_HANDSHAKE_POLL_SEC   = 0.5   # сек, интервал опроса latest-handshakes
 ENDPOINT_RESTORE_WAIT_SEC     = 5.0   # сек, bounded-ожидание handshake ИСХОДНОГО endpoint при восстановлении
 WG_IFACE_WAIT_SEC             = 10.0  # сек, ожидание появления интерфейса после systemctl start
@@ -2362,6 +2364,20 @@ def _parse_endpoint_host_port(endpoint: str) -> tuple[Optional[str], Optional[in
     return host, port
 
 
+def _stderr_one_line(err, limit: int = 200) -> str:
+    """stderr → ОДНА строка (инцидент 15.12.2026, скрин юзера:
+    многострочный stderr «forken: Permission denied\\n» уезжал в reason
+    пробы → сообщение «wg-probe не смог проверить (…)» разъезжалось на
+    две строки и ломало разметку меню). Непустые строки схлопываются
+    через ' | ', пробелы нормализуются, обрезка до limit от начала.
+    Пустой/None → ''."""
+    if not err:
+        return ""
+    lines = [" ".join(ln.split()) for ln in str(err).splitlines()
+             if ln.strip()]
+    return " | ".join(lines)[:limit]
+
+
 def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
                              wait_sec: float = ENDPOINT_HANDSHAKE_WAIT_SEC) -> dict:
     """АВТОРИТЕТНАЯ проба живости Endpoint WARP — настоящий WireGuard
@@ -2392,7 +2408,10 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
          REKEY_AFTER_TIME ~120 с. Пересоздание пира сбрасывает сессию, и
          keepalive=1с форсирует initiation в пределах секунды — поэтому
          bounded-ожидание wait_sec реально работает.
-      5. Опрашивает latest-handshakes до появления свежего (>0) значения.
+      5. Опрашивает latest-handshakes до появления значения СВЕЖЕЕ старта
+         попытки (t0-гард: старый handshake исходного пира не считается);
+         до ENDPOINT_HANDSHAKE_RETRIES попыток, между ними пир
+         пересоздаётся (свежий initiation).
       6. В finally ГАРАНТИРОВАННО восстанавливает пир: исходный endpoint,
          исходные allowed-ips, keepalive из конфига; при живом до пробы
          туннеле — ждёт восстановления handshake (bounded) с keepalive=1
@@ -2405,12 +2424,15 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
     Возвращает {"endpoint", "status", "reason"}:
       status="alive"      — handshake с кандидатом подтверждён;
       status="dead"       — кандидат установлен и инициирован, handshake
-                            не прошёл за wait_sec (UDP-путь
-                            до эндпоинта недоступен / порт закрыт);
+                            не прошёл за все попытки (ENDPOINT_HANDSHAKE_RETRIES×
+                            wait_sec; UDP-путь до эндпоинта недоступен /
+                            порт закрыт);
       status="unverified" — проверить невозможно (нет wg-утилиты, нет
                             ключей, интерфейс не поднимается, wg set
-                            отклонил аргументы, домен не резолвится) —
-                            ЧЕСТНАЯ деградация, а не ложный «не отвечает».
+                            отклонил аргументы ИЛИ не смог пересоздать
+                            пира — тогда «dead» был бы ложным, домен
+                            не резолвится) — ЧЕСТНАЯ деградация, а не
+                            ложный «не отвечает».
     """
     out: dict = {"endpoint": endpoint, "status": "unverified", "reason": ""}
 
@@ -2462,8 +2484,19 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
 
     try:
         # Форсируем initiation на кандидате (см. докстринг, шаг 4).
-        _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
-             capture=True, quiet=True, check=False)
+        # Оба wg set обязаны сработать — rc проверяется, а не глотается
+        # (инцидент 15.12.2026 «forken: Permission denied»): тихий отказ
+        # `peer remove` оставляет СТАРУЮ сессию пира — WireGuard трактует
+        # смену endpoint как «роуминг» и не инициирует новый handshake
+        # (REKEY_AFTER_TIME ~120 с ≫ окно пробы) → ложный «dead» для
+        # живого эндпоинта с обвинением «UDP-путь недоступен».
+        r_rm = _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
+                    capture=True, quiet=True, check=False)
+        if r_rm.returncode != 0 and peer_existed:
+            return _unverified(
+                f"wg set не смог удалить пира для пересоздания сессии "
+                f"({_stderr_one_line(r_rm.stderr) or 'неизвестная ошибка'}) — "
+                f"вердикт по handshake невозможен, endpoint не тронут")
         set_args = [wg_bin, "set", WG_INTERFACE, "peer", pub,
                     "endpoint", candidate, "persistent-keepalive", "1"]
         if orig_allowed:
@@ -2473,20 +2506,43 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
         if r_set.returncode != 0:
             return _unverified(
                 f"{wg_bin} set отклонил endpoint {candidate}: "
-                f"{(r_set.stderr or '').strip()[:200] or 'неизвестная ошибка'}")
+                f"{_stderr_one_line(r_set.stderr) or 'неизвестная ошибка'}")
 
-        deadline = time.time() + wait_sec
-        while time.time() < deadline:
-            if _wg_latest_handshake() > 0:
-                out["status"] = "alive"
-                out["reason"] = f"handshake с {candidate} подтверждён (wg latest-handshakes > 0)"
-                return out
-            time.sleep(ENDPOINT_HANDSHAKE_POLL_SEC)
+        # t0-гард: handshake должен быть НОВЕЕ старта пробы. Без него
+        # тихо несработавший `peer remove` оставлял живой handshake
+        # исходного пира → мгновенный ложный «alive» для любого кандидата.
+        # Ретраи: между попытками пир пересоздаётся (свежий initiation).
+        for attempt in range(1, ENDPOINT_HANDSHAKE_RETRIES + 1):
+            t0 = time.time()
+            deadline = t0 + wait_sec
+            while time.time() < deadline:
+                hs = _wg_latest_handshake()
+                if hs > 0 and hs >= int(t0) - 1:
+                    out["status"] = "alive"
+                    out["reason"] = (f"handshake с {candidate} подтверждён "
+                                     f"(попытка {attempt}, latest-handshakes свежее старта пробы)")
+                    return out
+                time.sleep(ENDPOINT_HANDSHAKE_POLL_SEC)
+            if attempt < ENDPOINT_HANDSHAKE_RETRIES:
+                _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
+                     capture=True, quiet=True, check=False)
+                retry_args = [wg_bin, "set", WG_INTERFACE, "peer", pub,
+                              "endpoint", candidate, "persistent-keepalive", "1"]
+                if orig_allowed:
+                    retry_args += ["allowed-ips", ",".join(orig_allowed)]
+                r_retry = _run(retry_args, capture=True, check=False)
+                if r_retry.returncode != 0:
+                    # Пир удалён и НЕ пересоздан: initiation больше нечему
+                    # уходить — «dead» был бы ложным (это мы не смогли, а не
+                    # эндпоинт). Честный unverified, пир вернёт finally.
+                    return _unverified(
+                        f"wg set отклонил повторное создание пира: "
+                        f"{_stderr_one_line(r_retry.stderr) or 'неизвестная ошибка'}")
 
         out["status"] = "dead"
-        out["reason"] = (f"handshake с {candidate} не проходит в течение "
-                         f"{wait_sec:.0f} с — UDP-путь до эндпоинта "
-                         f"недоступен или порт не обслуживает WireGuard")
+        out["reason"] = (f"handshake с {candidate} не проходит "
+                         f"{ENDPOINT_HANDSHAKE_RETRIES}×{wait_sec:.0f} с — "
+                         f"UDP-путь до эндпоинта недоступен или порт не обслуживает WireGuard")
         return out
     finally:
         # ВОССТАНОВЛЕНИЕ исходного runtime-состояния — безусловно, при любом
@@ -3038,8 +3094,9 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
                  f"({probe['reason']}).")
             warn("Рекомендация: возьмите другой эндпоинт/порт из пула — "
                  "Endpoint Manager → «Сканировать заново» (2) или «Таблица "
-                 "подсетей» (8); UDP-эндпоинты, мёртвые для TCP-зонда, теперь "
-                 "проверяются честно.")
+                 "подсетей» (8). Если мёртв и второй кандидат — «Здоровье "
+                 "Endpoint» → диагностика «ничего не работает» (5): отличит "
+                 "мёртвые ключи и блокировку UDP от мёртвого эндпоинта.")
             return False
         if probe["status"] == "unverified":
             info(f"Предварительная handshake-проверка недоступна: {probe['reason']} — "
@@ -3652,9 +3709,11 @@ def _selective_diag_advice(diag: dict) -> tuple[str, list[str]]:
             "Эндпоинт недоступен: WireGuard handshake не проходит "
             f"({detail}).",
             ["Рекомендация: возьмите другой эндпоинт/порт из пула — Endpoint "
-             "Manager → «Сканировать заново» (2) или «Таблица подсетей» (8); "
-             "перед применением каждый кандидат проверяется настоящим "
-             "WireGuard-handshake (UDP), а не TCP-зондом."],
+             "Manager → «Сканировать заново» (2) или «Таблица подсетей» (8). "
+             "Если мёртв и второй кандидат — «Здоровье Endpoint» → «Диагностика "
+             "ничего не работает» (5): отличит мёртвые ключи и блокировку UDP "
+             "от мёртвого эндпоинта (перед применением каждый кандидат "
+             "проверяется настоящим WireGuard-handshake, а не TCP-зондом)."],
         )
     if cls == "not_routed":
         return (
