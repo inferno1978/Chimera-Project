@@ -360,20 +360,30 @@ def probe_endpoint_egress(row: dict, fields: dict, with_tg: bool = True) -> dict
     """Проба ОДНОГО кандидата через временный интерфейс wg-scout:
     handshake + trace (colo/loc/warp) [+ MTProto 5 ДЦ].
 
+    ТРАНСПОРТ-AWARE: тип линка (wireguard/amneziaawg), бинарь (wg/awg) и
+    junk-аргументы обфускации берутся у транспорт-хелперов warp.py
+    (_wg_link_type/_wg_bin/_awg_scout_junk_args) — при включённом
+    WARP-over-AmneziaWG scout поднимается ТЕМ ЖЕ транспортом, что и прод,
+    иначе вердикт таблицы ничего бы не говорил о реальном туннеле. На
+    старых amneziawg-tools (без junk-ключей awg set) — graceful-повтор без
+    junk (пир поднимется с дефолтной обфускацией свежего линка).
+
     row — строка из aggregate_best_per_subnet; результат — её копия,
     дополненная ключами colo / loc / warp_on / trace_err (причина
     «нет trace», см. _trace_via) / probe_ok / tg (dict пробы)
-    / tg_cell. IPv4 туннеля берётся из конфига, а при его отсутствии —
-    с живого wg-warp или стандартный 172.16.0.2 (см. _probe_v4_source):
-    IPv6-only-конфиг больше не отменяет пробу. Trace идёт bind'ом по
-    этому АДРЕСУ (from-правило 140 → таблица 303 → wg-scout — тот же
-    путь, что у MTProto-проб; путь поднимается всегда, не только при
-    with_tg). Все временные маршруты/правила/интерфейс снимаются в
-    finally, поэтому функция безопасна при Ctrl+C и исключениях."""
+    / tg_cell / transport (метка транспорта пробы). IPv4 туннеля берётся
+    из конфига, а при его отсутствии — с живого wg-warp или стандартный
+    172.16.0.2 (см. _probe_v4_source): IPv6-only-конфиг больше не
+    отменяет пробу. Trace идёт bind'ом по этому АДРЕСУ (from-правило 140
+    → таблица 303 → wg-scout — тот же путь, что у MTProto-проб; путь
+    поднимается всегда, не только при with_tg). Все временные
+    маршруты/правила/интерфейс снимаются в finally, поэтому функция
+    безопасна при Ctrl+C и исключениях."""
     out = dict(row)
     out.update({
         "colo": None, "loc": None, "warp_on": False, "probe_ok": False,
         "trace_err": None, "tg": None, "tg_cell": "—",
+        "transport": _warp._transport_label(),
     })
     endpoint = row.get("endpoint")
     if not endpoint or ":" not in endpoint:
@@ -392,14 +402,28 @@ def probe_endpoint_egress(row: dict, fields: dict, with_tg: bool = True) -> dict
             f.write(fields["private_key"] or "")
         os.chmod(keyfile, 0o600)
 
-        # 2. интерфейс + peer (allowed-ips 0.0.0.0/0 — маршрутизацию делаем сами)
-        r_link = _ip(["ip", "link", "add", SCOUT_IFACE, "type", "wireguard"])
+        # 2. интерфейс + peer (allowed-ips 0.0.0.0/0 — маршрутизацию делаем
+        #    сами); тип линка и бинарь — транспорт-aware (wg ↔ awg)
+        link_type = _warp._wg_link_type()
+        wg_bin = _warp._wg_bin()
+        r_link = _ip(["ip", "link", "add", SCOUT_IFACE, "type", link_type])
         if r_link.returncode != 0:
-            _warp.warn(f"Не удалось создать {SCOUT_IFACE}: {r_link.stderr}")
+            _warp.warn(f"Не удалось создать {SCOUT_IFACE} (type {link_type}): "
+                       f"{r_link.stderr}")
             return out
-        _ip(["wg", "set", SCOUT_IFACE, "listen-port", "0",
-             "private-key", keyfile, "peer", fields["public_key"],
-             "endpoint", endpoint, "allowed-ips", "0.0.0.0/0"])
+        set_args = [wg_bin, "set", SCOUT_IFACE, "listen-port", "0",
+                    "private-key", keyfile, "peer", fields["public_key"],
+                    "endpoint", endpoint, "allowed-ips", "0.0.0.0/0"]
+        junk = list(_warp._awg_scout_junk_args())
+        r_set = _ip(set_args + junk) if junk else _ip(set_args)
+        if junk and r_set.returncode != 0:
+            # graceful без junk на старых amneziawg-tools: бинарарь не знает
+            # junk-ключей awg set — повтор БЕЗ них (дефолтная обфускация
+            # свежего линка); проба продолжается, вердикт честнее отказа
+            _warp.warn(f"{wg_bin} set отклонил junk-аргументы (старые "
+                       f"amneziaawg-tools?) — повтор без них: "
+                       f"{(r_set.stderr or '').strip()[:120]}")
+            _ip(set_args)
         _ip(["ip", "addr", "add", f"{v4}/32", "dev", SCOUT_IFACE])
         # MTU как у прода: путь до кандидата уже проверен прод-туннелем с
         # этим MTU (wgcf обычно 1280) — большие пакеты по «узкому» пути
@@ -478,14 +502,15 @@ def probe_endpoint_egress(row: dict, fields: dict, with_tg: bool = True) -> dict
 def rehandshake_prod() -> None:
     """CF-сервер после хендшейков wg-scout считает источником наш ephemeral
     порт (роуминг), прод-сессия мертва до REKEY_AFTER_TIME (~120 с).
-    Лечится рестартом wg-quick@wg-warp (~2 сек): конфиг не менялся,
-    Table=off → wg-quick не трогает main-таблицу, маршруты переприменяет
-    _apply_mode (тот же порядок, что в _change_warp_endpoint)."""
+    Лечится рестартом юнита прод-туннеля (~2 сек; юнит — транспорт-aware:
+    wg-quick@wg-warp / chimera-warp-awg, см. _warp_service_name): конфиг
+    не менялся, Table=off → юнит не трогает main-таблицу, маршруты
+    переприменяет _apply_mode (тот же порядок, что в _change_warp_endpoint)."""
     if not _warp._warp_service_active():
         return
     _warp.info("Возвращаю основной туннель wg-warp (CF видел «роуминг» с "
                f"{SCOUT_IFACE})...")
-    _warp._run(["systemctl", "restart", _warp.WG_SERVICE],
+    _warp._run(["systemctl", "restart", _warp._warp_service_name()],
                capture=True, check=False)
     time.sleep(2)
     colo, _loc, warp_on, err = _trace_via(_warp.WG_INTERFACE)
@@ -634,6 +659,12 @@ def _render_table_screen(rows: list[dict], probed: bool) -> None:
     юзера: «данных нет никаких кроме задержки»)."""
     os.system("clear")
     _box_top("ТАБЛИЦА ПОДСЕТЕЙ WARP — лучший эндпоинт на /24")
+    _box_row()
+    # Транспорт пробы — «вердикты таблицы соответствуют реальному
+    # транспорту»: при WARP-over-AmneziaWG scout поднимается amneziaawg-линком
+    # с junk-обфускацией прода, и это видно в шапке (иначе «рабочих 5/5» в
+    # таблице можно было бы принять за вердикт другого транспорта).
+    _box_row(f"  Транспорт проб: {_warp._transport_label()}")
     _box_row()
     if probed:
         _box_row("  Порт идеи warpscout: каждый /24 проверен хендшейком wg-scout")

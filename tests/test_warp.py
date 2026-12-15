@@ -431,8 +431,9 @@ class TestProbeEndpointHandshake(_ProbeCase):
         self.assertEqual(res["status"], "dead")
         self.assertIn("handshake", res["reason"])
         self.assertIn("не проходит", res["reason"])
-        # bounded: 5.0 c / 0.5 c = 10 poll-итераций
-        self.assertEqual(len(fake_time.sleeps), 10, msg=fake_time.sleeps)
+        # bounded: 12.0 c / 0.5 c = 24 poll-итерации (окно 5→12 с, ≥2×REKEY:
+        # ретрансмит initiation на 5-й секунде обязан попадать в окно)
+        self.assertEqual(len(fake_time.sleeps), 24, msg=fake_time.sleeps)
         # исходный endpoint всё равно восстановлен
         restore = [s for s in runner.wg_sets
                    if "endpoint 162.159.192.1:2408" in s]
@@ -590,7 +591,12 @@ class TestChangeWarpEndpoint(_ProbeCase):
         self.assertTrue(ok)
         m_verify.assert_called_once()
         m_apply.assert_called_once()
-        m_hist.assert_called_once_with("162.159.192.7:2408")
+        # История с метриками (спец. warp-health): rtt/colo/reason пишутся в
+        # запись — список «выбрать из истории» показывает, ПОЧЕМУ применяли.
+        m_hist.assert_called_once_with(
+            "162.159.192.7:2408",
+            metrics={"rtt_ms": 57.0, "colo": "AMS",
+                     "reason": "handshake-проба/wg-set"})
         m_tg.assert_called_once()
         conf = (self.tmp / "wg-warp.conf").read_text()
         self.assertIn("Endpoint = 162.159.192.7:2408", conf)

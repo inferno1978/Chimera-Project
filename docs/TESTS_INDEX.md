@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **372** (гейт-манифест: **372**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **374** (гейт-манифест: **374**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -353,6 +353,22 @@
 | [`test_wave6_mirrors.py`](../tests/test_wave6_mirrors.py) | Unit-тесты для mirror-реестров и specs Волны 6 (awg_transport + olcrtc): | ✓ |
 | [`test_wave6_smoke.py`](../tests/test_wave6_smoke.py) | Smoke-тесты для оставшихся модулей Волны 6: | ✓ |
 
+## Cloudflare WARP (11)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_warp.py`](../tests/test_warp.py) | Unit-тесты для chimera/modules/warp.py. | ✓ |
+| [`test_warp_awg.py`](../tests/test_warp_awg.py) | Unit-тесты транспорта WARP-over-AmneziaWG (chimera/modules/warp_awg.py) + | ✓ |
+| [`test_warp_curated_lists.py`](../tests/test_warp_curated_lists.py) | Unit-тесты для chimera/modules/warp_curated_lists.py. | ✓ |
+| [`test_warp_endpoint_health.py`](../tests/test_warp_endpoint_health.py) | Unit-тесты движка слоёных вердиктов здоровья WARP-эндпоинтов | ✓ |
+| [`test_warp_exit_memory.py`](../tests/test_warp_exit_memory.py) | Unit-тесты для chimera/modules/warp_exit_memory.py — анти-флаппер ротаций | ✓ |
+| [`test_warp_install.py`](../tests/test_warp_install.py) | Unit-тесты установки/удаления WARP (warp.install_warp / uninstall_warp): | ✓ |
+| [`test_warp_pool.py`](../tests/test_warp_pool.py) | Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.py). | ✓ |
+| [`test_warp_scan_pools.py`](../tests/test_warp_scan_pools.py) | Unit-тесты автообновления пулов сканирования WARP из warpscout | ✓ |
+| [`test_warp_ssh_guard.py`](../tests/test_warp_ssh_guard.py) | Unit-тесты защиты SSH в chimera/modules/warp.py (живой кейс окт.2026 №12: | ✓ |
+| [`test_warp_subnet_table.py`](../tests/test_warp_subnet_table.py) | Unit-тесты «таблицы подсетей» — warpscout-дашборда Chimera | ✓ |
+| [`test_warp_telegram_probe.py`](../tests/test_warp_telegram_probe.py) | Unit-тесты интеграции идей warpscout / warpscout-tg в WARP-модуль Chimera. | ✓ |
+
 ## Каскад и ноды (Mode B) (10)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -397,20 +413,6 @@
 | [`test_xray_install.py`](../tests/test_xray_install.py) | Unit-тесты для chimera/modules/xray_install.py — установка/обновление | ✓ |
 | [`test_xray_safe_apply.py`](../tests/test_xray_safe_apply.py) | Unit-тесты для chimera/modules/xray_safe_apply.py. | ✓ |
 | [`test_xray_safe_restart.py`](../tests/test_xray_safe_restart.py) | Unit-тесты для (start-limit-fix): | ✓ |
-
-## Cloudflare WARP (9)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_warp.py`](../tests/test_warp.py) | Unit-тесты для chimera/modules/warp.py. | ✓ |
-| [`test_warp_curated_lists.py`](../tests/test_warp_curated_lists.py) | Unit-тесты для chimera/modules/warp_curated_lists.py. | ✓ |
-| [`test_warp_exit_memory.py`](../tests/test_warp_exit_memory.py) | Unit-тесты для chimera/modules/warp_exit_memory.py — анти-флаппер ротаций | ✓ |
-| [`test_warp_install.py`](../tests/test_warp_install.py) | Unit-тесты установки/удаления WARP (warp.install_warp / uninstall_warp): | ✓ |
-| [`test_warp_pool.py`](../tests/test_warp_pool.py) | Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.py). | ✓ |
-| [`test_warp_scan_pools.py`](../tests/test_warp_scan_pools.py) | Unit-тесты автообновления пулов сканирования WARP из warpscout | ✓ |
-| [`test_warp_ssh_guard.py`](../tests/test_warp_ssh_guard.py) | Unit-тесты защиты SSH в chimera/modules/warp.py (живой кейс окт.2026 №12: | ✓ |
-| [`test_warp_subnet_table.py`](../tests/test_warp_subnet_table.py) | Unit-тесты «таблицы подсетей» — warpscout-дашборда Chimera | ✓ |
-| [`test_warp_telegram_probe.py`](../tests/test_warp_telegram_probe.py) | Unit-тесты интеграции идей warpscout / warpscout-tg в WARP-модуль Chimera. | ✓ |
 
 ## Зеркала и апстримы (8)
 

@@ -286,6 +286,15 @@ def _warp_state_save_autonomously() -> None:
 WG_INTERFACE        = "wg-warp"
 WG_SERVICE          = f"wg-quick@{WG_INTERFACE}"
 WG_CONFIG           = Path("/etc/wireguard/wg-warp.conf")
+# Транспорт WARP-over-AmneziaWG (warp_awg.py): маскировка ТОГО ЖЕ wg-warp
+# под AmneziaWG-обфускацию — интерфейс/конфиг/ключи не меняются, меняется
+# бинарь (awg), тип kernel-link (amneziaawg) и systemd-юнит. Юнит —
+# ОТДЕЛЬНЫЙ, с ЯВНЫМ путём к конфигу: пакетный awg-quick@.service ищет
+# конфиги только в /etc/amnezia/amneziawg/ (паттерн Mode B awg_transport),
+# наш конфиг живёт в /etc/wireguard/ — шаблонный юнит его не найдёт.
+AWG_WARP_SERVICE    = "chimera-warp-awg.service"
+TRANSPORT_LABEL_WG  = "WARP (kernel WG)"
+TRANSPORT_LABEL_AWG = "WARP-over-AmneziaWG"
 # Аккаунт wgcf, переживший удаление: Cloudflare жёстко лимитирует число
 # РЕГИСТРАЦИЙ с одного IP (429 Too Many Requests — анонимный POST /reg,
 # окно от минут до часов, датацентровые IP делят лимит с соседями), а
@@ -423,7 +432,12 @@ HANDSHAKE_VERIFY_RETRIES      = 3     #  кол-во попыток генера
 # Эндпоинты WARP — UDP-only WireGuard; TCP-connect ничего не доказывает
 # (см. докстринг _probe_endpoint_handshake). Проба ставит кандидата через
 # `wg set` на ЖИВОМ интерфейсе wg-warp и ждёт свежий latest-handshake.
-ENDPOINT_HANDSHAKE_WAIT_SEC   = 5.0   # сек, bounded-ожидание handshake с кандидатом
+# Окно ≥2×REKEY_TIMEOUT WireGuard (5 с): ретрансмит initiation уходит
+# РОВНО на 5-й секунде — окно 5 с закрывалось ДО него, и живые эндпоинты
+# на lossy-путях систематически получали «dead» (корень кейса «везде
+# одинаковый варнинг»). 12 с покрывает два ретрансмита — тот же канон,
+# что у движка здоровья (warp_endpoint_health.HANDSHAKE_WINDOW_SEC).
+ENDPOINT_HANDSHAKE_WAIT_SEC   = 12.0  # сек, bounded-ожидание handshake с кандидатом (≥2×REKEY)
 ENDPOINT_HANDSHAKE_POLL_SEC   = 0.5   # сек, интервал опроса latest-handshakes
 ENDPOINT_RESTORE_WAIT_SEC     = 5.0   # сек, bounded-ожидание handshake ИСХОДНОГО endpoint при восстановлении
 WG_IFACE_WAIT_SEC             = 10.0  # сек, ожидание появления интерфейса после systemctl start
@@ -1018,7 +1032,13 @@ def _warp_is_installed() -> bool:
 
 
 def _warp_service_active() -> bool:
-    r = _run(["systemctl", "is-active", WG_SERVICE], capture=True, check=False)
+    """Активен ли systemd-юнит прод-туннеля. Юнит — транспорт-aware
+    (_warp_service_name): при WARP-over-AmneziaWG прод живёт в
+    chimera-warp-awg.service, и проверка hardcoded wg-quick@wg-warp ложно
+    отвечала бы «туннель лежит» (гейты rehandshake_prod таблицы подсетей,
+    откаты Endpoint и статусы ломались бы под AWG-транспортом)."""
+    r = _run(["systemctl", "is-active", _warp_service_name()],
+             capture=True, check=False)
     return (r.stdout or "").strip() == "active"
 
 
@@ -1244,6 +1264,25 @@ def install_warp() -> bool:
         WG_CONFIG.parent.mkdir(parents=True, exist_ok=True)
         WG_CONFIG.write_text(_inject_table_off(tmp_profile.read_text()))
         WG_CONFIG.chmod(0o600)
+
+        # Свежий конфиг — ВСЕГДА vanilla (установка не поднимает AWG-юнит —
+        # спец. warp-health). Если opinion транспорта уцелело от прошлой
+        # установки (uninstall вычищает его, но конфиг могли удалить руками),
+        # сбрасываем: иначе транспорт-хелперы (_warp_service_name и др.)
+        # повели бы тумблер/пробы на chimera-warp-awg.service над конфигом
+        # БЕЗ AWG-директив. transport_uninstall делает ровно это (оба юнита
+        # выключены, директивы вычищены, state удалён) и не трогает vanilla
+        # (сервис ещё не запущен — рестарт-ветка внутри него молчит).
+        try:
+            from chimera.modules import warp_awg
+            if warp_awg.awg_transport_enabled():
+                _awg_ok, _awg_note = warp_awg.transport_uninstall()
+                info(f"Остатки транспорта AmneziaWG вычищены ({_awg_note}) — "
+                     "свежая установка стартует vanilla; нужен транспорт — "
+                     "меню WARP → 14.")
+        except Exception as e:  # noqa: BLE001 — свежая установка не зависит от него
+            info(f"Проверка остатков транспорта AmneziaWG пропущена: "
+                 f"{type(e).__name__}: {e}")
     finally:
         tmp_bin.unlink(missing_ok=True)
         tmp_profile.unlink(missing_ok=True)
@@ -1273,12 +1312,39 @@ def uninstall_warp() -> bool:
     Аккаунт wgcf (WGCF_ACCOUNT_FILE) СОЗНАТЕЛЬНО сохраняется: Cloudflare
     лимитирует регистрации с IP (429), а переустановка с готовым
     account.toml регистрации не требует. Для полной зачистки — удалить
-    файл руками (путь — в сообщении после удаления)."""
+    файл руками (путь — в сообщении после удаления).
+
+    Транспорт WARP-over-AmneziaWG (спец. warp-health): вычищается ПЕРВЫМ,
+    пока конфиг ещё существует — останавливаются/выключаются ОБА юнита
+    (chimera-warp-awg и wg-quick@wg-warp), удаляется awg-юнит-файл,
+    AWG-директивы вычищаются из конфига, state/бэкапы транспорта
+    удаляются (warp_awg.transport_uninstall — полный контракт). Отказ
+    очистки не блокирует удаление WARP (модуля может не быть в старых
+    установках) — тогда оба юнита останавливаем руками по константе."""
     info("Удаление WireGuard (WARP) из системы...")
     _manage_cron(False)
     _clear_active_routes()
+    # 1) Транспорт WARP-over-AmneziaWG: ОБА юнита + AWG-директивы + state.
+    #    Конфиг ещё на месте — transport_uninstall успеет вычистить директивы
+    #    ДО того, как конфиг будет удалён целиком (переустановка поверх не
+    #    поднимет awg-юнит над vanilla-конфигом).
+    try:
+        from chimera.modules import warp_awg
+        _awg_ok, _awg_note = warp_awg.transport_uninstall()
+        info(f"Транспорт WARP-over-AmneziaWG: {_awg_note}")
+    except Exception as e:  # noqa: BLE001 — старые установки без модуля транспорта
+        warn(f"Полная очистка транспорта AmneziaWG недоступна ({type(e).__name__}: "
+             f"{e}) — останавливаю оба юнита напрямую.")
+        _run(["systemctl", "stop", AWG_WARP_SERVICE], check=False, quiet=True)
+        _run(["systemctl", "disable", AWG_WARP_SERVICE], check=False, quiet=True)
+    # 2) Vanilla-юнит + cron монитора движка здоровья + конфиг + маршруты.
     _run(["systemctl", "stop", WG_SERVICE], check=False, quiet=True)
     _run(["systemctl", "disable", WG_SERVICE], check=False, quiet=True)
+    try:
+        from chimera.modules import warp_endpoint_health as _engine
+        _engine.uninstall_cron()
+    except Exception:  # noqa: BLE001 — движка может не быть (старая установка)
+        pass
     WG_CONFIG.unlink(missing_ok=True)
     ORIG_ROUTE_FILE.unlink(missing_ok=True)
 
@@ -1550,7 +1616,10 @@ def _rollback_full_mode() -> None:
     )
     _manage_cron(False)
     _clear_active_routes()
-    _run(["systemctl", "stop", WG_SERVICE], capture=True, quiet=True, check=False)
+    # Юнит — транспорт-aware (_warp_service_name): watchdog срабатывает и на
+    # неподтверждённой смене Endpoint в FULL — под AWG остановка hardcoded
+    # vanilla-юнита оставила бы AWG-туннель поднятым при снятых маршрутах.
+    _run(["systemctl", "stop", _warp_service_name()], capture=True, quiet=True, check=False)
     _state_set("WARP_CONNECTED", False)
     _warp_state_save_autonomously()
 
@@ -1634,8 +1703,10 @@ def _standalone_sync() -> None:
 
                 if state.get("warp_mode") != MODE_SELECTIVE:
                     return
-                if (_run(["systemctl", "is-active", WG_SERVICE], capture=True, check=False)
-                        .stdout or "").strip() != "active":
+                # Гейт «туннель поднят» — транспорт-aware (_warp_service_active
+                # → _warp_service_name): под AWG vanilla-проверка ложно
+                # возвращала бы cron-синк молча, маршруты selective протухали.
+                if not _warp_service_active():
                     return
 
                 custom_ips     = state.get("warp_custom_ips", [])
@@ -1802,9 +1873,13 @@ def _endpoint_history_load() -> list[dict]:
     return history if isinstance(history, list) else []
 
 
-def _endpoint_history_add(endpoint: str) -> None:
+def _endpoint_history_add(endpoint: str, metrics: Optional[dict] = None) -> None:
     """УТ-6: не более 10 записей; повторное использование — обновляет
-    used_at и поднимает запись в начало, без дублей."""
+    used_at и поднимает запись в начало, без дублей.
+
+    metrics (спец. warp-health) — метрики смены (rtt_ms/loss_pct/colo/
+    reason — реальные потери и нода от движка L0-L4, не TCP-RTT сканера):
+    сохраняются в запись и показываются списком выбора из истории."""
     core = _core_module()
     if not _ensure_state_file():
         return
@@ -1820,7 +1895,12 @@ def _endpoint_history_add(endpoint: str) -> None:
                 if not isinstance(history, list):
                     history = []
                 history = [h for h in history if h.get("endpoint") != endpoint]
-                history.insert(0, {"endpoint": endpoint, "used_at": time.time()})
+                entry = {"endpoint": endpoint, "used_at": time.time()}
+                if isinstance(metrics, dict):
+                    entry.update({k: metrics[k] for k in
+                                  ("rtt_ms", "loss_pct", "colo", "reason")
+                                  if metrics.get(k) is not None})
+                history.insert(0, entry)
                 state[_ENDPOINT_HISTORY_KEY] = history[:ENDPOINT_HISTORY_MAX]
                 f.seek(0)
                 f.truncate()
@@ -1864,31 +1944,39 @@ def _icmp_probe(host: str, timeout: float = ENDPOINT_ICMP_TIMEOUT) -> bool:
     return r.returncode == 0
 
 
-def _select_scan_targets() -> list[str]:
+def _select_scan_targets(hosts_per_subnet: Optional[tuple[int, int]] = None) -> list[str]:
     """Из каждой /24 берёт 2–4 случайных хоста (Anycast — сканировать все
     254 адреса избыточно: весь /24 отвечает с одной логической точки входа
-    Cloudflare). .hosts() уже исключает адрес сети и broadcast."""
+    Cloudflare). .hosts() уже исключает адрес сети и broadcast.
+
+    hosts_per_subnet — переопределение диапазона «хостов на /24» (спец.
+    warp-health: параметры сканера; дефолт — WARP_HOSTS_PER_SUBNET)."""
     import ipaddress
     import random
+    lo, hi = hosts_per_subnet or WARP_HOSTS_PER_SUBNET
     targets: list[str] = []
     for cidr in get_scan_ranges():
         net = ipaddress.ip_network(cidr, strict=False)
         hosts = list(net.hosts())
         if not hosts:
             continue
-        k = min(len(hosts), random.randint(*WARP_HOSTS_PER_SUBNET))
+        k = min(len(hosts), random.randint(lo, hi))
         targets.extend(str(h) for h in random.sample(hosts, k))
     return targets
 
 
-def _probe_host_all_ports(host: str) -> Optional[dict]:
-    """УТ-12: проверяет ОДИН хост по ВСЕМ портам из WARP_SCAN_PORTS,
-    возвращает лучший (минимальный RTT) сработавший порт + результат ICMP.
-    None, если ни один порт не ответил."""
+def _probe_host_all_ports(host: str, ports: tuple[int, ...] = (),
+                          tcp_timeout: Optional[float] = None) -> Optional[dict]:
+    """УТ-12: проверяет ОДИН хост по ВСЕМ портам (WARP_SCAN_PORTS или свой
+    список `ports` — спец. warp-health), возвращает лучший (минимальный RTT)
+    сработавший порт + результат ICMP. `tcp_timeout` — свой таймаут TCP-зонда
+    (дефолт ENDPOINT_TCP_TIMEOUT). None, если ни один порт не ответил."""
     best_port: Optional[int] = None
     best_rtt: Optional[float] = None
-    for port in WARP_SCAN_PORTS:
-        rtt = _tcp_probe(host, port)
+    scan_ports: tuple[int, ...] = tuple(ports) or WARP_SCAN_PORTS
+    timeout = ENDPOINT_TCP_TIMEOUT if tcp_timeout is None else tcp_timeout
+    for port in scan_ports:
+        rtt = _tcp_probe(host, port, timeout=timeout)
         if rtt is not None and (best_rtt is None or rtt < best_rtt):
             best_port, best_rtt = port, rtt
     if best_port is None:
@@ -1911,36 +1999,67 @@ def _score_probe(result: dict) -> float:
     return tcp_part + icmp_part + rtt_part
 
 
-def _scan_warp_endpoints(top: Optional[int] = 5) -> list[dict]:
+def _scan_warp_endpoints(top: Optional[int] = 5,
+                         ports: Optional[tuple[int, ...]] = None,
+                         early_stop: Optional[int] = None,
+                         hosts_per_subnet: Optional[tuple[int, int]] = None,
+                         tcp_timeout: Optional[float] = None) -> list[dict]:
     """Параллельное сканирование WARP_SCAN_RANGES (п.2 ТЗ). Только Python +
     stdlib (socket, concurrent.futures, ipaddress, random) + системные
     ping/curl, уже используемые в остальном модуле.
     top=None — вернуть ВСЕ результаты (режим «таблица подсетей» из
     chimera/modules/warp_subnet_table.py группирует их по /24 сам;
     дефолт 5 — прежнее поведение топ-5 для выбора эндпоинта).
+
+    Параметры спец. warp-health (сканер настраивается из настроек движка
+    здоровья/глубокого скана — идея soroushse7o/warp-endpoint-scanner):
+      • ports — свои порты TCP-разведки (дефолт WARP_SCAN_PORTS);
+      • early_stop — остановить скан после N отвечающих хостов (0/None —
+        сканировать всё; топ уже набран — не жечь время);
+      • hosts_per_subnet — (min, max) хостов на /24 (дефолт
+        WARP_HOSTS_PER_SUBNET);
+      • tcp_timeout — таймаут TCP-зонда, с (дефолт ENDPOINT_TCP_TIMEOUT).
     УТ-7: ThreadPoolExecutor(max_workers=min(100,len(targets))); на
     KeyboardInterrupt — немедленный cancel_futures=True, без ожидания
-    зависших проверок."""
+    зависших проверек."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    targets = _select_scan_targets()
+    targets = _select_scan_targets(hosts_per_subnet)
     if not targets:
         warn("Не удалось сформировать список адресов для сканирования.")
         return []
 
+    scan_ports: tuple[int, ...] = tuple(ports) if ports else WARP_SCAN_PORTS
+    timeout = ENDPOINT_TCP_TIMEOUT if tcp_timeout is None else tcp_timeout
     info(f"Сканирование {len(targets)} адресов Cloudflare WARP "
-         f"(до {len(WARP_SCAN_PORTS)} портов на хост, таймаут {ENDPOINT_TCP_TIMEOUT}с)... "
-         f"Ctrl+C — прервать.")
+         f"(до {len(scan_ports)} портов на хост, таймаут {timeout}с"
+         + (f", early-stop после {early_stop}" if early_stop else "")
+         + ")... Ctrl+C — прервать.")
+
+    # Доп. аргументы пробе — ТОЛЬКО когда отличаются от дефолта: патчи
+    # _probe_host_all_ports в тестах (test_warp_subnet_table) ждут вызов
+    # ровно с одним позиционным аргументом.
+    probe_kwargs: dict = {}
+    if ports:
+        probe_kwargs["ports"] = tuple(ports)
+    if tcp_timeout is not None:
+        probe_kwargs["tcp_timeout"] = float(tcp_timeout)
 
     results: list[dict] = []
     max_workers = min(100, max(1, len(targets)))
     executor = ThreadPoolExecutor(max_workers=max_workers)
-    futures = {executor.submit(_probe_host_all_ports, h): h for h in targets}
+    futures = {executor.submit(_probe_host_all_ports, h, **probe_kwargs): h for h in targets}
     try:
         for future in as_completed(futures):
             res = future.result()
             if res:
                 results.append(res)
+                if early_stop and len(results) >= early_stop:
+                    info(f"Early-stop: набрано {len(results)} отвечающих хостов — "
+                         "оставшиеся проверки отменяются (идея soroushse7o).")
+                    for other in futures:
+                        other.cancel()
+                    break
     except KeyboardInterrupt:
         warn("Сканирование прервано пользователем — отменяю незавершённые проверки...")
         executor.shutdown(wait=False, cancel_futures=True)
@@ -1988,6 +2107,144 @@ def _probe_single_endpoint(endpoint: str) -> dict:
 
 
 # =============================================================================
+#  ТРАНСПОРТ-АБСТРАКЦИЯ WARP (wg ↔ awg)
+# =============================================================================
+# Транспорт WARP-over-AmneziaWG (warp_awg.py) маскирует тот же wg-warp под
+# AmneziaWG-обфускацию (DPI режет vanilla-WireGuard UDP — ветка wg_udp_blocked
+# движка здоровья): интерфейс/конфиг/ключи НЕ меняются, меняются бинарь
+# (wg → awg), тип kernel-link (wireguard → amneziaawg) и systemd-юнит.
+# Все четыре хелпера ниже — ЕДИНСТВЕННАЯ точка правды о транспорте; движок
+# здоровья (warp_endpoint_health) и таблица подсетей (warp_subnet_table)
+# резолвят их ЛЕНИВО через getattr-фолбэки (см. _warp_mod() в движке), а
+# пробы этого модуля ходят через них напрямую — переключение wg↔awg
+# прозрачное, без правок вызывающего кода.
+def _awg_transport_state() -> Optional[bool]:
+    """Активен ли транспорт WARP-over-AmneziaWG: True/False; None — не
+    удалось определить (конфиг не читается И state warp_awg недоступен).
+
+    Источник правды — КОНФИГ прода: warp_awg.enable/disable пишет/вычищает
+    AWG-директивы (Jc = …) в /etc/wireguard/wg-warp.conf, и именно их
+    прочитает awg-quick при следующем up — state-файл только кэш мнения.
+    Конфиг недоступен (нет root/нет файла) → state warp_awg; нет и его →
+    None (вызывающие деградируют честно: vanilla-wg с пометкой unknown)."""
+    try:
+        if WG_CONFIG.exists():
+            text = WG_CONFIG.read_text(encoding="utf-8", errors="replace")
+            # Jc — первичная AWG-директива: пишется всегда при включении
+            # обфускации и никогда не встречается в vanilla-wg конфиге.
+            return re.search(r"^\s*Jc\s*=", text, flags=re.MULTILINE) is not None
+    except OSError:
+        pass
+    try:
+        from chimera.modules import warp_awg
+        enabled = warp_awg.awg_transport_enabled()
+        if isinstance(enabled, bool):
+            return enabled
+    except Exception:  # noqa: BLE001 — модуля нет/битый state → честный None
+        pass
+    return None
+
+
+def _tool_on_path(cmd: str) -> bool:
+    """Есть ли бинарь в PATH: command_exists ядра; если ядро недоступно
+    (unit-тесты без _core, cron-окружение с обрезанным импортом) — прямой
+    shutil.which. Транспорт-хелперы обязаны жить БЕЗ ядра: движок здоровья
+    и таблица подсетей зовут их в окружениях, куда _core не грузится."""
+    try:
+        return command_exists(cmd)
+    except Exception:  # noqa: BLE001 — ядро не импортируется → which напрямую
+        import shutil
+        return shutil.which(cmd) is not None
+
+
+def _wg_bin() -> str:
+    """Бинарь WireGuard-утилит для show/set: 'awg' при активном
+    WARP-over-AmneziaWG (vanilla wg не управляет amneziaawg-линками),
+    иначе 'wg'; кандидаты ищутся в PATH (wg-quick-варианты установки —
+    amneziawg-tools кладут рядом и awg, и awg-quick). Фолбэк 'wg' даже
+    при отсутствии бинаря: вызывающий код честно деградирует по rc."""
+    if _awg_transport_state() is True:
+        return "awg" if _tool_on_path("awg") else "wg"
+    for cand in ("wg", "awg"):  # awg-quick-пакет: awg управляет и vanilla-линками
+        if _tool_on_path(cand):
+            return cand
+    return "wg"
+
+
+def _wg_link_type(iface: Optional[str] = None) -> str:
+    """Тип kernel-link для `ip link add <iface> type <X>`: 'amneziaawg'
+    при активном WARP-over-AmneziaWG, иначе 'wireguard'. 'unknown' —
+    транспорт не определён (конфиг и state недоступны): проба с таким
+    типом не поднимается, вызывающий обязан деградировать честно, а не
+    угадывать. iface — имя интерфейса (прод wg-warp, wg-scout, wg-probe):
+    транспорт у WARP-связки один, параметр оставлен для пер-iface
+    расширений и единого вызова из движка/таблицы подсетей."""
+    state = _awg_transport_state()
+    if state is True:
+        return "amneziaawg"
+    if state is False:
+        return "wireguard"
+    return "unknown"
+
+
+def _warp_service_name() -> str:
+    """Имя systemd-юнита прод-туннеля: chimera-warp-awg.service при
+    активном WARP-over-AmneziaWG (warp_awg ставит ОТДЕЛЬНЫЙ юнит с ЯВНЫМ
+    путём к /etc/wireguard/wg-warp.conf — пакетный awg-quick@.service
+    ищет конфиги только в /etc/amnezia/amneziawg/), иначе штатный
+    wg-quick@wg-warp. Официальный warp-svc (warp-cli) здесь НЕ используется
+    в принципе (см. шапку модуля) — имени быть не может, выбор бинарный."""
+    if _awg_transport_state() is True:
+        return AWG_WARP_SERVICE
+    return WG_SERVICE
+
+
+def _transport_label(iface: Optional[str] = None) -> str:
+    """Человекочитаемый транспорт для статусов/таблиц: 'WARP-over-AmneziaWG'
+    при активном AWG-транспорте, иначе 'WARP (kernel WG)' (в т.ч. при
+    неопределённом транспорте — vanilla-wg остаётся дефолтом мира)."""
+    if _awg_transport_state() is True:
+        return TRANSPORT_LABEL_AWG
+    return TRANSPORT_LABEL_WG
+
+
+def _awg_scout_junk_args() -> tuple:
+    """Junk-аргументы (jc/jmin/jmax + i1-i5) для `awg set` ВРЕМЕННОГО
+    scout/probe-интерфейса (wg-scout/wg-probe) при AWG-транспорте: свежий
+    amneziaawg-линк получает дефолтную обфускацию — проба обязана
+    хендшейкаться ТЕМИ ЖЕ junk-параметрами, что и прод, иначе её вердикт
+    ничего не говорит о проде. S1-S4/H1-H4 НЕ передаются принципиально:
+    vanilla-WG пир Cloudflare их не поймёт (ground truth — warpscout -p
+    awg против CF: ровно jc/jmin/jmax+i1). Vanilla-wg → пусто (аргументы
+    несовместимы с wg set). Пустые I2-I5 не передаются (I1 — якорь цепочки)."""
+    if _awg_transport_state() is not True:
+        return ()
+    try:
+        from chimera.modules import warp_awg
+        params = warp_awg.awg_params_current()
+    except Exception:  # noqa: BLE001 — нет модуля/параметров → проба без junk
+        return ()
+    if not params:
+        return ()
+    args: list = [
+        "jc", str(params.get("jc", 4)),
+        "jmin", str(params.get("jmin", 40)),
+        "jmax", str(params.get("jmax", 70)),
+    ]
+    for key in ("i1", "i2", "i3", "i4", "i5"):
+        val = str(params.get(key) or "").strip()
+        if val:
+            args += [key, val]
+    return tuple(args)
+
+
+# Псевдоним для движка здоровья: его ленивый слой (warp_endpoint_health.
+# _awg_probe_junk_args) исторически зовёт «probe»-имя, спека — «scout»;
+# оба обязаны резолвиться в ОДНУ реализацию (см. test_warp_awg).
+_awg_probe_junk_args = _awg_scout_junk_args
+
+
+# =============================================================================
 #  ENDPOINT WARP — АВТОРИТЕТНАЯ HANDSHAKE-ПРОБА ЧЕРЕЗ wg set (bug 1.4)
 # =============================================================================
 # Корень бага 1.4: эндпоинты WARP — UDP-only WireGuard, а гейт применения
@@ -2003,9 +2260,10 @@ def _probe_single_endpoint(endpoint: str) -> dict:
 # инициируем handshake, ждём latest-handshakes > 0 (bounded), затем
 # гарантированно восстанавливаем исходный runtime-endpoint пира.
 def _wg_show_field(field: str, iface: str = WG_INTERFACE) -> str:
-    """stdout `wg show <iface> <field>` ('' при любой ошибке — вызывающий
-    код трактует как «нет данных»)."""
-    r = _run(["wg", "show", iface, field], capture=True, quiet=True, check=False)
+    """stdout `wg/awg show <iface> <field>` ('' при любой ошибке — вызывающий
+    код трактует как «нет данных»). Бинарь — транспорт-aware (_wg_bin:
+    awg при WARP-over-AmneziaWG)."""
+    r = _run([_wg_bin(), "show", iface, field], capture=True, quiet=True, check=False)
     return r.stdout or ""
 
 
@@ -2031,6 +2289,33 @@ def _wg_runtime_endpoint(iface: str = WG_INTERFACE) -> Optional[str]:
     return None
 
 
+def _wg_transfer(iface: str = WG_INTERFACE) -> tuple[int, int]:
+    """(rx_bytes, tx_bytes) суммарного трафика пиров интерфейса из
+    `wg/awg show <iface> transfer` (транспорт-aware: бинарь _wg_bin —
+    vanilla-wg не видит amneziaawg-линки). (0, 0) — нет данных/интерфейса.
+    Статус-экран «Статус и диагностика» показывает RX/TX именно отсюда."""
+    rx = tx = 0
+    for line in _wg_show_field("transfer", iface).splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
+            rx += int(parts[-2])
+            tx += int(parts[-1])
+    return rx, tx
+
+
+def _fmt_bytes(n: int) -> str:
+    """Байты → человекочитаемо (статус-экран RX/TX): 1536 → '1.5 КиБ'."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "—"
+    for unit in ("Б", "КиБ", "МиБ", "ГиБ", "ТиБ"):
+        if abs(n) < 1024 or unit == "ТиБ":
+            return f"{n:d} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} ТиБ"
+
+
 def _wg_runtime_allowed_ips(iface: str = WG_INTERFACE) -> list[str]:
     """AllowedIPs пира из `wg show <iface> allowed-ips` — обязательная часть
     восстановления пира после пробы (без allowed-ips ядро не знает, какие
@@ -2044,8 +2329,9 @@ def _wg_runtime_allowed_ips(iface: str = WG_INTERFACE) -> list[str]:
 
 def _wg_iface_exists(iface: str = WG_INTERFACE) -> bool:
     """Существует ли интерфейс (по `wg show interfaces` — rc не зависит от
-    наличия конкретного интерфейса, в отличие от `wg show <iface>`)."""
-    r = _run(["wg", "show", "interfaces"], capture=True, quiet=True, check=False)
+    наличия конкретного интерфейса, в отличие от `wg show <iface>`).
+    Бинарь — транспорт-aware (_wg_bin)."""
+    r = _run([_wg_bin(), "show", "interfaces"], capture=True, quiet=True, check=False)
     return iface in (r.stdout or "").split()
 
 
@@ -2076,15 +2362,23 @@ def _parse_endpoint_host_port(endpoint: str) -> tuple[Optional[str], Optional[in
     return host, port
 
 
-def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> dict:
+def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
+                             wait_sec: float = ENDPOINT_HANDSHAKE_WAIT_SEC) -> dict:
     """АВТОРИТЕТНАЯ проба живости Endpoint WARP — настоящий WireGuard
     handshake, а не TCP-коннект (bug 1.4; коренная причина ложных
     «эндпоинт не отвечает» — UDP-only WireGuard нельзя проверять TCP).
 
-    Как работает (на ЖИВОМ интерфейсе wg-warp, конфиг не трогается):
+    wait_sec — bounded-окно ожидания handshake (дефолт
+    ENDPOINT_HANDSHAKE_WAIT_SEC = 12 с ≥ 2×REKEY_TIMEOUT: ретрансмит
+    initiation уходит на 5-й секунде и ДОЛЖЕН попасть в окно, иначе живые
+    эндпоинты на lossy-путях систематически «dead» — корень кейса
+    «везде один и тот же варнинг»).
+
+    Как работает (на ЖИВОМ интерфейсе wg-warp, конфиг не трогается;
+    бинарь wg/awg и юнит — транспорт-aware, см. _wg_bin/_warp_service_name):
       1. Читает ключи из /etc/wireguard/wg-warp.conf
          (_parse_wg_config_fields: private_key/public_key/keepalive).
-      2. Если интерфейса нет — поднимает `systemctl start wg-quick@wg-warp`
+      2. Если интерфейса нет — поднимает юнит прод-туннеля
          (на текущем конфиге) и запоминает, что опустил его обратно в
          конце. Если интерфейс есть — работает на нём (runtime-only).
       3. Запоминает исходное runtime-состояние пира: endpoint (wg show
@@ -2097,21 +2391,21 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
          принимает это как «роуминг»), rekey случится только через
          REKEY_AFTER_TIME ~120 с. Пересоздание пира сбрасывает сессию, и
          keepalive=1с форсирует initiation в пределах секунды — поэтому
-         bounded-ожидание ENDPOINT_HANDSHAKE_WAIT_SEC реально работает.
+         bounded-ожидание wait_sec реально работает.
       5. Опрашивает latest-handshakes до появления свежего (>0) значения.
       6. В finally ГАРАНТИРОВАННО восстанавливает пир: исходный endpoint,
          исходные allowed-ips, keepalive из конфига; при живом до пробы
          туннеле — ждёт восстановления handshake (bounded) с keepalive=1
          перед возвратом штатного keepalive, чтобы прод вернулся быстро.
 
-    Влияние на прод: кратковременная (≈5–10 с) пересборка WG-сессии. SSH
+    Влияние на прод: кратковременная (≈5–15 с) пересборка WG-сессии. SSH
     не затрагивается ВООБЩЕ (защитные host-маршруты вне wg-warp, таблица
     маршрутизации не трогается). Файл конфига не меняется.
 
     Возвращает {"endpoint", "status", "reason"}:
       status="alive"      — handshake с кандидатом подтверждён;
       status="dead"       — кандидат установлен и инициирован, handshake
-                            не прошёл за ENDPOINT_HANDSHAKE_WAIT_SEC (UDP-путь
+                            не прошёл за wait_sec (UDP-путь
                             до эндпоинта недоступен / порт закрыт);
       status="unverified" — проверить невозможно (нет wg-утилиты, нет
                             ключей, интерфейс не поднимается, wg set
@@ -2124,8 +2418,10 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
         out["reason"] = reason
         return out
 
-    if not command_exists("wg"):
-        return _unverified("утилита wg не найдена (установите wireguard-tools)")
+    wg_bin = _wg_bin()
+    service = _warp_service_name()
+    if not command_exists(wg_bin):
+        return _unverified(f"утилита {wg_bin} не найдена (установите wireguard-tools / amneziaawg-tools)")
 
     fields = fields if fields is not None else _parse_wg_config_fields()
     if not fields or not fields.get("public_key"):
@@ -2146,16 +2442,16 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
         # конфиге (то же самое сделала бы и смена Endpoint), пробуем,
         # затем останавливаем обратно, чтобы не менять состояние системы.
         info(f"Интерфейс {WG_INTERFACE} не поднят — поднимаю на время пробы...")
-        _run(["systemctl", "start", WG_SERVICE], capture=True, quiet=True, check=False)
+        _run(["systemctl", "start", service], capture=True, quiet=True, check=False)
         started_by_probe = True
         deadline = time.time() + WG_IFACE_WAIT_SEC
         while time.time() < deadline and not _wg_iface_exists():
             time.sleep(0.5)
         if not _wg_iface_exists():
             # Не поднялся — вернуть систему в исходное (опущенное) состояние.
-            _run(["systemctl", "stop", WG_SERVICE], capture=True, quiet=True, check=False)
+            _run(["systemctl", "stop", service], capture=True, quiet=True, check=False)
             return _unverified(
-                f"интерфейс {WG_INTERFACE} не поднимается (systemctl start {WG_SERVICE}) — не могу проверить handshake")
+                f"интерфейс {WG_INTERFACE} не поднимается (systemctl start {service}) — не могу проверить handshake")
 
     orig_endpoint = _wg_runtime_endpoint()
     orig_allowed = _wg_runtime_allowed_ips()
@@ -2166,9 +2462,9 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
 
     try:
         # Форсируем initiation на кандидате (см. докстринг, шаг 4).
-        _run(["wg", "set", WG_INTERFACE, "peer", pub, "remove"],
+        _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
              capture=True, quiet=True, check=False)
-        set_args = ["wg", "set", WG_INTERFACE, "peer", pub,
+        set_args = [wg_bin, "set", WG_INTERFACE, "peer", pub,
                     "endpoint", candidate, "persistent-keepalive", "1"]
         if orig_allowed:
             # wg set принимает allowed-ips одной запятой-разделённой строкой
@@ -2176,10 +2472,10 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
         r_set = _run(set_args, capture=True, check=False)
         if r_set.returncode != 0:
             return _unverified(
-                f"wg set отклонил endpoint {candidate}: "
+                f"{wg_bin} set отклонил endpoint {candidate}: "
                 f"{(r_set.stderr or '').strip()[:200] or 'неизвестная ошибка'}")
 
-        deadline = time.time() + ENDPOINT_HANDSHAKE_WAIT_SEC
+        deadline = time.time() + wait_sec
         while time.time() < deadline:
             if _wg_latest_handshake() > 0:
                 out["status"] = "alive"
@@ -2189,7 +2485,7 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
 
         out["status"] = "dead"
         out["reason"] = (f"handshake с {candidate} не проходит в течение "
-                         f"{ENDPOINT_HANDSHAKE_WAIT_SEC:.0f} с — UDP-путь до эндпоинта "
+                         f"{wait_sec:.0f} с — UDP-путь до эндпоинта "
                          f"недоступен или порт не обслуживает WireGuard")
         return out
     finally:
@@ -2198,10 +2494,10 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
         # endpoint, исходными allowed-ips и keepalive из конфига. Без
         # allowed-ips туннель бы молча умер — это обязательная часть.
         try:
-            _run(["wg", "set", WG_INTERFACE, "peer", pub, "remove"],
+            _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
                  capture=True, quiet=True, check=False)
             if orig_endpoint or orig_allowed or peer_existed:
-                restore_args = ["wg", "set", WG_INTERFACE, "peer", pub]
+                restore_args = [wg_bin, "set", WG_INTERFACE, "peer", pub]
                 if orig_endpoint:
                     restore_args += ["endpoint", orig_endpoint]
                 if orig_allowed:
@@ -2220,7 +2516,7 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
                         time.sleep(ENDPOINT_HANDSHAKE_POLL_SEC)
                 # Штатный keepalive из конфига — runtime-состояние пира
                 # полностью соответствует конфигу.
-                tail_args = ["wg", "set", WG_INTERFACE, "peer", pub,
+                tail_args = [wg_bin, "set", WG_INTERFACE, "peer", pub,
                              "persistent-keepalive", keepalive]
                 if orig_endpoint:
                     tail_args += ["endpoint", orig_endpoint]
@@ -2230,7 +2526,11 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None) -> d
                  f"{type(e).__name__}: {e} — проверьте wg show {WG_INTERFACE} endpoints")
         if started_by_probe:
             # Вернуть систему в исходное состояние: туннель был опущен.
-            _run(["systemctl", "stop", WG_SERVICE], capture=True, quiet=True, check=False)
+            # Юнит — тот же, что поднимала проба (service из
+            # _warp_service_name: wg-quick@wg-warp | chimera-warp-awg);
+            # hardcoded WG_SERVICE оставил бы AWG-юнит поднятым.
+            _run(["systemctl", "stop", service],
+                 capture=True, quiet=True, check=False)
 
 
 def _pick_best_endpoint(candidates: list[dict]) -> tuple[Optional[str], str]:
@@ -2335,9 +2635,10 @@ def _verify_warp_handshake() -> tuple[bool, bool]:
 
     time.sleep(HANDSHAKE_SETTLE_SEC)
 
-    r_hs = _run(["wg", "show", WG_INTERFACE, "latest-handshakes"], capture=True, check=False)
+    # Транспорт-aware: vanilla `wg` не управляет amneziaawg-линками — под
+    # WARP-over-AmneziaWG handshake читается `awg show` (_wg_show_field).
     handshake_ok = False
-    for line in (r_hs.stdout or "").splitlines():
+    for line in _wg_show_field("latest-handshakes").splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[-1].lstrip("-").isdigit() and int(parts[-1]) > 0:
             handshake_ok = True
@@ -2502,7 +2803,8 @@ def _menu_colo_blacklist() -> None:
 
 def _restore_endpoint_backup() -> bool:
     """Восстанавливает /etc/wireguard/wg-warp.conf из endpoint-backup и
-    перезапускает wg-quick@wg-warp. Используется и синхронным rollback'ом
+    перезапускает юнит прод-туннеля (транспорт-aware: wg-quick@wg-warp /
+    chimera-warp-awg, см. _warp_service_name). Используется и синхронным rollback'ом
     внутри _change_warp_endpoint() (Selective/Runet и преждевременный фейл
     в Full — до переприменения маршрутов), и (отдельно, см. выше)
     расширённым _rollback_full_mode() при срабатывании watchdog."""
@@ -2511,7 +2813,8 @@ def _restore_endpoint_backup() -> bool:
     WG_CONFIG.write_text(WG_CONFIG_ENDPOINT_BACKUP.read_text())
     WG_CONFIG.chmod(0o600)
     WG_CONFIG_ENDPOINT_BACKUP.unlink(missing_ok=True)
-    _run(["systemctl", "restart", WG_SERVICE], capture=True, quiet=True, check=False)
+    _run(["systemctl", "restart", _warp_service_name()],  # транспорт-aware
+         capture=True, quiet=True, check=False)
     time.sleep(2)
     return _warp_service_active()
 
@@ -2519,24 +2822,145 @@ def _restore_endpoint_backup() -> bool:
 # =============================================================================
 #  ENDPOINT WARP — СМЕНА ENDPOINT (п.8 ТЗ)
 # =============================================================================
-def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> bool:
-    """Меняет активный Endpoint WARP ('ip:port'). Рестарт wg-quick@wg-warp —
-    единственное разрешённое исключение из правила "переключение без
-    рестарта" (УТ-1). Идемпотентна: повторное применение того же Endpoint —
-    no-op с True.
+# ── Движок-first (ENGINE-B1): до применения смена Endpoint консультируется
+# с движком слоёных вердиктов (warp_endpoint_health) — его тест-драйв
+# проверяет кандидата ПОЛНЫМ конвейером L1-L4 через ВРЕМЕННЫЙ wg-probe
+# (прод не трогается): dead/torn_down отклоняются с точной причиной ДО
+# любых изменений, working применяется без повторной wg-set-пробы,
+# unverified/недоступен — честный fallback на этап 3 (legacy-проба).
+# РЕКУРСИЯ исключена двумя независимыми механизмами: (1) движок не зовёт
+# _change_warp_endpoint из test_drive/evaluate_endpoint (только монитор
+# _maybe_auto_switch — и тот с FULL-отказом и анти-флапом); (2) гард
+# _ENGINE_CONSULT_ACTIVE: если движок всё же вызовет смену Endpoint
+# ИЗНУТРИ консультации, вложенная консультация молча деградирует в legacy.
+_ENGINE_CONSULT_ACTIVE = False
+# None = авто: в unit-тестах (pytest в sys.modules) консультация выключена
+# — тесты управляют цепочкой сами (этот флаг они патчат явно); в бою —
+# включена. True/False — явное управление (монитор/CLI).
+_ENGINE_CONSULT_ENABLED: Optional[bool] = None
 
-    bug 1.4 — семантика проверки ДО применения:
+
+def _engine_endpoint_verdict(endpoint: str) -> Optional[dict]:
+    """Вердикт кандидата от движка здоровья ДО применения (движок-first).
+
+    Возвращает {"verdict": working|dead|torn_down|unverified, "reason": str,
+    "loss_pct"/"rtt_ms"/"colo"/"score": метрики} или None — движок
+    недоступен/не может пробить (нет модуля, нет root/утилит, сбой) →
+    вызывающий обязан честно уйти в legacy wg-set-пробу, а не выдумывать
+    вердикт. Быстрый путь: кандидат уже ЛУЧШИЙ рабочий в отчёте движка
+    (best_from_report — реальные потери, не TCP-RTT) — повторная проба не
+    нужна; иначе — полный тест-драйв (handshake + потери + нода, прод не
+    трогается). Любое исключение глотается: консультация не имеет права
+    уронить смену Endpoint."""
+    global _ENGINE_CONSULT_ACTIVE
+    if _ENGINE_CONSULT_ACTIVE:
+        # Вложенный вызов изнутри консультации (движок позвал смену Endpoint
+        # из своей пробы) — уходим в legacy, рекурсии быть не должно.
+        return None
+    flag = _ENGINE_CONSULT_ENABLED
+    if flag is None and "pytest" in sys.modules:
+        return None  # unit-тесты: цепочку проверяют тесты test_warp_awg сами
+    if flag is False:
+        return None
+    try:
+        from chimera.modules import warp_endpoint_health as engine
+    except Exception:  # noqa: BLE001 — движка нет (старая установка) → legacy
+        return None
+    try:
+        # Движок способен пробить кандидата только с root (L2 поднимает
+        # ВРЕМЕННЫЙ wg-probe) и утилитами ip/<wg|awg>; без них его вердикт
+        # заведомо unverified — консультация бессмысленна.
+        if getattr(os, "geteuid", lambda: -1)() != 0:
+            return None
+        if not engine._command_exists("ip") or not engine._command_exists(engine._wg_bin()):
+            return None
+        _ENGINE_CONSULT_ACTIVE = True
+        try:
+            # Быстрый путь: кандидат — лучший рабочий из отчёта движка
+            # (свежие реальные потери/RTT/нода), повторный тест-драйв не нужен.
+            try:
+                best = engine.best_from_report(exclude=_get_warp_endpoint_full())
+            except Exception:  # noqa: BLE001 — отчёт недоступен → полная проба
+                best = None
+            if best and best.get("endpoint") == endpoint:
+                return {
+                    "verdict": "working",
+                    "reason": (f"лучший рабочий в отчёте движка "
+                               f"(score {best.get('score', '?')}, потери "
+                               f"{best.get('loss_pct', '?')}%)"),
+                    "loss_pct": best.get("loss_pct"),
+                    "rtt_ms": best.get("rtt_ms"),
+                    "colo": best.get("colo"),
+                    "score": best.get("score"),
+                }
+            res = engine.test_drive(endpoint)
+            verdict = getattr(getattr(res, "verdict", None), "value", None) \
+                or str(getattr(res, "verdict", "") or "")
+            return {
+                "verdict": verdict,
+                "reason": str(getattr(res, "reason", "") or ""),
+                "loss_pct": getattr(res, "loss_pct", None),
+                "rtt_ms": getattr(res, "rtt_ms", None),
+                "colo": getattr(res, "colo", None),
+                "score": getattr(res, "score", None),
+            }
+        finally:
+            _ENGINE_CONSULT_ACTIVE = False
+    except Exception:  # noqa: BLE001 — сбой консультации не рвёт смену Endpoint
+        return None
+    return None
+
+
+def _engine_journal(kind: str, msg: str) -> None:
+    """Запись в журнал движка здоровья (warp_endpoint_health: switch/probe/
+    transport/monitor — виден на экране здоровья и в меню движка). Ручные
+    смены Endpoint пишут 'switch' с метриками — иначе журнал отражал бы
+    только авто-смены монитора. Любой сбой глотается: журнал не имеет права
+    уронить смену Endpoint.
+
+    В unit-тестах (pytest в sys.modules — тот же канон, что у
+    _ENGINE_CONSULT_ENABLED) запись отключена: state-файл движка — реальный
+    путь /var/lib/chimera, тесты его не патчат."""
+    if "pytest" in sys.modules:
+        return
+    try:
+        from chimera.modules import warp_endpoint_health as engine
+        state = engine.state_load()
+        engine._journal_add(state, kind, msg)
+        engine.state_save(state)
+    except Exception:  # noqa: BLE001 — журнал — луч-эффорт, не гейт
+        pass
+
+
+def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
+                          interactive: bool = True) -> bool:
+    """Меняет активный Endpoint WARP ('ip:port'). Рестарт юнита прод-туннеля
+    (wg-quick@wg-warp / chimera-warp-awg — транспорт-aware, см.
+    _warp_service_name) — единственное разрешённое исключение из правила
+    "переключение без рестарта" (УТ-1). Идемпотентна: повторное применение
+    того же Endpoint — no-op с True. interactive=False — вызов из фонового
+    монитора движка: без вопросов в input(), режим FULL — честный отказ
+    (менять точку выхода всего трафика без человека монитор не имеет права).
+
+    bug 1.4 + движок-first (ENGINE-B1) — семантика проверки ДО применения:
       • Этап 1 (дёшево): RTT-кандидат из сканера/кэша (если известен) —
         только ранжирование, не вердикт.
-      • Этап 2 (авторитетно): handshake-проба _probe_endpoint_handshake() —
-        НАСТОЯЩИЙ WireGuard-handshake через `wg set` на живом интерфейсе
-        (runtime-only, с гарантированным восстановлением исходного
-        endpoint). Мёртвый кандидат отклоняется ДО любых изменений
-        конфига/сервиса с классом «Эндпоинт недоступен: WireGuard handshake
-        не проходит»; недоступность самой пробы (нет wg/ключей) — честное
-        «не можем проверить», применение продолжается (страховка —
-        пост-примен верификация ниже). Прежний TCP-гейт отбрасывал рабочие
-        UDP-эндпоинты (TCP к портам WARP дропается на части хостингов).
+      • Этап 2 (движок-first): слоёная проба L1-L4 кандидата через
+        ВРЕМЕННЫЙ wg-probe движка здоровья (warp_endpoint_health.test_drive
+        — прод не трогается): dead/torn_down отклоняются с точной причиной
+        (torn_down — тот самый «подключается, но рвёт данные», невидимый
+        чистой handshake-пробе), working — применение без повторной пробы,
+        unverified/движок недоступен — честный fallback на этап 3.
+      • Этап 3 (авторитетно, fallback): handshake-проба
+        _probe_endpoint_handshake() — НАСТОЯЩИЙ WireGuard-handshake через
+        `wg set` на живом интерфейсе (runtime-only, с гарантированным
+        восстановлением исходного endpoint). Мёртвый кандидат отклоняется
+        ДО любых изменений конфига/сервиса с классом «Эндпоинт недоступен:
+        WireGuard handshake не проходит»; недоступность самой пробы (нет
+        wg/ключей) — честное «не можем проверить», применение продолжается
+        (страховка — пост-примен верификация ниже). Прежний TCP-гейт
+        отбрасывал рабочие UDP-эндпоинты (TCP к портам WARP дропается на
+        части хостингов).
 
     Точная причина неудачи применения (config write / wg-quick /
     handshake timeout) различается в сообщениях — не безликое «не
@@ -2569,23 +2993,59 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> 
     else:
         info(f"Кандидат Endpoint: {new_endpoint}.")
 
-    # ── Этап 2: авторитетная handshake-проверка (bug 1.4) ──
-    info(f"handshake-проверка {new_endpoint} (wg set на {WG_INTERFACE}, "
-         f"до {ENDPOINT_HANDSHAKE_WAIT_SEC:.0f} с)...")
-    probe = _probe_endpoint_handshake(new_endpoint)
-    if probe["status"] == "dead":
-        warn(f"Эндпоинт недоступен: WireGuard handshake не проходит "
-             f"({probe['reason']}).")
-        warn("Рекомендация: возьмите другой эндпоинт/порт из пула — "
-             "Endpoint Manager → «Сканировать заново» (2) или «Таблица "
-             "подсетей» (8); UDP-эндпоинты, мёртвые для TCP-зонда, теперь "
-             "проверяются честно.")
-        return False
-    if probe["status"] == "unverified":
-        info(f"Предварительная handshake-проверка недоступна: {probe['reason']} — "
-             f"применяю без неё; живость проверит пост-примен верификация.")
-    else:
-        success(f"Handshake с {new_endpoint} подтверждён — эндпоинт жив (UDP).")
+    # ── Этап 2 (движок-first): слоёная проба L1-L4 кандидата ДО применения ──
+    engine_verdict = _engine_endpoint_verdict(new_endpoint)
+    engine_ok = bool(engine_verdict) and engine_verdict.get("verdict") == "working"
+    if engine_verdict is not None and not engine_ok:
+        verdict = engine_verdict.get("verdict")
+        if verdict in ("dead", "torn_down"):
+            kind = ("мёртв (dead): handshake не проходит" if verdict == "dead"
+                    else "рвёт данные (torn_down): подключается, но туннель "
+                         "мёртв для трафика")
+            warn(f"Движок здоровья L0-L4 отклонил кандидата {new_endpoint} — "
+                 f"{kind}.")
+            warn(f"Причина: {engine_verdict.get('reason') or 'без причины'}. "
+                 "Смена отклонена ДО применения — прод не тронут. Возьмите "
+                 "другой эндпоинт (Endpoint Manager → глубокий скан) или "
+                 "запустите диагностику (меню WARP → движок здоровья).")
+            _engine_journal(
+                "switch",
+                f"кандидат {new_endpoint} отклонён движком: {verdict} "
+                f"({engine_verdict.get('reason') or 'без причины'}) — прод не тронут")
+            return False
+        info(f"Движок не смог проверить кандидата "
+             f"({engine_verdict.get('reason') or 'unverified'}) — "
+             f"fallback на wg-set-пробу.")
+    elif engine_ok:
+        details = []
+        if engine_verdict.get("loss_pct") is not None:
+            details.append(f"потери {engine_verdict['loss_pct']:.0f}%")
+        if engine_verdict.get("rtt_ms") is not None:
+            details.append(f"RTT {engine_verdict['rtt_ms']:.0f} мс")
+        if engine_verdict.get("colo"):
+            details.append(f"нода {engine_verdict['colo']}")
+        success(f"Движок здоровья: {new_endpoint} рабочий"
+                + (f" ({', '.join(details)})" if details else "")
+                + " — wg-set-проба не нужна, применяю.")
+
+    if not engine_ok:
+        # ── Этап 3 (fallback): авторитетная handshake-проверка (bug 1.4) ──
+        info(f"handshake-проверка {new_endpoint} (wg set на {WG_INTERFACE}, "
+             f"до {ENDPOINT_HANDSHAKE_WAIT_SEC:.0f} с)...")
+        probe = _probe_endpoint_handshake(new_endpoint)
+        if probe["status"] == "dead":
+            warn(f"Эндпоинт недоступен: WireGuard handshake не проходит "
+                 f"({probe['reason']}).")
+            warn("Рекомендация: возьмите другой эндпоинт/порт из пула — "
+                 "Endpoint Manager → «Сканировать заново» (2) или «Таблица "
+                 "подсетей» (8); UDP-эндпоинты, мёртвые для TCP-зонда, теперь "
+                 "проверяются честно.")
+            return False
+        if probe["status"] == "unverified":
+            info(f"Предварительная handshake-проверка недоступна: {probe['reason']} — "
+                 f"применяю без неё; живость проверит пост-примен верификация.")
+        else:
+            success(f"Handshake с {new_endpoint} подтверждён — эндпоинт жив (UDP).")
 
     mode = _state_get("WARP_MODE", MODE_FULL) or MODE_FULL
     ssh_ip = _state_get("WARP_SSH_CLIENT_IP", "")
@@ -2593,6 +3053,10 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> 
     custom_domains = _state_get("WARP_CUSTOM_DOMAINS", [])
 
     if mode == MODE_FULL:
+        if not interactive:
+            warn("Активен режим FULL — автоматическая смена Endpoint запрещена "
+                 "(только вручную, с подтверждением).")
+            return False
         warn("Активен режим FULL — смена Endpoint меняет точку выхода ВСЕГО трафика "
              "и может вызвать кратковременное прерывание связи на несколько секунд.")
         if input(f"{YELLOW}Продолжить смену Endpoint? [y/N]:{NC} ").strip().lower() != "y":
@@ -2627,8 +3091,24 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> 
             _cancel_rollback_watchdog()
         return False
 
-    info(f"Endpoint изменён на {new_endpoint}. Перезапуск {WG_SERVICE}...")
-    r_restart = _run(["systemctl", "restart", WG_SERVICE], capture=True, check=False)
+    service = _warp_service_name()  # wg-quick@wg-warp | chimera-warp-awg (транспорт-aware)
+
+    # ── CPS-бёрст при AWG-транспорте (спец. warp-health): прогреваем DPI-
+    # бюджет флоу junk-датаграммами (DNS/STUN/QUIC/SIP) в НОВЫЙ endpoint ДО
+    # того, как awg-quick отправит handshake-initiation (идея Skiro1/
+    # warp-awg-gen). Best-effort: неудача бёрста НЕ блокирует смену.
+    if _awg_transport_state() is True:
+        try:
+            from chimera.modules import warp_awg
+            sent = warp_awg.cps_burst(new_endpoint)
+            if sent:
+                info(f"CPS-бёрст: {sent} junk-датаграмм в {new_endpoint} "
+                     "(DPI-флоу прогрет перед handshake).")
+        except Exception as e:  # noqa: BLE001 — бёрст — не гейт
+            info(f"CPS-бёрст пропущен: {type(e).__name__}: {e}")
+
+    info(f"Endpoint изменён на {new_endpoint}. Перезапуск {service}...")
+    r_restart = _run(["systemctl", "restart", service], capture=True, check=False)
 
     restart_ok = r_restart.returncode == 0
     handshake_ok = warp_on = False
@@ -2640,7 +3120,7 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> 
 
     if not healthy:
         if not restart_ok:
-            fail_reason = (f"wg-quick не смог перезапустить {WG_SERVICE}: "
+            fail_reason = (f"wg-quick не смог перезапустить {service}: "
                            f"{(r_restart.stderr or '').strip()[:300] or 'неизвестная ошибка'}")
         elif not handshake_ok:
             fail_reason = ("Эндпоинт недоступен: WireGuard handshake не проходит "
@@ -2714,7 +3194,28 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None) -> 
     WG_CONFIG_ENDPOINT_BACKUP.unlink(missing_ok=True)  # УТ-11: удаляется после успешного подтверждения
     _state_set("WARP_CONNECTED", True)
     _warp_state_save_autonomously()
-    _endpoint_history_add(new_endpoint)
+    # История с метриками (спец. warp-health): rtt/loss/colo/reason смены —
+    # видны в списке «выбрать из истории» (Endpoint Manager → 4).
+    hist_metrics: dict = {"rtt_ms": rtt_ms, "colo": colo}
+    if engine_verdict:
+        if engine_verdict.get("rtt_ms") is not None:
+            hist_metrics["rtt_ms"] = engine_verdict.get("rtt_ms")
+        if engine_verdict.get("loss_pct") is not None:
+            hist_metrics["loss_pct"] = engine_verdict.get("loss_pct")
+        if engine_verdict.get("colo"):
+            hist_metrics["colo"] = engine_verdict.get("colo")
+    hist_metrics["reason"] = (
+        "движок L0-L4: рабочий" if engine_ok else "handshake-проба/wg-set")
+    _endpoint_history_add(new_endpoint, metrics=hist_metrics)
+    # Журнал движка здоровья: ручная смена — событие 'switch' с метриками
+    # (журнал 100 записей виден на экране здоровья и в меню движка).
+    _engine_journal(
+        "switch",
+        f"ручная смена Endpoint → {new_endpoint}"
+        + (f" (потери {hist_metrics.get('loss_pct'):.0f}%"
+           if isinstance(hist_metrics.get("loss_pct"), (int, float)) else "")
+        + (f", нода {hist_metrics['colo']}" if hist_metrics.get("colo") else "")
+        + f" — {hist_metrics['reason']}")
     success(f"Endpoint WARP изменён на {new_endpoint}.")
     return True
 
@@ -3032,7 +3533,7 @@ def _diagnose_selective_target(target: str) -> dict:
     # 1) Туннель жив? (сервис + свежий handshake)
     if not _warp_service_active():
         out.update({"class": "endpoint_dead",
-                   "detail": f"сервис {WG_SERVICE} не активен"})
+                   "detail": f"сервис {_warp_service_name()} не активен"})
         return out
     hs = _wg_latest_handshake()
     if hs <= 0:
@@ -3213,12 +3714,31 @@ def _menu_status_and_diagnostics() -> None:
     _box_top("Статус и диагностика WARP")
     _box_row()
 
-    r_show = _run(["wg", "show", WG_INTERFACE], capture=True, check=False)
+    # ── Транспорт + L0-сводка прода (спец. warp-health): runtime-endpoint
+    # против конфига, возраст handshake, RX/TX — структурированно и
+    # транспорт-aware (wg ↔ awg: vanilla wg не видит amneziaawg-линки).
+    _box_row(f"  Транспорт:  {_transport_label()} (юнит {_warp_service_name()})")
+    r_show = _run([_wg_bin(), "show", WG_INTERFACE], capture=True, check=False)
     if r_show.returncode == 0 and (r_show.stdout or "").strip():
         for line in r_show.stdout.strip().splitlines()[:6]:
             _box_row(f"  {line}")
     else:
         _box_row(f"  {YELLOW}Интерфейс {WG_INTERFACE} неактивен{NC}")
+    runtime_ep, cfg_ep = _wg_runtime_endpoint(), _get_warp_endpoint_full()
+    if runtime_ep and cfg_ep and runtime_ep != cfg_ep:
+        _box_row(f"  Endpoint:   {YELLOW}{runtime_ep}{NC} ≠ конфиг {cfg_ep} "
+                 "(смена применена частично/конфиг правили руками)")
+    elif runtime_ep or cfg_ep:
+        _box_row(f"  Endpoint:   {runtime_ep or cfg_ep}")
+    _hs = _wg_latest_handshake()
+    if _hs > 0:
+        _age = time.time() - _hs
+        _fresh = _age <= WG_HANDSHAKE_FRESH_SEC
+        _tag = f"{GREEN}свежий{NC}" if _fresh else f"{RED}ПРОСРОЧЕН{NC}"
+        _box_row(f"  Handshake:  {_age / 60:.1f} мин назад ({_tag})")
+    _rx, _tx = _wg_transfer()
+    if _rx or _tx:
+        _box_row(f"  Трафик:     RX {_fmt_bytes(_rx)} / TX {_fmt_bytes(_tx)}")
     _box_row()
     _box_bottom()
 
@@ -3395,7 +3915,16 @@ def _show_history_pick_list(history: list[dict]) -> None:
     _box_row()
     for i, h in enumerate(history, start=1):
         used = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("used_at", 0)))
-        _box_row(f"  {GREEN}{i}{NC}  {h['endpoint']}  (использован: {used})")
+        # Метрики смены (спец. warp-health): реальные потери/нода от движка
+        # L0-L4 на момент применения — не только «когда», но и «почему».
+        extra = ""
+        if h.get("rtt_ms") is not None:
+            extra += f"  RTT={h['rtt_ms']:.0f}мс"
+        if h.get("loss_pct") is not None:
+            extra += f"  потери={h['loss_pct']:.0f}%"
+        if h.get("colo"):
+            extra += f"  нода={h['colo']}"
+        _box_row(f"  {GREEN}{i}{NC}  {h['endpoint']}  (использован: {used}){extra}")
     _box_row()
     _box_row(f"  {RED}0{NC}  ← Назад")
     _box_bottom()
@@ -3625,6 +4154,410 @@ def _menu_export_warp_configs() -> None:
     input(f"{BLUE}Нажмите Enter...{NC}")
 
 
+# =============================================================================
+#  ДВИЖОК ЗДОРОВЬЯ ЭНДПОИНТОВ (warp_endpoint_health) — меню 9-12 Endpoint
+#  Manager и 15 меню WARP: экран здоровья, тест-драйв, диагностика-развилка,
+#  глубокий скан → отчёт, настройки, монитор/журнал. Ленивые импорты — канон
+#  репо (движок лениво резолвит warp-хелперы → прямой import = цикл).
+# =============================================================================
+def _health_engine():
+    """Ленивый импорт движка здоровья (см. шапку блока)."""
+    from chimera.modules import warp_endpoint_health as engine
+    return engine
+
+
+def _health_cron_installed() -> bool:
+    """Стоит ли cron монитора движка (для бейджа в меню WARP → 15).
+    Никогда не бросает — неизвестность = «выкл»."""
+    try:
+        return bool(_health_engine().CRON_FILE.exists())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _health_screen_now() -> None:
+    """Экран здоровья (п. 9 Endpoint Manager / п. 15 меню WARP): свежий
+    L0-замер прода (CLI check — сервис/конфиг-vs-runtime/возраст handshake/
+    RX-TX/trace) + персистентная сводка движка (лучший из отчёта, хвост
+    журнала). Никаких смен — только чтение."""
+    engine = _health_engine()
+    engine.main(["check"])
+    print("\n".join(engine.render_status()))
+
+
+def _render_health_report_rows(report: list, limit: int = 15) -> None:
+    """Сохранённый отчёт движка (дедуп по endpoint, свежие сверху) —
+    компактная таблица вне рамок (паттерн «широкий контент»)."""
+    if not report:
+        print("  отчёт пуст — запустите глубокий скан или тест-драйв")
+        return
+    headers = ("ENDPOINT", "ВЕРДИКТ", "SCORE", "ПОТЕРИ", "RTT", "НОДА", "КОГДА")
+    rows = []
+    for r in report[:limit]:
+        score = r.get("score")
+        loss = r.get("loss_pct")
+        rtt = r.get("rtt_ms")
+        rows.append((
+            str(r.get("endpoint", "?")),
+            str(r.get("verdict", "?")),
+            f"{score:.0f}" if isinstance(score, (int, float)) else "—",
+            f"{loss:.0f}%" if isinstance(loss, (int, float)) else "—",
+            f"{rtt:.0f}мс" if isinstance(rtt, (int, float)) else "—",
+            str(r.get("colo") or "—"),
+            time.strftime("%m-%d %H:%M", time.localtime(r.get("ts", 0))),
+        ))
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    print("  " + "  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    for row in rows:
+        print("  " + "  ".join(c.ljust(w) for c, w in zip(row, widths)))
+    if len(report) > limit:
+        print(f"  {DIM}… и ещё {len(report) - limit} (весь отчёт — "
+              f"state-файл движка){NC}")
+
+
+def _menu_health_report_and_settings() -> None:
+    """Подменю «Отчёт и настройки движка» (п. 12 Endpoint Manager): отчёт
+    (дедуп/keep) + глубокий скан (TCP-разведка → топ-N подсетей → полный
+    L2+L3 — отчёт-таблица ENDPOINT/TCP/HS/LOSS/ТРАССА/НОДА/ВЫХОД/Мбит-с/
+    ВЕРДИКТ), лучший из отчёта (best_by из настроек), настройки движка."""
+    engine = _health_engine()
+    while True:
+        os.system("clear")
+        state = engine.state_load()
+        settings = engine.settings_load(state)
+        report = state.get("report") or []
+        best = engine.best_from_report(exclude=_get_warp_endpoint_full(),
+                                       state=state)
+
+        _box_top("ОТЧЁТ И НАСТРОЙКИ ДВИЖКА ЗДОРОВЬЯ")
+        _box_row()
+        _box_row(f"  Отчёт: {len(report)} эндпоинтов (дедуп по endpoint, "
+                 f"keep {settings.get('keep_endpoints')}/"
+                 f"{settings.get('keep_days')} дн.)")
+        _box_row()
+        _render_health_report_rows(report)
+        _box_row()
+        if best:
+            loss_s = (f", потери {best['loss_pct']:.0f}%"
+                      if isinstance(best.get("loss_pct"), (int, float)) else "")
+            _box_row(f"  Лучший рабочий: {GREEN}{best.get('endpoint')}{NC} "
+                     f"(score {best.get('score', '?')}{loss_s}, "
+                     f"политика best_by={settings.get('best_by')})")
+        else:
+            _box_row(f"  Лучший рабочий: {YELLOW}— нет кандидатов{NC} "
+                     "(запустите глубокий скан)")
+        _box_row()
+        _box_sep()
+        _box_row(f"  {GREEN}1{NC}  Глубокий скан (TCP-разведка → топ-N подсетей"
+                 f" → полный L2+L3)")
+        _box_row(f"  {GREEN}2{NC}  Применить лучшего из отчёта")
+        _box_row(f"  {GREEN}3{NC}  Настройки движка (порты/времена/ретраи/"
+                 f"пороги/веса/фильтры)")
+        _box_row()
+        _box_row(f"  {RED}0{NC}  ← Назад")
+        _box_bottom()
+
+        try:
+            ch = input(f"{CYAN}Выбор:{NC} ").strip()
+        except KeyboardInterrupt:
+            print()
+            return
+        if ch in ("0", "q", "Q", ""):
+            return
+
+        if ch == "1":
+            # Глубокий скан: свои порты + early-stop после N успехов (идея
+            # soroushse7o/warp-endpoint-scanner — не сканировать всё, когда
+            # топ набран) → топ-N подсетей на полный L2+L3 (wg-probe) →
+            # отчёт-таблица (персистентность — лучшие идут в отчёт движка).
+            try:
+                ports_raw = input(f"  Порты TCP-разведки через запятую "
+                                  f"[{','.join(str(p) for p in settings.get('ports', []))}]: ").strip()
+                ports = [int(p) for p in ports_raw.replace(" ", "").split(",") if p.isdigit()] \
+                    if ports_raw else None
+                top_raw = input("  Топ-N подсетей на полный L2+L3 [10]: ").strip()
+                top_n = int(top_raw) if top_raw.isdigit() and int(top_raw) > 0 else 10
+                es_raw = input("  Early-stop после N успехов TCP [60, 0 — выкл]: ").strip()
+                early = int(es_raw) if es_raw.isdigit() else 60
+                speed = settings.get("speed_enabled", False)
+                engine.deep_scan(ports=ports, early_stop_after=early or None,
+                                 top_n=top_n, with_speed=speed)
+            except KeyboardInterrupt:
+                warn("Глубокий скан прерван — wg-probe снесён контекст-менеджером.")
+            except Exception as e:  # noqa: BLE001 — TUI не падает трейсбеком
+                warn(f"Глубокий скан не удался: {type(e).__name__}: {e}")
+            input(f"{BLUE}Нажмите Enter...{NC}")
+
+        elif ch == "2":
+            state = engine.state_load()
+            best = engine.best_from_report(exclude=_get_warp_endpoint_full(),
+                                           state=state)
+            if not best or not best.get("endpoint"):
+                warn("Рабочих кандидатов в отчёте нет — запустите глубокий скан (1).")
+            else:
+                ep = best["endpoint"]
+                if input(f"{YELLOW}Применить {ep} (лучший из отчёта)? [y/N]:{NC} ") \
+                        .strip().lower() == "y":
+                    _change_warp_endpoint(ep, rtt_ms=best.get("rtt_ms"))
+            input(f"{BLUE}Нажмите Enter...{NC}")
+
+        elif ch == "3":
+            _menu_health_settings()
+
+        else:
+            warn("Неверный выбор.")
+            time.sleep(1)
+
+
+def _menu_health_settings() -> None:
+    """Настройки движка здоровья (спец. warp-health — «всё из TUI»): порты
+    TCP-разведки, времена/ретраи handshake и ICMP, trace, скорость (L4),
+    TG 5 ДЦ, пороги потерь/RTT, веса скоринга, политика best_by, фильтры
+    colo/стран, ёмкость отчёта, параметры монитора. Правки — через
+    engine.settings_update (белый список ключей, мусор игнорируется)."""
+    engine = _health_engine()
+    while True:
+        os.system("clear")
+        s = engine.settings_load()
+        ports_s = ",".join(str(p) for p in s.get("ports", []))
+        on_off = lambda v: f"{GREEN}вкл{NC}" if v else f"{DIM}выкл{NC}"  # noqa: E731
+
+        _box_top("НАСТРОЙКИ ДВИЖКА ЗДОРОВЬЯ (L0-L4)")
+        _box_row()
+        _box_row(f"  1  Порты TCP-разведки:        {CYAN}{ports_s}{NC}")
+        _box_row(f"  2  Таймаут TCP-зонда:          {s.get('tcp_timeout_sec')} с")
+        _box_row(f"  3  Окно handshake:             {s.get('handshake_window_sec')} с "
+                 f"(≥2×REKEY)")
+        _box_row(f"  4  Ретраи handshake:           {s.get('handshake_retries')} "
+                 f"(пауза {s.get('handshake_retry_pause_sec')} с)")
+        _box_row(f"  5  ICMP (L3):                  {s.get('icmp_count')} пакетов × "
+                 f"{s.get('icmp_timeout_sec')} с")
+        _box_row(f"  6  Trace:                      {on_off(s.get('trace_enabled'))} · "
+                 f"{s.get('trace_timeout_sec')} с × {s.get('trace_retries')}")
+        _box_row(f"  7  Скорость (L4):              {on_off(s.get('speed_enabled'))} · "
+                 f"{s.get('speed_timeout_sec')} с")
+        _box_row(f"  8  TG 5 ДЦ в тест-драйве:      {on_off(s.get('tg_enabled'))}")
+        _box_row(f"  9  Пороги:                     потери OK "
+                 f"{s.get('loss_ok_pct')}% · RTT-warn {s.get('rtt_warn_ms')} мс")
+        w = s.get("weights") or {}
+        _box_row(f"  10 Веса скоринга:              hs {w.get('handshake')} · "
+                 f"data {w.get('data')} · tcp {w.get('tcp')} · speed {w.get('speed')}")
+        _box_row(f"  11 Политика лучшего:           {CYAN}{s.get('best_by')}{NC} "
+                 f"(score|loss|rtt) · ЧС нод "
+                 f"[{', '.join(s.get('colo_blacklist') or []) or '—'}] · страны "
+                 f"[{', '.join(s.get('country_whitelist') or []) or 'любая'}]")
+        _box_row(f"  12 Отчёт:                      keep {s.get('keep_endpoints')} "
+                 f"эндпоинтов · {s.get('keep_days')} дн.")
+        _box_row(f"  13 Монитор:                    каждые {s.get('monitor_interval_min')} мин · "
+                 f"авто-смена {on_off(s.get('monitor_auto_switch'))} · cooldown "
+                 f"{s.get('monitor_switch_cooldown_min')} мин")
+        _box_row()
+        _box_row(f"  {RED}0{NC}  ← Назад")
+        _box_bottom()
+
+        try:
+            ch = input(f"{CYAN}Выбор:{NC} ").strip()
+        except KeyboardInterrupt:
+            print()
+            return
+        if ch in ("0", "q", "Q", ""):
+            return
+
+        updates: dict = {}
+        try:
+            if ch == "1":
+                raw = input(f"  Порты через запятую [{ports_s}]: ").strip()
+                ports = [int(p) for p in raw.replace(" ", "").split(",") if p.isdigit()]
+                if ports:
+                    updates["ports"] = ports
+            elif ch == "2":
+                raw = input(f"  Таймаут TCP, с [{s.get('tcp_timeout_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["tcp_timeout_sec"] = float(raw)
+            elif ch == "3":
+                raw = input(f"  Окно handshake, с (≥12 — 2×REKEY) "
+                            f"[{s.get('handshake_window_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["handshake_window_sec"] = max(12.0, float(raw))
+            elif ch == "4":
+                raw = input(f"  Ретраи [{s.get('handshake_retries')}]: ").strip()
+                if raw.isdigit():
+                    updates["handshake_retries"] = int(raw)
+                raw = input(f"  Пауза между ретраями, с "
+                            f"[{s.get('handshake_retry_pause_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["handshake_retry_pause_sec"] = float(raw)
+            elif ch == "5":
+                raw = input(f"  Пакетов ICMP [{s.get('icmp_count')}]: ").strip()
+                if raw.isdigit():
+                    updates["icmp_count"] = int(raw)
+                raw = input(f"  Таймаут ICMP, с [{s.get('icmp_timeout_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["icmp_timeout_sec"] = float(raw)
+            elif ch == "6":
+                raw = input(f"  Trace вкл? [y/N]: ").strip().lower()
+                updates["trace_enabled"] = raw == "y"
+                raw = input(f"  Таймаут trace, с [{s.get('trace_timeout_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["trace_timeout_sec"] = float(raw)
+            elif ch == "7":
+                raw = input(f"  Скорость (L4) вкл? [y/N]: ").strip().lower()
+                updates["speed_enabled"] = raw == "y"
+                raw = input(f"  Таймаут скорости, с [{s.get('speed_timeout_sec')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["speed_timeout_sec"] = float(raw)
+            elif ch == "8":
+                raw = input("  Проба TG 5 ДЦ в тест-драйве вкл? [y/N]: ").strip().lower()
+                updates["tg_enabled"] = raw == "y"
+            elif ch == "9":
+                raw = input(f"  Потери OK, % [{s.get('loss_ok_pct')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["loss_ok_pct"] = float(raw)
+                raw = input(f"  RTT-warn, мс [{s.get('rtt_warn_ms')}]: ").strip()
+                if raw.replace(".", "", 1).isdigit():
+                    updates["rtt_warn_ms"] = float(raw)
+            elif ch == "10":
+                raw = input(f"  Веса hs,data,tcp,speed [{w.get('handshake')},"
+                            f"{w.get('data')},{w.get('tcp')},{w.get('speed')}]: ").strip()
+                nums = [p for p in raw.replace(" ", "").split(",") if p.isdigit()]
+                if len(nums) == 4:
+                    updates["weights"] = {"handshake": int(nums[0]),
+                                          "data": int(nums[1]),
+                                          "tcp": int(nums[2]),
+                                          "speed": int(nums[3])}
+                elif raw:
+                    warn("Ожидаются 4 числа через запятую — пропущено.")
+            elif ch == "11":
+                raw = input(f"  Политика best_by (score|loss|rtt) "
+                            f"[{s.get('best_by')}]: ").strip().lower()
+                if raw in ("score", "loss", "rtt"):
+                    updates["best_by"] = raw
+                raw = input(f"  ЧС нод (IATA через запятую, пусто — очистить) "
+                            f"[{','.join(s.get('colo_blacklist') or [])}]: ").strip().upper()
+                updates["colo_blacklist"] = [p.strip() for p in raw.split(",") if p.strip()]
+                raw = input(f"  Белый список стран (пусто — любая): ").strip().upper()
+                updates["country_whitelist"] = [p.strip() for p in raw.split(",") if p.strip()]
+            elif ch == "12":
+                raw = input(f"  Держать эндпоинтов в отчёте "
+                            f"[{s.get('keep_endpoints')}]: ").strip()
+                if raw.isdigit():
+                    updates["keep_endpoints"] = int(raw)
+                raw = input(f"  Дней хранения [{s.get('keep_days')}]: ").strip()
+                if raw.isdigit():
+                    updates["keep_days"] = int(raw)
+            elif ch == "13":
+                raw = input(f"  Интервал монитора, мин "
+                            f"[{s.get('monitor_interval_min')}]: ").strip()
+                if raw.isdigit():
+                    updates["monitor_interval_min"] = int(raw)
+                raw = input(f"  Авто-смена на лучшего из отчёта? "
+                            f"[{'y' if s.get('monitor_auto_switch') else 'n'}]: ").strip().lower()
+                updates["monitor_auto_switch"] = raw in ("y", "д", "yes")
+                raw = input(f"  Cooldown авто-смены, мин "
+                            f"[{s.get('monitor_switch_cooldown_min')}]: ").strip()
+                if raw.isdigit():
+                    updates["monitor_switch_cooldown_min"] = int(raw)
+            else:
+                warn("Неверный выбор.")
+                time.sleep(1)
+                continue
+        except KeyboardInterrupt:
+            print()
+            continue
+
+        if updates:
+            engine.settings_update(updates)
+            success(f"Настройки движка применены: {', '.join(sorted(updates))}.")
+            time.sleep(0.8)
+
+
+def _menu_health_engine() -> None:
+    """Подменю «Движок здоровья» (п. 15 меню WARP): фоновый монитор (cron),
+    журнал (100 записей), экран здоровья. Тест-драйв/диагностика/отчёт —
+    Endpoint Manager → 10/11/12."""
+    engine = _health_engine()
+    while True:
+        os.system("clear")
+        state = engine.state_load()
+        settings = engine.settings_load(state)
+        journal = state.get("journal") or []
+        cron_on = False
+        try:
+            cron_on = engine.CRON_FILE.exists()
+        except Exception:  # noqa: BLE001
+            pass
+        cron_str = (f"{GREEN}установлен{NC} (каждые 5 мин, L0; деградация → "
+                    f"журнал)" if cron_on else f"{DIM}не установлен{NC}")
+
+        _box_top("ДВИЖОК ЗДОРОВЬЯ WARP-ЭНДПОИНТОВ — МОНИТОР/ЖУРНАЛ")
+        _box_row()
+        _box_row(f"  Монитор:   {cron_str}")
+        _box_row(f"  Авто-смена: {'вкл' if settings.get('monitor_auto_switch') else 'выкл'}"
+                 f" (cooldown {settings.get('monitor_switch_cooldown_min')} мин, "
+                 f"только вне FULL)")
+        _box_row(f"  Журнал:    {len(journal)}/100 записей · отчёт: "
+                 f"{len(state.get('report') or [])} эндпоинтов")
+        _box_row()
+        _box_sep()
+        _box_row(f"  {GREEN}1{NC}  Экран здоровья сейчас (L0 + лучший из отчёта"
+                 f" + журнал)")
+        _box_row(f"  {GREEN}2{NC}  Журнал полностью (последние 30)")
+        _box_row(f"  {GREEN}3{NC}  Установить монитор (cron "
+                 f"{engine.CRON_FILE})")
+        _box_row(f"  {GREEN}4{NC}  Удалить монитор")
+        _box_row(f"  {GREEN}5{NC}  Один цикл монитора сейчас (без cron)")
+        _box_row()
+        _box_row(f"  {RED}0{NC}  ← Назад")
+        _box_bottom()
+
+        try:
+            ch = input(f"{CYAN}Выбор:{NC} ").strip()
+        except KeyboardInterrupt:
+            print()
+            return
+        if ch in ("0", "q", "Q", ""):
+            return
+
+        if ch == "1":
+            _health_screen_now()
+            input(f"{BLUE}Нажмите Enter...{NC}")
+        elif ch == "2":
+            journal = (engine.state_load().get("journal") or [])[-30:]
+            if not journal:
+                info("Журнал пуст — события смен/монитора появятся после "
+                     "первой смены Endpoint или цикла монитора.")
+            else:
+                print(f"\n  {CYAN}Журнал движка (последние {len(journal)}):{NC}")
+                for rec in reversed(journal):
+                    when = time.strftime("%Y-%m-%d %H:%M",
+                                         time.localtime(rec.get("ts", 0)))
+                    print(f"  [{when}] [{rec.get('kind', '?')}] "
+                          f"{rec.get('msg', '')}")
+            input(f"{BLUE}Нажмите Enter...{NC}")
+        elif ch == "3":
+            if engine.install_cron():
+                success("Монитор установлен: L0 каждые 5 мин, деградация → "
+                        "журнал, авто-смена — по правилам анти-флапа.")
+            else:
+                warn("Не удалось установить cron монитора (см. сообщение выше).")
+        elif ch == "4":
+            if engine.uninstall_cron():
+                success("Монитор удалён.")
+            else:
+                warn("Не удалось удалить cron монитора (см. сообщение выше).")
+        elif ch == "5":
+            rc = engine.monitor_once()
+            info(f"Цикл монитора завершён (rc={rc}; 0 — ок, живой туннель "
+                 "молчит, деградация — в журнале).")
+            input(f"{BLUE}Нажмите Enter...{NC}")
+        else:
+            warn("Неверный выбор.")
+            time.sleep(1)
+
+
 def _menu_endpoint_manager() -> None:
     """Подменю 'Изменить Endpoint WARP' (п.15 ТЗ): текущий Endpoint, кэш,
     история, ручной ввод, fallback, интеллектуальный подбор."""
@@ -3659,6 +4592,14 @@ def _menu_endpoint_manager() -> None:
                  f"  {YELLOW}[{', '.join(_colo_blacklist()) or 'выключен'}]{NC}")
         _box_row(f"  {GREEN}8{NC}  Таблица подсетей (нода выхода + Telegram"
                  f"  на каждый /24)")
+        _box_row(f"  {GREEN}9{NC}  Экран здоровья (L0: runtime-endpoint,"
+                 f"  handshake, RX/TX, журнал)")
+        _box_row(f"  {GREEN}10{NC}  Тест-драйв кандидата (handshake+потери+нода,"
+                 f"  прод не трогается)")
+        _box_row(f"  {GREEN}11{NC}  Диагностика «ничего не работает»"
+                 f"  (5 веток вместо варнинга)")
+        _box_row(f"  {GREEN}12{NC}  Отчёт и настройки движка (глубокий скан,"
+                 f"  лучший из отчёта)")
         _box_row()
         _box_row(f"  {RED}0{NC}  ← Назад")
         _box_bottom()
@@ -3747,6 +4688,74 @@ def _menu_endpoint_manager() -> None:
             from chimera.modules.warp_subnet_table import run_subnet_table_flow
             run_subnet_table_flow()
 
+        elif ch == "9":
+            # Экран здоровья движка (спец. warp-health): свежий L0 прод-
+            # туннеля + персистентная сводка (runtime≠конфиг, возраст
+            # handshake, RX/TX, нода+ЧС, лучший из отчёта, хвост журнала).
+            _health_screen_now()
+            input(f"{BLUE}Нажмите Enter...{NC}")
+
+        elif ch == "10":
+            # Тест-драйв кандидата ДО применения: полный конвейер L1-L4 через
+            # ВРЕМЕННЫЙ wg-probe (таблица 304, приоритет 139) — прод не
+            # трогается; dead/torn_down видны ДО смены, working — «применить?».
+            # Enter — лучший рабочий из отчёта движка (реальные потери).
+            from chimera.modules import warp_endpoint_health as engine
+            raw = input("  Кандидат ip:port (Enter — лучший из отчёта): ").strip()
+            if not raw:
+                best = engine.best_from_report(exclude=_get_warp_endpoint_full())
+                raw = (best or {}).get("endpoint") or ""
+                if raw:
+                    info(f"Лучший из отчёта: {raw}")
+                else:
+                    warn("В отчёте нет рабочих кандидатов — введите ip:port "
+                         "или запустите глубокий скан (12).")
+            if raw and ":" in raw:
+                try:
+                    res = engine.test_drive(raw)
+                except Exception as e:  # noqa: BLE001 — TUI не падает трейсбеком
+                    warn(f"Тест-драйв не удался: {type(e).__name__}: {e}")
+                else:
+                    verdict = getattr(getattr(res, "verdict", None), "value", "")
+                    if verdict == "working":
+                        if input(f"{YELLOW}Применить {raw} (прод переключится)? "
+                                  f"[y/N]:{NC}").strip().lower() == "y":
+                            _change_warp_endpoint(
+                                raw, rtt_ms=getattr(res, "rtt_ms", None))
+                    else:
+                        info("Кандидат НЕ рабочий — применять не предлагаем: "
+                             "смена Endpoint сама гоняет эту же пробу первой "
+                             "и отклонит его с точной причиной.")
+            elif raw:
+                warn("Неверный формат — ожидается ip:port.")
+            input(f"{BLUE}Нажмите Enter...{NC}")
+
+        elif ch == "11":
+            # Диагностика «ничего не работает» — развилка из 5 веток
+            # (prod_alive/endpoint_dead/keys_dead/wg_udp_blocked/network_down)
+            # вместо одинакового варнинга на всех эндпоинтах (живой кейс
+            # «везде один и тот же варнинг»).
+            from chimera.modules import warp_endpoint_health as engine
+            try:
+                diag = engine.diagnose()
+            except Exception as e:  # noqa: BLE001 — TUI не падает трейсбеком
+                warn(f"Диагностика не удалась: {type(e).__name__}: {e}")
+            else:
+                branch = getattr(getattr(diag, "branch", None), "value", "")
+                if branch == "wg_udp_blocked":
+                    info("Рецепт wg_udp_blocked: транспорт WARP-over-AmneziaWG "
+                         "— меню WARP → 14 (маскировка handshake junk-пакетами).")
+                elif branch == "keys_dead":
+                    info("Рецепт keys_dead: пул регистраций WARP — меню WARP → 11 "
+                         "(сменный аккаунт wgcf).")
+                elif branch == "endpoint_dead":
+                    info("Рецепт endpoint_dead: глубокий скан — Endpoint Manager "
+                         "→ 12 (топ-N подсетей на полный L2+L3).")
+            input(f"{BLUE}Нажмите Enter...{NC}")
+
+        elif ch == "12":
+            _menu_health_report_and_settings()
+
         else:
             warn("Неверный выбор.")
             time.sleep(1)
@@ -3771,13 +4780,19 @@ def do_manage_warp() -> None:
         mode_str = mode_labels.get(mode, mode)
         inst_str = f"{GREEN}установлен{NC}" if installed else f"{RED}не установлен{NC}"
         svc_str  = f"{GREEN}активен{NC}" if active else f"{YELLOW}не активен{NC}"
+        # Транспорт (спец. warp-health): тот же wg-warp может идти под
+        # маскировкой AmneziaWG — юнит/бинарь/линк зависят от транспорта
+        # (_warp_service_name), тумблер п.1 работает с ним же.
+        transport_str = (f"{_transport_label()} · юнит {_warp_service_name()}"
+                         if installed else "—")
 
         _box_top("CLOUDFLARE WARP (WireGuard + wgcf) — УПРАВЛЕНИЕ")
         _box_sep()
-        _box_row(f"  WARP:     {inst_str}")
-        _box_row(f"  Туннель:  {svc_str}")
-        _box_row(f"  Режим:    {CYAN}{mode_str}{NC}")
-        _box_row(f"  SSH IP:   {ssh_ip or f'{YELLOW}не задан{NC}'}  (исключён из WARP)")
+        _box_row(f"  WARP:      {inst_str}")
+        _box_row(f"  Туннель:   {svc_str}")
+        _box_row(f"  Транспорт: {transport_str}")
+        _box_row(f"  Режим:     {CYAN}{mode_str}{NC}")
+        _box_row(f"  SSH IP:    {ssh_ip or f'{YELLOW}не задан{NC}'}  (исключён из WARP)")
         _box_row()
         _box_sep()
 
@@ -3802,6 +4817,10 @@ def do_manage_warp() -> None:
             _box_row(f"  {GREEN}11{NC}  Пул регистраций WARP — сменные/параллельные выходы")
             _box_row(f"  {GREEN}12{NC}  Память выходов WARP — отвергнутые IP, лимиты ротаций")
             _box_row(f"  {GREEN}13{NC}  AI-проба — Gemini и Google-регион")
+            _box_row(f"  {GREEN}14{NC}  Транспорт WARP-over-AmneziaWG (маскировка"
+                     f"  handshake под DPI)")
+            _box_row(f"  {GREEN}15{NC}  Движок здоровья эндпоинтов (монитор/журнал)"
+                     f"  {YELLOW}[{'cron' if _health_cron_installed() else 'выкл'}]{NC}")
         _box_row()
         _box_row(f"  {RED}0{NC}  ← Назад")
         _box_bottom()
@@ -3819,21 +4838,25 @@ def do_manage_warp() -> None:
             _menu_install_wizard()
 
         elif ch == "1" and installed:
+            # Транспорт-aware тумблер: под WARP-over-AmneziaWG прод-юнит —
+            # chimera-warp-awg.service (жёсткий wg-quick@wg-warp оставил бы
+            # AWG-туннель поднятым при «остановке» и наоборот).
+            service = _warp_service_name()
             if active:
                 _manage_cron(False)
                 _clear_active_routes()
-                _run(["systemctl", "stop", WG_SERVICE], check=False)
+                _run(["systemctl", "stop", service], check=False)
                 _state_set("WARP_CONNECTED", False)
                 _warp_state_save_autonomously()
-                success("Туннель WARP остановлен, маршруты сброшены.")
+                success(f"Туннель WARP остановлен ({service}), маршруты сброшены.")
             else:
-                _run(["systemctl", "start", WG_SERVICE], check=False)
+                _run(["systemctl", "start", service], check=False)
                 time.sleep(2)
                 _state_set("WARP_CONNECTED", True)
                 cur_mode = _state_get("WARP_MODE", MODE_FULL) or MODE_FULL
                 _apply_mode(cur_mode, _state_get("WARP_SSH_CLIENT_IP", ""),
                             _state_get("WARP_CUSTOM_IPS", []), _state_get("WARP_CUSTOM_DOMAINS", []))
-                success("Туннель WARP запущен, маршруты восстановлены.")
+                success(f"Туннель WARP запущен ({service}), маршруты восстановлены.")
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "2" and installed:
@@ -3894,6 +4917,17 @@ def do_manage_warp() -> None:
         elif ch == "13" and installed:
             from chimera.modules.ai_probe import do_manage_ai_probe
             do_manage_ai_probe()
+
+        elif ch == "14" and installed:
+            # Транспорт WARP-over-AmneziaWG (спец. warp-health): маскировка
+            # ТОГО ЖЕ wg-warp junk-пакетами (Jc/Jmin/Jmax+I1-I5 — билдеры
+            # DNS/STUN/QUIC/SIP) для сетей, где DPI режет vanilla-WireGuard
+            # UDP. Ленивый импорт — канон (warp_awg подтягивает warp-хелперы).
+            from chimera.modules.warp_awg import do_manage_warp_awg
+            do_manage_warp_awg()
+
+        elif ch == "15" and installed:
+            _menu_health_engine()
 
         else:
             warn("Неверный выбор.")

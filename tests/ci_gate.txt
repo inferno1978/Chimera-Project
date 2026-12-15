@@ -1,3 +1,26 @@
+# v39: +62 теста (+2 модуля) — feat(warp-health/awg): движок слоёных
+# вердиктов L0-L4 + транспорт WARP-over-AmneziaWG — лечение «одинакового
+# варнинга на всех эндпоинтах» и слепоты Endpoint Manager. НОВЫЕ модули:
+# test_warp_endpoint_health +35 (настройки/вердикты working-torn_down-
+# dead-unverified/скоринг с весами/фильтры colo+страны/парсер ping/
+# отчёт-дедуп+журнал/жизненный цикл wg-probe с ПОРЯДКОМ команд и cleanup/
+# t0-гард/монитор с анти-флапом и FULL-отказом/cron-файл); test_warp_awg
+# +27 (пресеты БЕЗ S1-S4/H1-H4 — пир CF vanilla-WG, ground truth warpscout
+# -p awg; билдеры junk DNS/STUN/QUIC/SIP; round-trip конфига add↔strip
+# побайтово; юнит с ЯВНЫМ путём + state; scout/probe junk-аргументы; CPS;
+# enable/disable с ПОЛНЫМ откатом в обе стороны; движок-first цепочки
+# _change_warp_endpoint; транспорт-aware таблица подсетей). ИНТЕГРАЦИЯ в
+# warp.py: транспорт-хелперы _wg_bin/_wg_link_type/_warp_service_name/
+# _transport_label/_awg_scout_junk_args (все вызовы wg/WG_SERVICE через
+# них), окно handshake 5→12 с + t0-гард, сканер ports/early_stop/
+# hosts_per_subnet/tcp_timeout, CPS-бёрст при AWG, история с метриками
+# (rtt/loss/colo/reason — контракт test_warp обновлён), журнал движка,
+# меню Endpoint Manager 9-12 (здоровье/тест-драйв/диагностика-развилка/
+# отчёт+настройки) + WARP 14 (транспорт) и 15 (движок здоровья),
+# статус-экран runtime≠конфиг/handshake/RX-TX/транспорт, uninstall чистит
+# ОБА юнита + AWG-директивы + state: test_warp 86 OK, warp-семейство
+# (11 модулей) 467 OK — регресс, зелёные; tests_index FRESH после регена.
+
 # v38: +196 тестов (+3 модуля) — feat(warp-pool/ai-probe/exit-memory):
 # смена выходов WARP + точная диагностика Google AI. НОВЫЕ модули:
 # test_ai_probe +62 (анонимная проба Gemini: сессия-поля публичной
@@ -785,7 +808,9 @@ tests.test_users_manager
 tests.test_users_watchdog
 tests.test_v6_adaptive
 tests.test_warp
+tests.test_warp_awg
 tests.test_warp_curated_lists
+tests.test_warp_endpoint_health
 tests.test_warp_exit_memory
 tests.test_warp_install
 tests.test_warp_pool
