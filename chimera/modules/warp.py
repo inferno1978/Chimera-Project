@@ -2942,6 +2942,12 @@ def _menu_switch_mode() -> None:
 #                      wg-warp (ротация IP / резолв другим резолвером — то
 #                      самое ограничение socket.getaddrinfo из бага);
 #   ok               — цель отвечает через туннель.
+# Апгрейд bug 1.4 (Gemini): для AI-целей классы ok/service_blocked
+# уточняются анонимной пробой Gemini (chimera/modules/ai_probe) — HTTP-код
+# страницы не различает «генерация работает» и «антифрод отверг выходной
+# IP»; отказ с точной причиной запоминается в память отвергнутых выходов
+# (chimera/modules/warp_exit_memory) для ротаций пула регистраций
+# (chimera/modules/warp_pool, меню WARP → 11).
 def _selective_diag_targets() -> list[str]:
     """До двух диагностических целей SELECTIVE без хардкода конкретных
     доменов: первый домен включённого списка Google AI (курируемые списки —
@@ -2964,6 +2970,22 @@ def _selective_diag_targets() -> list[str]:
     return targets[:2]
 
 
+def _trace_exit_ip() -> Optional[str]:
+    """Выходной IPv4 текущего туннеля WARP (cdn-cgi/trace через wg-warp):
+    парс ip= при warp=on; warp≠on / ошибка curl / нет ip= → None.
+    Сознательно НЕ импортирует warp_pool.trace_exit_ip — диагностика
+    SELECTIVE не должна зависеть от пула (модуль может быть выключен)."""
+    r = _run(["curl", "-4", "-sS", "--noproxy", "*",
+              "--interface", WG_INTERFACE, "--max-time", "10",
+              "https://www.cloudflare.com/cdn-cgi/trace"],
+             capture=True, check=False)
+    body = r.stdout or ""
+    if r.returncode != 0 or "warp=on" not in body:
+        return None
+    m = re.search(r"^ip=(\S+)", body, flags=re.MULTILINE)
+    return m.group(1) if m else None
+
+
 def _diagnose_selective_target(target: str) -> dict:
     """Классификация «почему SELECTIVE-цель (Google AI и др.) не работает
     через WARP» — см. докстринг секции выше. Детекция по шагам:
@@ -2975,9 +2997,33 @@ def _diagnose_selective_target(target: str) -> dict:
          иначе → not_routed;
       4. HTTPS-проба цели через туннель: 2xx/3xx/4xx-кроме-403/429 → ok
          (даже 404 доказывает, что сервис ГОВОРИТ с нами); connect/TLS-ошибка
-         или 403/429 → service_blocked (выходной IP Cloudflare отвергнут).
-    Возвращает {"target", "class", "detail", "colo"}."""
-    out: dict = {"target": target, "class": "unknown", "detail": "", "colo": None}
+         или 403/429 → service_blocked (выходной IP Cloudflare отвергнут);
+      5. для AI-целей (список google_ai / *gemini.google.com) — анонимная
+         проба Gemini (ai_probe, bug 1.4 апгрейд): SERVING → ok,
+         REFUSED/CAPTCHA/DENIED → service_blocked с точной причиной из
+         пробы + запоминание отвергнутого выходного IP (warp_exit_memory);
+         INCONCLUSIVE/ERROR → вердикт остаётся за HTTP-кодом шага 4;
+      6. verify-after: повторный trace перед вердиктом ok/service_blocked
+         — туннель, умерший ВО ВРЕМЯ диагностики, не выдаёт ложного «ок».
+    Возвращает {"target", "class", "detail", "colo", "gl"} (gl —
+    Google-регион выхода для AI-целей, иначе None)."""
+    out: dict = {"target": target, "class": "unknown", "detail": "",
+                 "colo": None, "gl": None}
+
+    def _verify_after(result: dict) -> dict:
+        """Шаг 6: туннель мог умереть, пока шла диагностика (handshake был
+        свежим на старте, а к моменту вердикта trace уже молчит) —
+        ok/service_blocked без живого туннеля лгали бы. Ранние
+        endpoint_dead-вердикты не перепроверяются: они и так про мёртвый
+        туннель."""
+        if result.get("class") in ("ok", "service_blocked"):
+            _colo, _loc, still_on = _fetch_trace_meta()
+            if not still_on:
+                result.update({"class": "endpoint_dead",
+                               "detail": "туннель умер во время диагностики "
+                                      "(повторный trace не прошёл)"})
+        return result
+
     target = (target or "").strip()
     if not target:
         out["detail"] = "цель не задана"
@@ -3033,22 +3079,65 @@ def _diagnose_selective_target(target: str) -> dict:
               f"https://{target}/"],
              capture=True, check=False)
     code = (r.stdout or "").strip()
-    if r.returncode == 0 and code[:1] in ("2", "3", "4") and code not in ("403", "429"):
-        # 2xx/3xx/4xx-кроме-403/429: сервис реально ОТВЕЧАЕТ нам через туннель
-        # (404/400 — путь жив, просто нет такого ресурса без API-ключа).
-        out.update({"class": "ok",
-                   "detail": f"цель отвечает через туннель (HTTP {code}, нода выхода "
-                          f"{colo or '?'})"})
-        return out
+    http_ok = (r.returncode == 0 and code[:1] in ("2", "3", "4")
+               and code not in ("403", "429"))
     if r.returncode == 0:
         probe_detail = f"HTTP {code}"
     else:
         stderr_tail = (r.stderr or "").strip().splitlines()
         probe_detail = (stderr_tail[-1] if stderr_tail else f"curl rc={r.returncode}")
+
+    # 5) Анонимная проба Gemini (bug 1.4 апгрейд): HTTP-код страницы не
+    #    различает «генерация работает» и «антифрод отверг выходной IP».
+    try:
+        google_ai_domains = get_enabled_list_domains("google_ai") or []
+    except Exception:
+        google_ai_domains = []
+    is_ai_target = (target in google_ai_domains
+                    or target.lower().endswith("gemini.google.com"))
+    ai_suffix = ""
+    if is_ai_target:
+        from chimera.modules.ai_probe import probe_gemini, probe_google_region
+        pr = probe_gemini(iface=WG_INTERFACE)
+        gl = probe_google_region(iface=WG_INTERFACE)  # информационно, не гейт
+        out["gl"] = gl.get("region")
+        verdict = pr.get("verdict")
+        if verdict == "SERVING":
+            out.update({"class": "ok",
+                        "detail": f"Gemini отвечает через туннель (место: "
+                               f"{pr.get('place') or '?'}, Google-регион: "
+                               f"{gl.get('region') or '?'}, нода выхода "
+                               f"{colo or '?'})"})
+            return _verify_after(out)
+        if verdict in ("REFUSED", "CAPTCHA", "DENIED"):
+            # Туннель жив, но модель на этом выходе не отвечает — выходной
+            # IP отвергнут антифродом. Запоминаем его (лениво, никогда не
+            # бросает), чтобы пул регистраций/ротации больше не выбирали
+            # этот выход (warp_exit_memory, меню WARP → 12).
+            from chimera.modules.warp_exit_memory import remember_rejection
+            exit_ip = _trace_exit_ip()
+            if exit_ip:
+                remember_rejection("gemini", exit_ip, verdict)
+            out.update({"class": "service_blocked",
+                        "detail": f"туннель жив (warp=on, нода {colo or '?'}), "
+                               f"но Gemini отвергает выходной IP: {verdict} — "
+                               f"{pr.get('reason')}"})
+            return _verify_after(out)
+        # INCONCLUSIVE/ERROR: проба не решила — вердикт остаётся за
+        # HTTP-кодом шага 4, результат пробы только дописывается к detail.
+        ai_suffix = f"; проба Gemini: {verdict} ({pr.get('reason')})"
+
+    if http_ok:
+        # 2xx/3xx/4xx-кроме-403/429: сервис реально ОТВЕЧАЕТ нам через туннель
+        # (404/400 — путь жив, просто нет такого ресурса без API-ключа).
+        out.update({"class": "ok",
+                    "detail": f"цель отвечает через туннель (HTTP {code}, нода выхода "
+                           f"{colo or '?'}){ai_suffix}"})
+        return _verify_after(out)
     out.update({"class": "service_blocked",
                "detail": f"туннель жив (warp=on, нода {colo or '?'}), но цель "
-                      f"отвергает запрос: {probe_detail[:120]}"})
-    return out
+                      f"отвергает запрос: {probe_detail[:120]}{ai_suffix}"})
+    return _verify_after(out)
 
 
 def _selective_diag_advice(diag: dict) -> tuple[str, list[str]]:
@@ -3077,17 +3166,27 @@ def _selective_diag_advice(diag: dict) -> tuple[str, list[str]]:
              "в IP-список SELECTIVE вместо домена."],
         )
     if cls == "service_blocked":
+        advice = [
+            "Рекомендация: сменить эндпоинт (другой Anycast-выход) — Endpoint "
+            "Manager → скан/таблица подсетей; у разных выходов разные пулы IP.",
+            "Учтите: для Google AI (Gemini) пулы WARP часто непригодны в "
+            "принципе — Google жёстко фильтрует выходные IP Cloudflare на "
+            "Anycast-выходах.",
+            "Временный обход: DNS-решения на стороне AdGuard Home "
+            "(напр. GeoHide) — цель резолвится в «правильную» географию "
+            "без WARP, прямой IPv4 сервера чист для остальных сервисов.",
+        ]
+        if any(v in detail for v in ("REFUSED", "CAPTCHA", "DENIED")):
+            # Вердикт анонимной пробы Gemini: выходной IP отвергнут ТОЧНО,
+            # а не «подозрителен» — теперь есть чем сменить выход без
+            # ручной перерегистрации wgcf.
+            advice.append("Пул регистраций WARP (меню WARP → 11): "
+                          "автоматическая ротация отвергнутых выходов "
+                          "с памятью IP (меню WARP → 12).")
         return (
             "Туннель жив (handshake OK, warp=on), но целевой сервис отклоняет "
             f"выходной IP Cloudflare (антифрод/гео-блок Anycast-пула): {detail}.",
-            ["Рекомендация: сменить эндпоинт (другой Anycast-выход) — Endpoint "
-             "Manager → скан/таблица подсетей; у разных выходов разные пулы IP.",
-             "Учтите: для Google AI (Gemini) пулы WARP часто непригодны в "
-             "принципе — Google жёстко фильтрует выходные IP Cloudflare на "
-             "Anycast-выходах.",
-             "Временный обход: DNS-решения на стороне AdGuard Home "
-             "(напр. GeoHide) — цель резолвится в «правильную» географию "
-             "без WARP, прямой IPv4 сервера чист для остальных сервисов."],
+            advice,
         )
     if cls == "ok":
         return (f"Цель работает через WARP: {detail}.", [])
@@ -3099,6 +3198,8 @@ def _render_selective_diag(target: str) -> None:
     рекомендациями (используется в меню «Статус и диагностика»)."""
     print(f"  {CYAN}[INFO]{NC}  Диагностика SELECTIVE-цели {target} через {WG_INTERFACE}...")
     diag = _diagnose_selective_target(target)
+    if diag.get("gl"):
+        print(f"  {CYAN}[INFO]{NC}  Google-регион выхода: {diag['gl']}")
     headline, advice = _selective_diag_advice(diag)
     if diag["class"] == "ok":
         success(headline)
@@ -3698,6 +3799,9 @@ def do_manage_warp() -> None:
             _box_row(f"  {GREEN}9{NC}  Пулы сканирования — автообновление из warpscout"
                      f"  {YELLOW}[{'вкл' if scan_pools_auto() else 'выкл'}]{NC}")
             _box_row(f"  {GREEN}10{NC}  Сменить SSH IP (исключение из туннеля FULL)")
+            _box_row(f"  {GREEN}11{NC}  Пул регистраций WARP — сменные/параллельные выходы")
+            _box_row(f"  {GREEN}12{NC}  Память выходов WARP — отвергнутые IP, лимиты ротаций")
+            _box_row(f"  {GREEN}13{NC}  AI-проба — Gemini и Google-регион")
         _box_row()
         _box_row(f"  {RED}0{NC}  ← Назад")
         _box_bottom()
@@ -3774,6 +3878,22 @@ def do_manage_warp() -> None:
 
         elif ch == "10" and installed:
             _menu_change_ssh_ip()
+
+        elif ch == "11" and installed:
+            # Пул регистраций WARP: реальное действие уже внутри подменю
+            # (как у пункта 7) — дополнительно применять нечего. Ленивый
+            # импорт — канон против циклических импортов (warp_pool сам
+            # подтягивает warp-хелперы, см. шапку модуля).
+            from chimera.modules.warp_pool import do_manage_warp_pool
+            do_manage_warp_pool()
+
+        elif ch == "12" and installed:
+            from chimera.modules.warp_exit_memory import do_manage_exit_memory
+            do_manage_exit_memory()
+
+        elif ch == "13" and installed:
+            from chimera.modules.ai_probe import do_manage_ai_probe
+            do_manage_ai_probe()
 
         else:
             warn("Неверный выбор.")

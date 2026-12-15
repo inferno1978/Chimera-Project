@@ -31,6 +31,15 @@ Unit-тесты для chimera/modules/warp.py.
      предупреждения, не тихий «успех»), _standalone_sync (лог действий,
      консервативность: полный отказ — маршруты не трогаем, частичный — не
      снимаем старые).
+ 11. BUG 1.4 апгрейд — анонимная AI-проба Gemini в SELECTIVE-диагностике:
+     _diagnose_selective_target для AI-целей (список google_ai /
+     *gemini.google.com) — SERVING → ok с местом и Google-регионом (gl),
+     REFUSED/CAPTCHA/DENIED → service_blocked с точной причиной +
+     remember_rejection("gemini", ip, verdict), INCONCLUSIVE → старый
+     HTTP-фолбэк + упоминание пробы в detail; не-AI цель — проба не
+     вызывается; verify-after (туннель умер во время диагностики →
+     endpoint_dead); _trace_exit_ip (парс ip= + warp=on); пункты меню
+     WARP 11/12/13 (ленивые импорты подменю пула/памяти/пробы).
 """
 from __future__ import annotations
 
@@ -1155,6 +1164,214 @@ class TestStandaloneSyncHardening(_ProbeCase):
         runner, logs = self._sync(["203.0.113.10/32"], [])
         self.assertFalse(any("ip route" in c for c in runner.calls),
                          msg=runner.calls)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  BUG 1.4 апгрейд — анонимная AI-проба Gemini в SELECTIVE-диагностике
+# ═════════════════════════════════════════════════════════════════════════════
+class TestSelectiveDiagAiProbe(_ProbeCase):
+    """_diagnose_selective_target для AI-целей: вердикт анонимной пробы
+    Gemini (ai_probe) уточняет классы ok/service_blocked, отказ запоминается
+    в warp_exit_memory, INCONCLUSIVE не меняет HTTP-фолбэк; verify-after;
+    _trace_exit_ip; пункты меню WARP 11/12/13 (ленивые импорты)."""
+
+    AI_TARGET = "ai.google.example"
+    EXIT_IP = "198.51.100.77"
+
+    def _diag_ai(self, target=AI_TARGET, in_google_ai=True,
+                 verdict="SERVING", reason="модель ответила", place="Гамбург",
+                 gl_region="DE", gl_ambiguous=False, exit_ip=EXIT_IP,
+                 curl_rc=0, curl_stdout="404", curl_stderr="",
+                 trace_seq=(("AMS", "NL", True), ("AMS", "NL", True))):
+        """Прогон _diagnose_selective_target с замоканной пробой Gemini.
+        trace_seq — последовательные ответы _fetch_trace_meta (шаг 2 +
+        verify-after); exit_ip — тело cdn-cgi/trace для _trace_exit_ip
+        (None — trace без warp=on → выходной IP не определён)."""
+        runner = WgRunner(handshake_default=1_700_000_000)
+
+        def fake_run(cmd, **kw):
+            j = " ".join(str(a) for a in cmd)
+            if "cdn-cgi/trace" in j:
+                body = (f"fl=1\nh=www.cloudflare.com\nip={exit_ip}\n"
+                        "warp=on\ncolo=AMS\n" if exit_ip else "fl=1\n")
+                return subprocess.CompletedProcess(
+                    [str(a) for a in cmd], 0, stdout=body, stderr="")
+            if j.startswith("curl"):
+                return subprocess.CompletedProcess(
+                    [str(a) for a in cmd], curl_rc, stdout=curl_stdout,
+                    stderr=curl_stderr)
+            return runner(cmd, **kw)
+
+        ai_domains = [target] if in_google_ai else []
+        pr = {"verdict": verdict, "reason": reason, "detail": "", "place": place,
+              "elapsed": 0.1, "via": "plain", "iface": "wg-warp"}
+        gl = {"region": gl_region, "ambiguous": gl_ambiguous,
+              "detail": "", "elapsed": 0.1}
+        with patch.object(self.warp, "get_enabled_list_domains",
+                          return_value=ai_domains), \
+             patch.object(self.warp, "_warp_service_active",
+                          return_value=True), \
+             patch.object(self.warp, "_wg_latest_handshake",
+                          return_value=1_700_000_000), \
+             patch.object(self.warp, "_fetch_trace_meta",
+                          side_effect=list(trace_seq)), \
+             patch.object(self.warp, "_resolve_domain_ipv4",
+                          return_value=(["203.0.113.10"], None)), \
+             patch.object(self.warp, "_route_get",
+                          return_value="203.0.113.10 dev wg-warp src 172.16.0.2"), \
+             patch.object(self.warp, "_run", fake_run), \
+             patch.object(self.warp, "time", _FakeTime()), \
+             patch("chimera.modules.ai_probe.probe_gemini",
+                   return_value=pr) as m_pr, \
+             patch("chimera.modules.ai_probe.probe_google_region",
+                   return_value=gl) as m_gl, \
+             patch("chimera.modules.warp_exit_memory.remember_rejection"
+                   ) as m_mem:
+            res = self.warp._diagnose_selective_target(target)
+        return res, m_pr, m_gl, m_mem
+
+    def test_gemini_serving_class_ok_with_place_and_gl(self):
+        """SERVING → ok; detail называет место и Google-регион, поле gl
+        доезжает до рендера (строка «Google-регион выхода»)."""
+        res, m_pr, m_gl, m_mem = self._diag_ai()
+        self.assertEqual(res["class"], "ok")
+        self.assertIn("место", res["detail"])
+        self.assertIn("Гамбург", res["detail"])
+        self.assertIn("Google-регион: DE", res["detail"])
+        self.assertEqual(res["gl"], "DE")
+        m_pr.assert_called_once()
+        m_gl.assert_called_once()
+        m_mem.assert_not_called()
+
+    def test_gemini_refused_service_blocked_and_remember_rejection(self):
+        """REFUSED → service_blocked с точной причиной; выходной IP
+        запомнен парой ("gemini", ip, "REFUSED") — пул больше не выберет
+        этот выход."""
+        res, m_pr, m_gl, m_mem = self._diag_ai(
+            verdict="REFUSED", reason="Gemini отвергает этот выходной IP")
+        self.assertEqual(res["class"], "service_blocked")
+        self.assertIn("туннель жив", res["detail"])
+        self.assertIn("REFUSED", res["detail"])
+        self.assertIn("Gemini отвергает этот выходной IP", res["detail"])
+        m_mem.assert_called_once_with("gemini", self.EXIT_IP, "REFUSED")
+
+    def test_gemini_captcha_and_denied_service_blocked(self):
+        """CAPTCHA/DENIED — тот же класс service_blocked (антифрод Google
+        отверг выход), IP запоминается."""
+        for verdict in ("CAPTCHA", "DENIED"):
+            with self.subTest(verdict=verdict):
+                res, _pr, _gl, m_mem = self._diag_ai(verdict=verdict,
+                                                     reason="антифрод")
+                self.assertEqual(res["class"], "service_blocked")
+                self.assertIn(verdict, res["detail"])
+                m_mem.assert_called_once_with("gemini", self.EXIT_IP, verdict)
+
+    def test_gemini_inconclusive_http_fallback_kept(self):
+        """INCONCLUSIVE — проба НЕ решает: HTTP 404 → старый ok, вердикт
+        пробы только дописан к detail; память не тронута."""
+        res, _pr, _gl, m_mem = self._diag_ai(
+            verdict="INCONCLUSIVE", reason="страница ответила без сессия-полей",
+            curl_stdout="404")
+        self.assertEqual(res["class"], "ok")
+        self.assertIn("HTTP 404", res["detail"])
+        self.assertIn("INCONCLUSIVE", res["detail"])
+        m_mem.assert_not_called()
+
+    def test_non_ai_target_probe_not_called(self):
+        """Цель вне списка google_ai (и не *gemini.google.com) — проба
+        Gemini вообще не запускается, gl остаётся None."""
+        res, m_pr, m_gl, m_mem = self._diag_ai(
+            target="plain.example", in_google_ai=False, curl_stdout="200")
+        self.assertEqual(res["class"], "ok")
+        m_pr.assert_not_called()
+        m_gl.assert_not_called()
+        self.assertIsNone(res.get("gl"))
+        m_mem.assert_not_called()
+
+    def test_ai_target_recognized_by_gemini_domain_suffix(self):
+        """*gemini.google.com — AI-цель даже без включённого списка
+        google_ai (диагностика не привязана к курируемым спискам)."""
+        res, m_pr, _gl, _m_mem = self._diag_ai(
+            target="gemini.google.com", in_google_ai=False)
+        self.assertEqual(res["class"], "ok")
+        m_pr.assert_called_once()
+        self.assertEqual(res["gl"], "DE")
+
+    def test_verify_after_tunnel_died_during_diag(self):
+        """Туннель умер, пока шла диагностика: первый trace жив, повторный
+        (verify-after) мёртв → endpoint_dead, а не ложный ok."""
+        res, _pr, _gl, _m_mem = self._diag_ai(
+            trace_seq=(("AMS", "NL", True), (None, None, False)))
+        self.assertEqual(res["class"], "endpoint_dead")
+        self.assertIn("туннель умер во время диагностики", res["detail"])
+        self.assertIn("повторный trace не прошёл", res["detail"])
+
+    def test_gl_ambiguous_keeps_class_and_none_field(self):
+        """GL-регион неоднозначен (ambiguous) или не определён — поле gl
+        None, класс от пробы не зависит (информационно, не гейт)."""
+        res, _pr, m_gl, _m_mem = self._diag_ai(
+            gl_region=None, gl_ambiguous=True)
+        self.assertEqual(res["class"], "ok")
+        self.assertIsNone(res.get("gl"))
+        self.assertIn("Google-регион: ?", res["detail"])
+        m_gl.assert_called_once()
+
+    # ── _trace_exit_ip: свой мини-хелпер (не из warp_pool) ──────────────
+    def _trace(self, rc=0, stdout=""):
+        r = subprocess.CompletedProcess(["curl"], rc, stdout=stdout, stderr="")
+        with patch.object(self.warp, "_run", return_value=r):
+            return self.warp._trace_exit_ip()
+
+    def test_trace_exit_ip_parses_ip_when_warp_on(self):
+        self.assertEqual(
+            self._trace(stdout="fl=1\nip=203.0.113.9\nwarp=on\n"),
+            "203.0.113.9")
+
+    def test_trace_exit_ip_warp_off_returns_none(self):
+        self.assertIsNone(
+            self._trace(stdout="fl=1\nip=203.0.113.9\nwarp=off\n"))
+
+    def test_trace_exit_ip_curl_error_returns_none(self):
+        self.assertIsNone(self._trace(rc=7, stdout=""))
+
+    # ── меню WARP: пункты 11/12/13 с ленивыми импортами ─────────────────
+    def test_warp_menu_items_11_12_13_lazy_imports(self):
+        """Пункты 11/12/13 зарегистрированы в do_manage_warp, обработчики —
+        ленивые импорты ВНУТРИ функции (канон против циклических
+        импортов: warp_pool/ai_probe сами подтягивают warp-хелперы)."""
+        import inspect
+        src = inspect.getsource(self.warp.do_manage_warp)
+        self.assertIn('ch == "11" and installed', src)
+        self.assertIn('ch == "12" and installed', src)
+        self.assertIn('ch == "13" and installed', src)
+        self.assertIn("Пул регистраций WARP", src)
+        self.assertIn("Память выходов WARP", src)
+        self.assertIn("AI-проба", src)
+        self.assertIn("from chimera.modules.warp_pool import "
+                      "do_manage_warp_pool", src)
+        self.assertIn("from chimera.modules.warp_exit_memory import "
+                      "do_manage_exit_memory", src)
+        self.assertIn("from chimera.modules.ai_probe import "
+                      "do_manage_ai_probe", src)
+
+    def test_service_blocked_advice_mentions_warp_pool_for_probe(self):
+        """Вердикт пробы в detail → рекомендация про пул регистраций и
+        память выходов; без вердикта пункт не дублируется."""
+        for verdict in ("REFUSED", "CAPTCHA", "DENIED"):
+            headline, advice = self.warp._selective_diag_advice(
+                {"class": "service_blocked",
+                 "detail": f"туннель жив (warp=on, нода AMS), но Gemini "
+                           f"отвергает выходной IP: {verdict} — ошибка"})
+            self.assertTrue(
+                any("Пул регистраций WARP (меню WARP → 11)" in a
+                    for a in advice), msg=verdict)
+            self.assertTrue(
+                any("памятью IP (меню WARP → 12)" in a for a in advice),
+                msg=verdict)
+        headline, advice = self.warp._selective_diag_advice(
+            {"class": "service_blocked", "detail": "HTTP 403"})
+        self.assertFalse(any("Пул регистраций WARP" in a for a in advice))
+        self.assertTrue(any("AdGuard Home" in a for a in advice))
 
 
 if __name__ == "__main__":

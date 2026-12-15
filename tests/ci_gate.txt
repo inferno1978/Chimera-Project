@@ -1,3 +1,22 @@
+# v38: +196 тестов (+3 модуля) — feat(warp-pool/ai-probe/exit-memory):
+# смена выходов WARP + точная диагностика Google AI. НОВЫЕ модули:
+# test_ai_probe +62 (анонимная проба Gemini: сессия-поля публичной
+# страницы → один вопрос модели, вердикты SERVING/REFUSED/CAPTCHA/
+# DENIED/INCONCLUSIVE/ERROR, слепая зона /sorry + страна из Search,
+# GL-регион по телу YouTube, конфиг state.json, TUI/CLI);
+# test_warp_exit_memory +46 (память отвергнутых выходных IP с TTL,
+# часовые лимиты ротаций + экспоненциальный backoff, generation-счётчик
+# гонок, flock + атомарная замена, TUI/CLI); test_warp_pool +75 (vault
+# регистраций wgcf, sequential-смена через wg syncconf, parallel-слоты
+# с fwmark/таблицей/ip rule, health-цепочка trace+GL+Gemini → ротация
+# с памятью, freedom-outbound в Xray, cron --health). ИНТЕГРАЦИЯ в
+# warp.py: меню WARP 11/12/13 (ленивые импорты), SELECTIVE-диагностика
+# уточняет классы пробой Gemini (SERVING→ok с местом/регионом;
+# REFUSED/CAPTCHA/DENIED→service_blocked + remember_rejection;
+# INCONCLUSIVE→старый HTTP-фолбэк), verify-after повторным trace,
+# хелпер _trace_exit_ip, совет про пул+память: test_warp +13, 86 OK —
+# регресс, зелёные.
+
 # v37: +192 теста — fix(bugreport-2026-12-14): внешний багрепорт,
 # семь позиций. (1.1) PK обходит rkn-guard/AutoBan: tier-порядок INPUT
 # (баны ipban+autoban → wl → SCANNERS-BLOCK → knocked → хвосты → ufw),
@@ -434,6 +453,7 @@ tests.test_agh_probe
 tests.test_agh_ratelimit_heal
 tests.test_agh_reinstall_domain
 tests.test_aghome_setup
+tests.test_ai_probe
 tests.test_all_specs_real_fetch_package
 tests.test_as_direct
 tests.test_asn_cache
@@ -766,7 +786,9 @@ tests.test_users_watchdog
 tests.test_v6_adaptive
 tests.test_warp
 tests.test_warp_curated_lists
+tests.test_warp_exit_memory
 tests.test_warp_install
+tests.test_warp_pool
 tests.test_warp_scan_pools
 tests.test_warp_ssh_guard
 tests.test_warp_subnet_table

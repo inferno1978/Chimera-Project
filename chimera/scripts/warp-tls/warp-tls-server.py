@@ -86,7 +86,11 @@ def _load_conf() -> dict:
     return conf
 
 
-CFG = _load_conf()
+# Lazy-конфиг: модуль должен ИМПОРТИРОВАТЬСЯ без /etc/warp-tls/*.conf
+# (full_test.py секция 2 импортирует все .py; sys.exit при отсутствии
+# конфига легитимен только при РЕАЛЬНОМ запуске скрипта). Заполняется
+# первой строкой main().
+CFG: dict = {}
 
 # ── Счётчик сессий (анти-сканер) ─────────────────────────────────────────────
 _sess_lock = threading.Lock()
@@ -208,6 +212,7 @@ def _handshake(ctx, raw, addr) -> None:
 
 
 def main() -> None:
+    CFG.update(_load_conf())
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CFG["CERT"], CFG["KEY"])
     srv = socket.socket()

@@ -78,7 +78,11 @@ def _load_conf() -> dict:
     return conf
 
 
-CFG = _load_conf()
+# Lazy-конфиг: модуль должен ИМПОРТИРОВАТЬСЯ без /etc/warp-tls/*.conf
+# (full_test.py секция 2 импортирует все .py; sys.exit при отсутствии
+# конфига легитимен только при РЕАЛЬНОМ запуске скрипта). Заполняется
+# первой строкой main().
+CFG: dict = {}
 
 # ── Фрейминг (зеркален серверу) ──────────────────────────────────────────────
 def recv_exact(sock, n: int) -> bytes:
@@ -138,6 +142,7 @@ lock = threading.Lock()
 
 
 def main() -> None:
+    CFG.update(_load_conf())
     state = {"tls": connect_server()}
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind((CFG["LOCAL_UDP_HOST"], CFG["LOCAL_UDP_PORT"]))

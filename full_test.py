@@ -276,6 +276,15 @@ for py in _all_py:
              patch('os.geteuid', return_value=0):
             importlib.import_module(mod_fqn)
         _imported_ok += 1
+    except SystemExit as e:
+        # Скрипт с entrypoint-выходом на module-level (например, standalone
+        # без конфига в этом окружении): это сбой ИМПОРТА одного модуля, а не
+        # повод убивать весь прогон (инцидент 15.12.2026: warp-tls-скрипты
+        # роняли секцию 2 целиком на любой машине без /etc/warp-tls).
+        _import_errors += 1
+        _imported_fail += 1
+        _failed_modules.append((mod_fqn, f"SystemExit: {e}"))
+        fail(f"{mod_fqn}: SystemExit на импорте ({e})")
     except Exception as e:
         _import_errors += 1
         _imported_fail += 1
