@@ -1340,6 +1340,10 @@ Chimera автоматически обнаруживает WARP и не нас�
 DNSCrypt. Но DNSCrypt можно оставить как fallback — если WARP
 упадёт, DNSCrypt продолжит работать.
 
+Подробно про реализацию WARP в Chimera (режимы, Endpoint Manager,
+пул регистраций, память выходов) — см.
+[WARP_FAQ.md](WARP_FAQ.md).
+
 ### С Xray routing
 
 Xray в `config.json` имеет секцию `dns`:

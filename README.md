@@ -241,6 +241,7 @@ sudo python3 main.py
 | [`SECURITY_LEAK_POLICY.md`](docs/faq/SECURITY_LEAK_POLICY.md) | Политика leak_guard: допустимые IP/диапазоны, хирургическая атрибуция, ротация |
 | [`DNSCRYPT_FAQ.md`](docs/faq/DNSCRYPT_FAQ.md) | DNSCrypt-proxy: зашифрованный DNS, ODoH/DNSSEC, принудительный REDIRECT, анти-утечки |
 | [`AGH_FAQ.md`](docs/faq/AGH_FAQ.md) | AdGuard Home: связка Xray + AGH + DNSCrypt, установка без даунтайма, порты |
+| [`WARP_FAQ.md`](docs/faq/WARP_FAQ.md) | Cloudflare WARP (WireGuard + wgcf): три режима, Endpoint Manager, пул регистраций, память выходов, AI-пробы, YouTube/Telegram через WARP |
 | [`AI_ACCESS_TG_FAQ.md`](docs/faq/AI_ACCESS_TG_FAQ.md) | ИИ-агент на роутере + разблокировка Telegram: MCP/REST-доступ к b4 |
 | [`RU_NODE_CASCADE_FAQ.md`](docs/faq/RU_NODE_CASCADE_FAQ.md) | Выбор каскадные ноды для каскада: цензурный аудит входной ноды, чек-лист |
 | [`DPI_BYPASS_FAQ.md`](docs/faq/DPI_BYPASS_FAQ.md) | DPI Bypass (b4): обход ТСПУ для YouTube и любых заблокированных ресурсов |
