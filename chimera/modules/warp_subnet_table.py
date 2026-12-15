@@ -396,6 +396,11 @@ def probe_endpoint_egress(row: dict, fields: dict, with_tg: bool = True) -> dict
     del_routes: list[list] = []       # наши host-маршруты
     restore_routes: list[list] = []   # прежние маршруты, которые затёрли replace
     try:
+        # AppArmor (Ubuntu, профиль wg в enforce): /tmp-ключ-файлы wg-scout
+        # запрещены → «wg set ... fopen: Permission denied» (инцидент
+        # 16.12.2026). Лечение — штатная точка расширения local/wg.
+        _warp.ensure_wg_apparmor_tmp_keys()
+
         # 1. временный файл ключа (wg set принимает только путь)
         fd, keyfile = tempfile.mkstemp(prefix="wgscout-", suffix=".key")
         with os.fdopen(fd, "w") as f:
@@ -423,7 +428,14 @@ def probe_endpoint_egress(row: dict, fields: dict, with_tg: bool = True) -> dict
             _warp.warn(f"{wg_bin} set отклонил junk-аргументы (старые "
                        f"amneziaawg-tools?) — повтор без них: "
                        f"{(r_set.stderr or '').strip()[:120]}")
-            _ip(set_args)
+            r_set = _ip(set_args)
+        if r_set.returncode != 0 and "Permission denied" in (r_set.stderr or ""):
+            # честный отказ вместо молчаливой мёртвой пробы: ключ-файл не
+            # читается под AppArmor-профилем wg (инцидент 16.12.2026)
+            _warp.warn(f"{wg_bin} set {SCOUT_IFACE}: ключ-файл не читается "
+                       f"(AppArmor-профиль wg?): "
+                       f"{(r_set.stderr or '').strip()[:120]} — проба невозможна")
+            return out
         _ip(["ip", "addr", "add", f"{v4}/32", "dev", SCOUT_IFACE])
         # MTU как у прода: путь до кандидата уже проверен прод-туннелем с
         # этим MTU (wgcf обычно 1280) — большие пакеты по «узкому» пути

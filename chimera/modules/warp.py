@@ -673,13 +673,21 @@ def _get_warp_endpoint() -> Optional[str]:
 
 
 def _get_warp_endpoint_full() -> Optional[str]:
-    """Извлекает 'ip:port' текущего Endpoint (комплементарно к
-    _get_warp_endpoint(), который отдаёт только IP для защитного маршрута
-    в _warp_apply_full_mode — та функция не меняется)."""
+    """Извлекает текущий Endpoint из КОНФИГА как записан — 'host:port'
+    (комплементарно к _get_warp_endpoint(), который отдаёт только IP для
+    защитного маршрута в _warp_apply_full_mode — та функция не меняется).
+
+    Инцидент 16.12.2026: регулярка [\\d.]+:\\d+ матчила только IP-литерал,
+    а wgcf по умолчанию пишет в Endpoint ДОМЕН (engage.cloudflareclient.
+    com:2408 — см. докстринг _get_warp_endpoint). На свежих установках
+    Endpoint Manager показывал «Текущий Endpoint: не задан» при живом
+    туннеле. Теперь принимается и домен:порт, и [IPv6]:порт, и ip:port —
+    как записано в конфиге."""
     if not WG_CONFIG.exists():
         return None
-    m = re.search(r"^Endpoint\s*=\s*([\d.]+:\d+)", WG_CONFIG.read_text(), re.MULTILINE)
-    return m.group(1) if m else None
+    m = re.search(r"^Endpoint\s*=\s*(\[?[^\s\]]+\]?):(\d+)\s*$",
+                 WG_CONFIG.read_text(), re.MULTILINE)
+    return f"{m.group(1)}:{m.group(2)}" if m else None
 
 
 def _ensure_endpoint_route() -> None:
@@ -1294,6 +1302,7 @@ def install_warp() -> bool:
         return False
 
     _run(["systemctl", "daemon-reload"], check=False, quiet=True)
+    _ensure_wg_dns_bootfix()  # After=DNS-сервисы + ExecStartPre-ожидание
     _run(["systemctl", "enable", WG_SERVICE], check=False, quiet=True)
     _run(["systemctl", "start", WG_SERVICE], check=False)
     time.sleep(2)
@@ -2247,6 +2256,158 @@ _awg_probe_junk_args = _awg_scout_junk_args
 
 
 # =============================================================================
+#  APPARMOR-ПРОФИЛЬ wg: временные ключ-файлы wg-probe/wg-scout в /tmp
+# =============================================================================
+def ensure_wg_apparmor_tmp_keys() -> bool:
+    """Ubuntu ≥ 26.04 поставляет AppArmor-профиль «wg» (пакет apparmor) в
+    enforce-режиме: wg разрешено читать ТОЛЬКО /etc/wireguard/** — включая
+    приватные ключи. Временные ключ-файлы сессий wg-probe/wg-scout
+    (tempfile.mkstemp в /tmp) при этом дают «wg set ...: fopen: Permission
+    denied» — все тест-драйвы L2 движка здоровья становятся unverified на
+    ровном месте (инцидент 15.12.2026 «forken: Permission denied» и
+    16.12.2026, скрины Endpoint Manager).
+
+    Лечение — ШТАТНАЯ точка расширения профиля: «include if exists
+    <local/wg>» в самом профиле → /etc/apparmor.d/local/wg. Идемпотентна:
+    правила уже на месте → no-op; профиль wg не установлен → True (wg не
+    confined, лечить нечего). Возвращает True, если wg может читать
+    /tmp/wgprobe-*.key и /tmp/wgscout-*.key."""
+    profile = Path("/etc/apparmor.d/wg")
+    if not profile.exists():
+        return True  # профиля нет — wg не confined (старые Ubuntu/Debian)
+    local_dir = Path("/etc/apparmor.d/local")
+    local = local_dir / "wg"
+    try:
+        have = local.read_text() if local.exists() else ""
+        if "/tmp/wgprobe-*.key" in have and "/tmp/wgscout-*.key" in have:
+            return True  # уже лечили — идемпотентность
+        block = (
+            "# Chimera (WARP Endpoint Manager / движок здоровья): временные\n"
+            "# ключ-файлы wg-probe / wg-scout (tempfile.mkstemp в /tmp).\n"
+            "# Профиль wg разрешает читать только /etc/wireguard/** — без этих\n"
+            "# правил тест-драйв L2 падает с «wg set ... fopen: Permission\n"
+            "# denied» (инциденты 15.12 и 16.12.2026).\n"
+            "  owner /tmp/wgprobe-*.key r,\n"
+            "  owner /tmp/wgscout-*.key r,\n"
+        )
+        local_dir.mkdir(parents=True, exist_ok=True)
+        with open(local, "a", encoding="utf-8") as f:
+            if have and not have.endswith("\n"):
+                f.write("\n")
+            f.write(block)
+        r = _run(["apparmor_parser", "-r", str(profile)],
+                 capture=True, quiet=True, check=False)
+        if r.returncode != 0:
+            warn(f"AppArmor: не удалось перезагрузить профиль wg "
+                 f"({_stderr_one_line(r.stderr) or 'rc=' + str(r.returncode)}) — "
+                 f"тест-драйвы wg-probe/wg-scout будут падать с "
+                 f"«fopen: Permission denied» (лечится вручную: "
+                 f"apparmor_parser -r /etc/apparmor.d/wg).")
+            return False
+        info("AppArmor: профиль wg дополнен (local/wg) — временные "
+             "ключ-файлы wg-probe/wg-scout в /tmp снова читаемы.")
+        return True
+    except OSError as e:
+        warn(f"AppArmor: не удалось дополнить профиль wg "
+             f"({type(e).__name__}: {e}) — тест-драйвы wg-probe/wg-scout "
+             f"могут падать с «fopen: Permission denied».")
+        return False
+
+
+# =============================================================================
+#  DNS-ГОНКА НА БУТЕ wg-quick@wg-warp (инцидент 16.12.2026)
+# =============================================================================
+# На раннем буте resolv.conf смотрит на локальный резолвер (AdGuardHome →
+# dnscrypt-proxy), который поднимается ПОЗЖЕ wg-quick@wg-warp (юнит ждёт
+# network-online/nss-lookup, но не готовность САМОГО резолвера): wg setconf
+# после ретраев резолва МОЛЧА оставляет пир без endpoint — юнит
+# «active (exited)», туннель мёртв с рождения, transfer 0/0, Endpoint
+# Manager видит runtime «не задан». wgcf по умолчанию пишет в Endpoint
+# ДОМЕН, поэтому каждый бут без готового DNS воспроизводит это.
+WG_DNS_WAIT_SCRIPT = Path("/usr/local/bin/chimera-wg-endpoint-dns-wait")
+WG_UNIT_DROPIN = Path("/etc/systemd/system/wg-quick@wg-warp.service.d/"
+                      "chimera-dns-wait.conf")
+
+
+def _wg_dns_wait_script_content() -> str:
+    """Bounded-ожидание готовности DNS перед wg-quick up: 30×1 с на резолв
+    endpoint-хоста из /etc/wireguard/wg-warp.conf. IP-литералы (v4/[v6])
+    DNS не требуют → мгновенный exit 0. Никогда не фейлит юнит: DNS так и
+    не поднялся → продолжаем как раньше (поведение до фикса, но с 30 с
+    форы и честной строкой в журнал юнита)."""
+    return """#!/bin/bash
+# Chimera: bounded-ожидание готовности DNS перед wg-quick up wg-warp.
+# Причина: wg setconf молча оставляет пир без endpoint, если домен
+# эндпоинта не резолвится (локальный резолвер поднимается позже юнита) —
+# туннель «active (exited)», но мёртв с рождения (инцидент 16.12.2026).
+CONF=/etc/wireguard/wg-warp.conf
+[ -r "$CONF" ] || exit 0
+ep=$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$CONF" | head -1 \\
+    | cut -d= -f2 | tr -d '[:space:]')
+[ -n "$ep" ] || exit 0
+host="${ep%:*}"; host="${host#[}"; host="${host%]}"
+# IP-литералы (v4/v6) DNS не требуют — выходим сразу
+case "$host" in
+  *[!0-9a-fA-F.:]*) ;;      # есть не-IP символы → домен → ждём ниже
+  *) exit 0 ;;
+esac
+i=0
+while [ "$i" -lt 30 ]; do
+  getent hosts "$host" >/dev/null 2>&1 && exit 0
+  i=$((i+1)); sleep 1
+done
+echo "chimera: DNS не готов за 30 с ($host) — wg-quick продолжит как есть" >&2
+exit 0
+"""
+
+
+def _ensure_wg_dns_bootfix() -> bool:
+    """Ставит/обновляет защиту от DNS-гонки на буте (идемпотентна, меняет
+    файлы только при изменении содержания):
+      • /usr/local/bin/chimera-wg-endpoint-dns-wait — скрипт ожидания;
+      • drop-in к wg-quick@wg-warp (ТОЛЬКО к инстансу wg-warp): After= на
+        DNS-сервисы + ExecStartPre=ожидание.
+    Возвращает True, если обе части на месте."""
+    dropin = (
+        "# Chimera — DNS-гонка на буте wg-warp (инцидент 16.12.2026):\n"
+        "# wg setconf молча оставляет пир без endpoint, если домен не\n"
+        "# резолвится на раннем буте (резолвер поднимается позже юнита).\n"
+        "[Unit]\n"
+        "After=AdGuardHome.service dnscrypt-proxy.service\n"
+        "\n"
+        "[Service]\n"
+        "ExecStartPre=/usr/local/bin/chimera-wg-endpoint-dns-wait\n"
+    )
+    changed = False
+    try:
+        script = _wg_dns_wait_script_content()
+        have = (WG_DNS_WAIT_SCRIPT.read_text()
+                if WG_DNS_WAIT_SCRIPT.exists() else "")
+        if have != script:
+            WG_DNS_WAIT_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+            WG_DNS_WAIT_SCRIPT.write_text(script)
+            WG_DNS_WAIT_SCRIPT.chmod(0o755)
+            changed = True
+        have_dropin = (WG_UNIT_DROPIN.read_text()
+                       if WG_UNIT_DROPIN.exists() else "")
+        if have_dropin != dropin:
+            WG_UNIT_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+            WG_UNIT_DROPIN.write_text(dropin)
+            changed = True
+        if changed:
+            _run(["systemctl", "daemon-reload"],
+                 capture=True, quiet=True, check=False)
+            info("DNS-гонка на буте: drop-in wg-quick@wg-warp обновлён "
+                 "(After=DNS-сервисы + ExecStartPre-ожидание резолва).")
+        return True
+    except OSError as e:
+        warn(f"Не удалось поставить защиту от DNS-гонки на буте "
+             f"({type(e).__name__}: {e}) — туннель может подниматься без "
+             f"endpoint до готовности резолвера (см. Экран здоровья).")
+        return False
+
+
+# =============================================================================
 #  ENDPOINT WARP — АВТОРИТЕТНАЯ HANDSHAKE-ПРОБА ЧЕРЕЗ wg set (bug 1.4)
 # =============================================================================
 # Корень бага 1.4: эндпоинты WARP — UDP-only WireGuard, а гейт применения
@@ -2281,12 +2442,19 @@ def _wg_latest_handshake(iface: str = WG_INTERFACE) -> int:
 
 
 def _wg_runtime_endpoint(iface: str = WG_INTERFACE) -> Optional[str]:
-    """Runtime-endpoint пира ('ip:port') из `wg show <iface> endpoints` —
+    """Runtime-endpoint пира ('host:port') из `wg show <iface> endpoints` —
     то, КУДА интерфейс реально шлёт пакеты сейчас (может отличаться от
-    конфига после наших же wg set). None — endpoint не задан/(none)."""
+    конфига после наших же wg set). None — endpoint не задан/(none).
+
+    Инцидент 16.12.2026: регулярка [\\d.]+:\\d+ не матчила IPv6-эндпоинты
+    («[2606:4700:...]:2408» — wg-quick выбирает AAAA-ответ резолвера
+    первым, см. журнал юнита) — _probe_endpoint_handshake считала
+    orig_endpoint=None и «восстанавливала» пира БЕЗ endpoint, убивая
+    живой туннель. Теперь берётся последний токен строки, содержащий
+    ':' (канон _wg_runtime_endpoint_iface движка здоровья)."""
     for line in _wg_show_field("endpoints", iface).splitlines():
         parts = line.split()
-        if len(parts) >= 2 and re.fullmatch(r"[\d.]+:\d+", parts[-1]):
+        if len(parts) >= 2 and ":" in parts[-1] and parts[-1] != "(none)":
             return parts[-1]
     return None
 
@@ -2553,9 +2721,24 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
             _run([wg_bin, "set", WG_INTERFACE, "peer", pub, "remove"],
                  capture=True, quiet=True, check=False)
             if orig_endpoint or orig_allowed or peer_existed:
+                # Инцидент 16.12.2026: пир существовал БЕЗ runtime-endpoint
+                # (DNS-гонка на буте: wg setconf молча оставляет пир без
+                # endpoint, если домен не резолвится на раннем буте) —
+                # «восстановление как было» навсегда фиксировало мёртвый
+                # туннель. Если исходного runtime-endpoint не было, пир
+                # восстанавливается с endpoint ИЗ КОНФИГА (домен резолвится
+                # как в _parse_endpoint_host_port; ip/[v6]-литерал — как
+                # написан). Неразрешимый конфиг → прежнее поведение.
+                restore_endpoint = orig_endpoint
+                if not restore_endpoint:
+                    cfg_ep = _get_warp_endpoint_full()
+                    if cfg_ep:
+                        _h, _p = _parse_endpoint_host_port(cfg_ep)
+                        if _h and _p:
+                            restore_endpoint = f"{_h}:{_p}"
                 restore_args = [wg_bin, "set", WG_INTERFACE, "peer", pub]
-                if orig_endpoint:
-                    restore_args += ["endpoint", orig_endpoint]
+                if restore_endpoint:
+                    restore_args += ["endpoint", restore_endpoint]
                 if orig_allowed:
                     restore_args += ["allowed-ips", ",".join(orig_allowed)]
                 # keepalive=1 на время восстановления: handshake с исходным
@@ -2574,8 +2757,8 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
                 # полностью соответствует конфигу.
                 tail_args = [wg_bin, "set", WG_INTERFACE, "peer", pub,
                              "persistent-keepalive", keepalive]
-                if orig_endpoint:
-                    tail_args += ["endpoint", orig_endpoint]
+                if restore_endpoint:
+                    tail_args += ["endpoint", restore_endpoint]
                 _run(tail_args, capture=True, quiet=True, check=False)
         except Exception as e:  # noqa: BLE001 — восстановление не должно падать
             warn(f"Не удалось восстановить исходный endpoint после пробы: "
@@ -4622,6 +4805,7 @@ def _menu_endpoint_manager() -> None:
     история, ручной ввод, fallback, интеллектуальный подбор."""
     while True:
         os.system("clear")
+        _ensure_wg_dns_bootfix()  # идемпотентно: лечение DNS-гонки на буте
         current = _get_warp_endpoint_full() or "не задан"
         cache = _endpoint_cache_load()
         scanned_at = cache.get("scanned_at")
@@ -4637,6 +4821,29 @@ def _menu_endpoint_manager() -> None:
         _box_row("  физический узел может обслуживать разные географии.")
         _box_row()
         _box_row(f"  Текущий Endpoint:  {CYAN}{current}{NC}")
+        # Инцидент 16.12.2026: пользователь не видел, какой Endpoint
+        # АКТИВЕН — конфиг-строка могла быть «не задан» (домен в конфиге
+        # не читался старой регуляркой), а runtime-состояние пира вообще
+        # не показывалось. Теперь рядом — живой runtime-endpoint (wg show)
+        # и свежесть handshake: «какой активен» видно с первого взгляда.
+        rt = _wg_runtime_endpoint()
+        if rt:
+            _box_row(f"  Runtime-Endpoint:  {rt}")
+            hs = _wg_latest_handshake()
+            if hs > 0:
+                age_min = (time.time() - hs) / 60
+                if age_min * 60 <= WG_HANDSHAKE_FRESH_SEC:
+                    _box_row(f"  Handshake:         {age_min:.1f} мин назад "
+                             f"({GREEN}живой{NC})")
+                else:
+                    _box_row(f"  Handshake:         {age_min:.1f} мин назад "
+                             f"({RED}ПРОСРОЧЕН{NC})")
+            else:
+                _box_row(f"  Handshake:         {RED}не было — туннель мёртв{NC}")
+        else:
+            _box_row(f"  Runtime-Endpoint:  {RED}не установлен{NC} — туннель мёртв")
+            _box_row(f"  Лечение:           systemctl restart {_warp_service_name()}"
+                     f" (endpoint вернётся из конфига)")
         _box_row(f"  Кэш сканирования:  {len(cache.get('endpoints', []))} узлов, {cache_status} "
                   f"(проверен: {scanned_str})")
         _box_row()

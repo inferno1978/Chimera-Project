@@ -968,6 +968,17 @@ def _wg_runtime_endpoint_iface(iface: str) -> str | None:
     return None
 
 
+def _iface_exists(iface: str) -> bool:
+    """Есть ли ЛИНК интерфейса (`ip link show dev`) — правда о существовании
+    интерфейса, В ОТЛИЧИЕ от runtime_endpoint, который может быть (none) у
+    ЖИВОГО интерфейса (пир без endpoint: DNS-гонка на буте wg setconf или
+    прерванная проба). Инцидент 16.12.2026: L0 выводил «интерфейс: нет»
+    при живом линке — интерфейс есть, пир просто без endpoint."""
+    r = _run(["ip", "link", "show", "dev", iface],
+             capture=True, check=False)
+    return r.returncode == 0
+
+
 def _trace_via_iface(iface: str, timeout: float = TRACE_TIMEOUT,
                      retries: int = 1) -> dict:
     """Trace через ПРОД-интерфейс bind-по-имени (канон rehandshake_prod в
@@ -1038,7 +1049,15 @@ def prod_baseline(fields: dict | None = None, with_trace: bool = True) -> dict:
         return out
 
     out["runtime_endpoint"] = _wg_runtime_endpoint_iface(out["iface"])
-    out["iface_present"] = out["runtime_endpoint"] is not None
+    # Инцидент 16.12.2026: iface_present раньше выводился из «есть ли
+    # runtime_endpoint» — пир без endpoint (DNS-гонка на буте) делал ЖИВОЙ
+    # интерфейс «отсутствующим» в L0. Правда о линке — ip link show.
+    out["iface_present"] = _iface_exists(out["iface"])
+    if (out["iface_present"] and out["service_active"]
+            and not out["runtime_endpoint"]):
+        out["note"] = ("пир без endpoint (DNS-гонка на буте wg setconf или "
+                       "прерванная проба) — рестарт юнита вернёт endpoint "
+                       "из конфига")
     out["handshake_ts"] = _wg_latest_handshake_iface(out["iface"])
     if out["handshake_ts"]:
         out["handshake_age_sec"] = max(0, now - out["handshake_ts"])
@@ -1249,6 +1268,12 @@ class WGProbeSession:
         self.src_v4, self.src_note = _probe_v4_source(self.fields)
         if self.src_note:
             info(f"wg-probe: {self.src_note}")
+
+        # AppArmor (Ubuntu, профиль wg в enforce): /tmp-ключ-файлы запрещены
+        # → «wg set ... fopen: Permission denied» и вечный unverified у всех
+        # тест-драйвов (инциденты 15.12/16.12.2026). Лечение — штатная точка
+        # расширения local/wg; идемпотентно и дёшево (2 проверки файла).
+        _warp_mod().ensure_wg_apparmor_tmp_keys()
 
         # 1. временный ключ-файл (wg set принимает только путь)
         fd, keyfile = tempfile.mkstemp(prefix="wgprobe-", suffix=".key")
@@ -2605,8 +2630,14 @@ def _render_l0(l0: dict) -> list[str]:
     rt, cfg = l0.get("runtime_endpoint"), l0.get("config_endpoint")
     if rt and cfg and rt != cfg:
         lines.append(f"    endpoint: runtime {YELLOW}{rt}{NC} ≠ конфиг {cfg}")
+    elif rt:
+        lines.append(f"    endpoint: {rt}")
     else:
-        lines.append(f"    endpoint: {rt or cfg or '—'}")
+        # Инцидент 16.12.2026: пир без endpoint — раньше сюда молча
+        # подставлялся КОНФИГ-эндпоинт (выглядело как «активен»), хотя
+        # туннель был мёртв с рождения.
+        lines.append(f"    endpoint: {RED}у пира не установлен{NC}"
+                     + (f" (конфиг: {cfg})" if cfg else ""))
     if l0.get("handshake_age_sec") is not None:
         lines.append(f"    handshake: {_fmt_age(l0['handshake_age_sec'])} назад"
                      + (" (свежий)" if l0.get("handshake_fresh") else " (ПРОСРОЧЕН)"))

@@ -511,12 +511,16 @@ def unit_content() -> str:
         "# с AWG-директивами (Jc/Jmin/Jmax + I1-I5; S/H не пишутся).\n"
         "[Unit]\n"
         "Description=Chimera WARP-over-AmneziaWG (wg-warp)\n"
-        "After=network-online.target\n"
+        "# DNS-гонка на буте (инцидент 16.12.2026): awg setconf молча\n"
+        "# оставляет пир без endpoint при нерезолвящемся домене — After=\n"
+        "# на DNS-сервисы + ExecStartPre-ожидание (как у wg-quick@wg-warp).\n"
+        "After=network-online.target AdGuardHome.service dnscrypt-proxy.service\n"
         "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
         "RemainAfterExit=yes\n"
+        "ExecStartPre=/usr/local/bin/chimera-wg-endpoint-dns-wait\n"
         f"ExecStart=/bin/bash -c '{quick} up {_warp.WG_CONFIG}'\n"
         f"ExecStop=/bin/bash -c '{quick} down {_warp.WG_CONFIG}'\n"
         "\n"
@@ -527,7 +531,9 @@ def unit_content() -> str:
 
 def _unit_install() -> bool:
     """Пишет юнит-файл + daemon-reload. Идемпотентен (перезапись тем же
-    содержанием безвредна)."""
+    содержанием безвредна). Заодно ставит скрипт ExecStartPre-ожидания
+    DNS (гонка на буте, инцидент 16.12.2026 — см. unit_content)."""
+    _warp._ensure_wg_dns_bootfix()  # скрипт ожидания резолва для ExecStartPre
     try:
         WAWG_UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
         WAWG_UNIT_PATH.write_text(unit_content(), encoding="utf-8")
