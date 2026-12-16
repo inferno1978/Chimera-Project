@@ -1000,3 +1000,103 @@ class TestEventsAndRender(HealTempBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Багрепорт 16.12.2026 (внешний, R2-3): post-update перегенерация
+#  автономного cron-скрипта xray-autoban.sh
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestRefreshGeneratedCrons(unittest.TestCase):
+    """Автообновление тянуло код, но не перегенерировало установленный
+    /usr/local/bin/xray-autoban.sh (генератор интерполирует логику при
+    установке) — ноды на автообновлении месяцами гоняли старый скрипт.
+    Правило: /etc/cron.d/xray-autoban существует (= AutoBan включён) →
+    перегенерировать с порогами из autoban.json."""
+
+    def _acts(self):
+        collected: list = []
+        return collected, (lambda level, code, text:
+                           collected.append((level, code, text)))
+
+    def test_noop_when_cron_absent(self):
+        """AutoBan не включён (нет cron-файла) — перегенерации нет."""
+        import chimera.modules.updater_heal as uh
+        _acts, act = self._acts()
+        absent = Path(tempfile.mkdtemp()) / "xray-autoban"
+        with patch.dict(os.environ, {"CHIMERA_TEST_ISOLATE": "0"}), \
+             patch.object(uh, "AUTOBAN_CRON_FILE", absent), \
+             patch("chimera.modules.autoban._autoban_install_cron") as m_inst:
+            uh._refresh_generated_crons(act)
+        m_inst.assert_not_called()
+
+    def test_regenerates_when_cron_present(self):
+        """Cron-файл есть → _autoban_install_cron(threshold, window) с
+        порогами из autoban.json, act('ok', 'refresh-autoban-cron')."""
+        import chimera.modules.updater_heal as uh
+        import chimera.modules.autoban as ab
+        _acts, act = self._acts()
+        tmp = Path(tempfile.mkdtemp())
+        cron_f = tmp / "xray-autoban"
+        cron_f.write_text("* * * * * root /usr/local/bin/xray-autoban.sh\n")
+        state = tmp / "autoban.json"
+        state.write_text(json.dumps({"threshold": 7, "window_min": 3}))
+        with patch.dict(os.environ, {"CHIMERA_TEST_ISOLATE": "0"}), \
+             patch.object(uh, "AUTOBAN_CRON_FILE", cron_f), \
+             patch.object(ab, "_XRAY_BAN_STATE", state), \
+             patch.object(ab, "_autoban_install_cron") as m_inst:
+            uh._refresh_generated_crons(act)
+        m_inst.assert_called_once_with(7, 3)
+        self.assertTrue(any(l == "ok" and c == "refresh-autoban-cron"
+                            for l, c, _t in _acts), _acts)
+
+    def test_defaults_when_state_unreadable(self):
+        """autoban.json битый → дефолтные пороги модуля (10/10)."""
+        import chimera.modules.updater_heal as uh
+        import chimera.modules.autoban as ab
+        _acts, act = self._acts()
+        tmp = Path(tempfile.mkdtemp())
+        cron_f = tmp / "xray-autoban"
+        cron_f.write_text("* * * * * root x\n")
+        state = tmp / "autoban.json"
+        state.write_text("{ not json")
+        with patch.dict(os.environ, {"CHIMERA_TEST_ISOLATE": "0"}), \
+             patch.object(uh, "AUTOBAN_CRON_FILE", cron_f), \
+             patch.object(ab, "_XRAY_BAN_STATE", state), \
+             patch.object(ab, "_autoban_install_cron") as m_inst:
+            uh._refresh_generated_crons(act)
+        m_inst.assert_called_once_with(
+            ab._BAN_THRESHOLD_DEFAULT, ab._BAN_WINDOW_MINUTES)
+
+    def test_test_isolation_guard_skips(self):
+        """CHIMERA_TEST_ISOLATE=1 (CI) — прод-артефакты не трогаем,
+        даже если cron-файл существует на живом раннере."""
+        import chimera.modules.updater_heal as uh
+        _acts, act = self._acts()
+        tmp = Path(tempfile.mkdtemp())
+        cron_f = tmp / "xray-autoban"
+        cron_f.write_text("* * * * * root x\n")
+        with patch.dict(os.environ, {"CHIMERA_TEST_ISOLATE": "1"}), \
+             patch.object(uh, "AUTOBAN_CRON_FILE", cron_f), \
+             patch("chimera.modules.autoban._autoban_install_cron") as m_inst:
+            uh._refresh_generated_crons(act)
+        m_inst.assert_not_called()
+        self.assertEqual(_acts, [])
+
+    def test_failure_does_not_raise(self):
+        """Сбой перегенерации НЕ роняет обновление — act('warn')."""
+        import chimera.modules.updater_heal as uh
+        _acts, act = self._acts()
+        tmp = Path(tempfile.mkdtemp())
+        cron_f = tmp / "xray-autoban"
+        cron_f.write_text("* * * * * root x\n")
+
+        def _boom():
+            raise RuntimeError("boom")
+
+        with patch.dict(os.environ, {"CHIMERA_TEST_ISOLATE": "0"}), \
+             patch.object(uh, "AUTOBAN_CRON_FILE", cron_f), \
+             patch("chimera.modules.autoban._autoban_load", _boom):
+            uh._refresh_generated_crons(act)   # не бросает
+        self.assertTrue(any(l == "warn" and c == "refresh-autoban-cron"
+                            for l, c, _t in _acts), _acts)

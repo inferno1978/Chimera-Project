@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timedelta
@@ -850,7 +851,10 @@ def _record_node_sample(node: str, host: str, cur: dict, load1: Optional[float],
         for k in ("label", "ip", "hostname"):
             if ident.get(k):
                 rec[k] = ident[k]
-    if per is not None:
+    if per is not None and len(per) >= 2:
+        #  per-core поля — только для МНОГОядерных VM (багрепорт
+        # 16.12.2026): на 1 vCPU core_max==core_min в каждом сэмпле —
+        # поля лишь кормили суточную агрегацию ложным «SMT-разбросом».
         rec["core_max"] = max(per)
         rec["core_min"] = min(per)
     _append_sample(rec)
@@ -977,7 +981,19 @@ def compute_stats(samples: list) -> dict:
     if cmax:
         st["core_max"] = max(cmax)
         st["core_min"] = min(cmin)
-        st["smt_spread"] = (st["core_max"] - st["core_min"]) >= 15.0
+        #  FIX (багрепорт 16.12.2026): smt_spread — ВНУТРИсэмпловый разброс
+        # (между ядрами В ОДИН момент времени), а не суточный перепад
+        # steal. Старая формула max(день)-min(день) на 1 vCPU (в каждом
+        # сэмпле core_max==core_min) ложно давала «per-core: max 30.8% /
+        # min 0.3% — разброс: SMT-сосед» и совет «просить физические ядра»
+        # — ночью 0.3%, вечером 30.8% — это динамика соседа во времени,
+        # не разница между ядрами. На мультиядерных с ровным steal
+        # суточный перепад ≥ 15% врал так же.
+        spreads = [float(s["core_max"]) - float(s["core_min"])
+                   for s in ok
+                   if isinstance(s.get("core_max"), (int, float))
+                   and isinstance(s.get("core_min"), (int, float))]
+        st["smt_spread"] = bool(spreads) and max(spreads) >= 15.0
     last = ok[-1]
     st["boot_steal"] = last.get("boot_steal")
     st["boot_busy"] = last.get("boot_busy")
@@ -1190,7 +1206,10 @@ def _node_block(node: str, host: str, stats: dict, level: str, reasons: list,
                          f"(uptime {_fmt_uptime(stats.get('uptime_s'))})")
         if level in ("warn", "crit"):
             lines.append(f"худшие часы: {_worst_hours(stats)}")
-        if stats.get("stolen_share", 0) >= 3.0:
+        if stats.get("stolen_share", 0) >= 3.0 and stats.get("busy_avg", 0) >= 5.0:
+            #  гард busy ≥ 5% (багрепорт 16.12.2026): на почти простаивающей
+            # VM (busy 1.7%) доля steal/(steal+busy) математически пуста —
+            # «~59% желаемого CPU» неубедительна для инженера хостера.
             lines.append(f"гипервизор забрал ~{stats['stolen_share']:.0f}% "
                          "желаемого CPU (за день)")
     else:
@@ -1217,18 +1236,24 @@ def _ticket_block(node: str, host: str, stats: dict, level: str,
     худшие часы, per-core разброс (SMT), ошибки замера.
 
     Текст без символов «меньше/больше/амперсанд» — блок уходит в TG-HTML
-    внутри <code>. Метка ноды — канон (волна-4): «alias · домен [IP]» /
-    «имя · домен · IP»; голый IP в теме не дублируется, если уже в метке
-    (полный идентифатор VM — в строке «IP …, hostname …» ниже).
+    внутри <code>. Тема тикета — OPSEC (багрепорт 16.12.2026): только
+    IP/hostname VM, без label ноды (в Режиме A содержит домен
+    VPN-сервера) — тема уходит хостеру; полный идентификатор VM —
+    в строке «IP …, hostname …» тела.
     """
     if not stats.get("n_ok"):
         return ""
     ident = ident or {}
-    label = str(ident.get("label") or "").strip() or node
     ip = str(ident.get("ip") or "").strip() or host
     hostname = str(ident.get("hostname") or "").strip()
-    # каноническая метка уже несёт адрес → без «(ip)»-дубля в теме
-    who = f"{label}" + (f" ({ip})" if ip and ip not in label else "")
+    #  OPSEC (багрепорт 16.12.2026): тема письма уходит ХОСТЕРУ — только
+    # IP/hostname VM. label ноды (в Режиме A содержит домен VPN-сервера)
+    # и не-IP хосты в исходящем тикете не светим; полная метка остаётся
+    # в TG-отчёте (приватный чат) и в строке идентификации — только IP.
+    if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", ip):
+        vm_short = f"{ip}" + (f" ({hostname})" if hostname else "")
+    else:
+        vm_short = hostname or node
     dstr = date_str or datetime.now().strftime("%Y-%m-%d")
     try:
         dhuman = datetime.strptime(dstr, "%Y-%m-%d").strftime("%d.%m.%Y")
@@ -1244,11 +1269,20 @@ def _ticket_block(node: str, host: str, stats: dict, level: str,
              f"• 95-й перцентиль: {stats['p95']:.1f}%, "
              f"пиковое значение: {stats['peak']:.1f}% в {peak_time}"]
     if stats.get("boot_steal") is not None:
-        facts.append(f"• среднее с момента загрузки "
-                     f"(uptime {_fmt_uptime(stats.get('uptime_s'))}): "
-                     f"{stats['boot_steal']:.2f}% — проблема хроническая, "
-                     "не разовый эпизод")
-    if stats.get("stolen_share", 0) >= 3.0:
+        _bs_line = (f"• среднее с момента загрузки "
+                    f"(uptime {_fmt_uptime(stats.get('uptime_s'))}): "
+                    f"{stats['boot_steal']:.2f}%")
+        #  «хроническая» — только когда boot-среднее САМО предупредительное
+        # (≥ warn_avg 3%); 1.42% на честном гипервизоре — фон, а не хроника
+        # (багрепорт 16.12.2026).
+        if float(stats["boot_steal"]) >= 3.0:
+            _bs_line += " — проблема хроническая, не разовый эпизод"
+        facts.append(_bs_line)
+    #  гард busy ≥ 5% (багрепорт 16.12.2026): на почти простаивающей VM
+    # (busy 1.7%) доля steal/(steal+busy) математически пуста — «~59%
+    # желаемого CPU» при 95.8% idle неубедительна для инженера хостера;
+    # честный аргумент — сырые %steal выше.
+    if stats.get("stolen_share", 0) >= 3.0 and stats.get("busy_avg", 0) >= 5.0:
         facts.append(f"• суммарно за сутки гипервизор забрал "
                      f"~{stats['stolen_share']:.0f}% желаемого CPU-времени "
                      "(доля steal в steal+busy)")
@@ -1266,7 +1300,7 @@ def _ticket_block(node: str, host: str, stats: dict, level: str,
     L = []
     if level == "crit":
         L.append(f"Тема: Хронический CPU steal (оверселл физического хоста) "
-                 f"на VM {who} — требуется миграция на другой хост")
+                 f"на VM {vm_short} — требуется миграция на другой хост")
         L.append("")
         L.append("Здравствуйте!")
         L.append("")
@@ -1293,7 +1327,7 @@ def _ticket_block(node: str, host: str, stats: dict, level: str,
                  "характер. Готовы приложить выгрузку sar -u и данные "
                  "мониторинга за другие дни.")
     else:  # warn — пограничное состояние
-        L.append(f"Тема: Повышенный CPU steal на VM {who} — "
+        L.append(f"Тема: Повышенный CPU steal на VM {vm_short} — "
                  "просьба проверить загрузку физического хоста")
         L.append("")
         L.append("Здравствуйте!")
@@ -1528,7 +1562,8 @@ def live_measure(duration_s: int = 6, step_s: int = 2) -> dict:
         if d is None:
             continue
         rec = {"steal": d["steal"], "busy": d["busy"], "iowait": d["iowait"]}
-        if per:
+        if per and len(per) >= 2:
+            # per-core — только мультиядерным (см. _record_node_sample)
             rec["core_max"] = max(per)
             rec["core_min"] = min(per)
         out["intervals"].append(rec)

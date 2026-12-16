@@ -1660,3 +1660,174 @@ class TestTgEventFilter(unittest.TestCase):
 if __name__ == "__main__":
     import time
     unittest.main()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Багрепорт 16.12.2026 (внешний): гард доли разгона + peak-санити,
+#  consecutive-critical, flock/разнос минут в cron
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestSteadyRampGuard(unittest.TestCase):
+    """R1-2: гард доли разгона — быстрый канал + хвостовой поток-лагуна
+    не превращают лёгкую пробу в 16-50 Mbps (avg = остаток/хвост)."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        from chimera.modules import bandwidth_monitor
+        self._m = bandwidth_monitor
+
+    def test_ramp_captured_most_of_budget(self):
+        """55 из 60 MB в первые 0.5 с (гигабитный канал), один хвостовой
+        поток до 3 с — средняя по всей длительности (20 MB/s), а НЕ
+        остаток 5 MB / хвост 2.5 с (2 MB/s = 16 Mbps артефакт)."""
+        events = [(100.1, 20_000_000), (100.3, 40_000_000),
+                  (100.45, 55_000_000), (102.0, 59_000_000),
+                  (103.0, 60_000_000)]
+        steady, peak = self._m._steady_and_peak(events, t0=100.0, duration=3.0)
+        self.assertAlmostEqual(steady, 60_000_000 / 3.0, places=1)
+        # пик в 1с-окне при этом честно высокий
+        self.assertGreater(peak, 30_000_000)
+
+    def test_ramp_discard_still_applies_below_half(self):
+        """Разгон < 50% бюджета — отбрасывается как раньше (медленный
+        старт честного замера)."""
+        events = [(100.2, 10_000_000), (100.4, 25_000_000),
+                  (101.0, 60_000_000), (102.0, 100_000_000)]
+        steady, peak = self._m._steady_and_peak(events, t0=100.0, duration=2.0)
+        # ramp_t=100.5 → cum=25MB < 50MB (половина) → (100-25)/(102-100.5)
+        self.assertAlmostEqual(steady, 75_000_000 / 1.5, places=1)
+
+
+class TestPeakSanity(unittest.TestCase):
+    """R1-2: peak-санити — avg-артефакт хвостового потока не красит пробу
+    красной при живом пике (12 ложных 🔴 за неделю, peak 346-480 Mbps)."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        from chimera.modules import bandwidth_monitor
+        self._m = bandwidth_monitor
+
+    def _measure(self, speed_mbps: float, peak_mbps: float) -> dict:
+        cfg = {**self._m.DEFAULT_CONFIG, "alerts_enabled": True}
+        probe = {"speed_bps": speed_mbps * 1e6 / 8,
+                 "peak_bps": peak_mbps * 1e6 / 8,
+                 "source": "cloudflare", "streams": 6, "probe_mb": 60.0,
+                 "ookla": None}
+        with patch.object(self._m, "load_config", return_value=cfg), \
+             patch.object(self._m, "_node_hostname", return_value="t"), \
+             patch.object(self._m, "_node_public_ip",
+                          return_value="203.0.113.1"), \
+             patch.object(self._m, "_ping_latency", return_value=None), \
+             patch.object(self._m, "_run_download_probe", return_value=probe), \
+             patch.object(self._m, "_baseline_mbps", return_value=None):
+            return self._m.measure_once(big=False)
+
+    def test_critical_with_live_peak_downgraded(self):
+        """avg 50 Mbps при peak 480 — канал жив: уровень degraded."""
+        s = self._measure(50.0, 480.0)
+        self.assertEqual(s["level"], "degraded")
+
+    def test_critical_with_low_peak_stays_critical(self):
+        """avg 50 Mbps при peak 55 — честный обрез канала: critical."""
+        s = self._measure(50.0, 55.0)
+        self.assertEqual(s["level"], "critical")
+
+    def test_boundary_is_2_5x_degraded(self):
+        """Порог санити = 2.5 × degraded_mbps (250 Mbps по дефолту):
+        peak 240 не спасает, peak 260 — спасает."""
+        self.assertEqual(self._measure(50.0, 240.0)["level"], "critical")
+        self.assertEqual(self._measure(50.0, 260.0)["level"], "degraded")
+
+
+class TestAlertConsecutiveCritical(unittest.TestCase):
+    """R1-4: одиночный critical после degraded — НЕ алерт (degraded —
+    штатное состояние гигабитной ноды при флэт-пороге normal=1000,
+    медиана лёгкой пробы 940 Mbps)."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        from chimera.modules import bandwidth_monitor
+        self._m = bandwidth_monitor
+
+    def _check(self, level: str, recent: list, cfg=None):
+        cfg = cfg or {**self._m.DEFAULT_CONFIG, "alerts_enabled": True}
+        sample = {"level": level, "download_mbps": 50, "label": "t",
+                  "ip": "1.2.3.4", "ts": "2026-12-14T14:30:07",
+                  "latency_ms": 1.2, "latency_target": "1.1.1.1"}
+        with patch.object(self._m, "read_samples", return_value=recent), \
+             patch.object(self._m, "_load_tg_state", return_value={}), \
+             patch.object(self._m, "_save_tg_state"):
+            return self._m._check_alert(sample, cfg)
+
+    def test_single_critical_after_degraded_no_alert(self):
+        """Инциденты 14.12 14:30 (871→50.8) и 15.12 22:00 (845→33.9):
+        prev degraded → одиночный critical молчит."""
+        recent = [{"download_mbps": 871, "level": "degraded"},
+                  {"download_mbps": 845, "level": "degraded"}]
+        self.assertIsNone(self._check("critical", recent))
+
+    def test_two_critical_in_row_alerts(self):
+        """Настоящий обрез: серия критичных подряд — алерт идёт."""
+        recent = [{"download_mbps": 40, "level": "critical"},
+                  {"download_mbps": 33, "level": "critical"}]
+        res = self._check("critical", recent)
+        self.assertIsNotNone(res)
+        self.assertIn("КРИТИЧНО", res)
+
+    def test_degraded_optin_chain_still_mixed(self):
+        """opt-in alert_degraded: жёлтая серия degraded/critical — как
+        раньше (для жёлтого обе степени ниже нормы — честная серия)."""
+        cfg = {**self._m.DEFAULT_CONFIG, "alerts_enabled": True,
+               "alert_degraded": True}
+        recent = [{"download_mbps": 700, "level": "degraded"},
+                  {"download_mbps": 50, "level": "critical"}]
+        res = self._check("degraded", recent, cfg=cfg)
+        self.assertIsNotNone(res)
+        self.assertIn("ВНИМАНИЕ", res)
+
+
+class TestInstallCronSpread(unittest.TestCase):
+    """R1-3: самоколлизия sample/report (14 TLS-потоков на 1 vCPU в :00) —
+    flock в обёртках + разнос минут с «часапика» :00."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        from chimera.modules import bandwidth_monitor
+        self._m = bandwidth_monitor
+        self._tmp = Path(tempfile.mkdtemp())
+        self._patches = [
+            patch.object(self._m, "CRON_FILE", self._tmp / "cron"),
+            patch.object(self._m, "SAMPLE_SCRIPT", self._tmp / "sample.sh"),
+            patch.object(self._m, "REPORT_SCRIPT", self._tmp / "report.sh"),
+            patch.object(self._m, "DAILY_SCRIPT", self._tmp / "daily.sh"),
+            patch.object(self._m, "CONFIG_FILE", self._tmp / "bw.json"),
+        ]
+        for p in self._patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self._patches])
+        import shutil
+        self.addCleanup(lambda: shutil.rmtree(self._tmp, ignore_errors=True))
+
+    def test_install_cron_minutes_offset_and_flock(self):
+        ok, msg = self._m.install_bandwidth_monitor()
+        self.assertTrue(ok)
+        cron_text = (self._tmp / "cron").read_text()
+        self.assertIn("2-59/30 * * * *", cron_text)   # дефолт 30 мин → 2,32
+        self.assertIn("15 */6 * * *", cron_text)       # report вне :00
+        self.assertNotIn("\n*/30 ", cron_text)         # старый :00/:30 ушёл
+        sample_sh = (self._tmp / "sample.sh").read_text()
+        report_sh = (self._tmp / "report.sh").read_text()
+        self.assertIn("flock -n", sample_sh,
+                      "проба не пропускается при занятом локе")
+        self.assertIn("flock -w 120", report_sh,
+                      "полный замер не ждёт лёгкую пробу")
+        self.assertIn("/var/lock/chimera-bandwidth.lock", sample_sh)
+        self.assertIn("/var/lock/chimera-bandwidth.lock", report_sh)
+
+    def test_install_cron_hourly_sample_offset(self):
+        """Интервал ≥ 60 — часовой тик на :02, не на :00."""
+        cfg = {**self._m.DEFAULT_CONFIG, "sample_interval_min": 60}
+        ok, msg = self._m.install_bandwidth_monitor(cfg)
+        self.assertTrue(ok)
+        cron_text = (self._tmp / "cron").read_text()
+        self.assertIn("2 * * * *", cron_text)

@@ -11,7 +11,7 @@ Unit-тесты для chimera/modules/autoban.py.
      whitelist (кейс <node-2>: парковка REG.RU накидала ~80 IP)
 """
 from __future__ import annotations
-import inspect, json, os, stat, sys, tempfile, unittest
+import inspect, json, os, re, stat, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -348,8 +348,14 @@ class TestFwRuleOrdering(unittest.TestCase):
         m = re.search(r'py_body = f"""(.*?)"""', src, re.DOTALL)
         self.assertIsNotNone(m, "py_body не найден")
         body = m.group(1)
-        self.assertIn("'ufw','insert','1','deny'", body,
+        # PATH-гард (багрепорт 16.12.2026): бинаррь резолвится через
+        # _bin() — абсолютные пути для cron-окружения без /usr/sbin
+        self.assertIn("'insert','1','deny'", body,
                       "cron-скрипт не ставит deny первой строкой")
+        self.assertIn("_bin('ufw')", body,
+                      "cron-скрипт не резолвит ufw через _bin (PATH-гард)")
+        self.assertNotIn("['ufw','deny','from',ip", body,
+                         "cron-скрипт вернулся к deny в конец ufw-user-input")
         self.assertNotIn("['ufw','deny','from',ip", body,
                          "cron-скрипт вернулся к deny в конец ufw-user-input")
 
@@ -1148,3 +1154,207 @@ class TestWhitelistBatchOperations(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Багрепорт 16.12.2026 (внешний): PATH в cron-скрипте на Debian 13,
+#  auto_wl (NameError _re / chain_nodes null в Режиме A), парсер
+#  app/proxyman/outbound (само-бан собственного IP)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestCronPathDebian13(unittest.TestCase):
+    """R1-1: cron Debian 13 стартует задачи с PATH=/usr/bin:/bin, а
+    ufw/iptables/ipset лежат в /usr/sbin — 12 крашей FileNotFoundError
+    в /var/log/xray-autoban.log, баны не применялись, state не сохранялся."""
+
+    def _install_src(self) -> str:
+        from chimera.modules import autoban
+        return inspect.getsource(autoban._autoban_install_cron)
+
+    def test_sh_wrapper_exports_full_path(self):
+        src = self._install_src()
+        self.assertIn("export PATH=", src,
+                      "обёртка xray-autoban.sh не экспортирует PATH")
+        self.assertIn("/usr/sbin", src)
+        # export стоит ДО запуска python3 с py_body
+        self.assertLess(src.index("export PATH="),
+                        src.index("python3 - <<'PYEOF'"))
+
+    def test_cron_d_file_sets_path(self):
+        """PATH=... отдельной строкой в /etc/cron.d/xray-autoban
+        (по образцу /etc/cron.d/certbot)."""
+        src = self._install_src()
+        self.assertIn('f"PATH={_full_path}\\n"', src)
+
+    def test_fw_ban_bin_fallback_and_crash_guard(self):
+        """py_body fw_ban: _bin()-резолв абсолютных путей + try/except —
+        отсутствие бинарря больше не роняет прогон до сохранения state."""
+        src = (_PROJECT_ROOT / "chimera" / "modules" / "autoban.py").read_text()
+        m = re.search(r'py_body = f"""(.*?)"""', src, re.DOTALL)
+        self.assertIsNotNone(m, "py_body не найден")
+        body = m.group(1)
+        self.assertIn("def _bin(name):", body)
+        self.assertIn("'/usr/sbin/'+name", body)
+        fw_frag = body[body.index("def fw_ban(ip):"):
+                       body.index("#  FIX (кейс vds9902")]
+        self.assertIn("try:", fw_frag,
+                      "fw_ban без try/except — FileNotFoundError ронял прогон")
+        self.assertIn("except Exception:", fw_frag)
+
+
+class TestAutoWlSelfProtection(unittest.TestCase):
+    """R2-1: auto_wl в cron-скрипте выживал только при непустом
+    chain_nodes — `import re as _re` внутри цикла + .get('chain_nodes', [])
+    при null в Режиме A оставляли auto_wl ПУСТЫМ (NameError/TypeError под
+    пустым except) → сервер банил сам себя за 10 штатных connection reset."""
+
+    def _auto_wl_snippet(self) -> str:
+        src = (_PROJECT_ROOT / "chimera" / "modules" / "autoban.py").read_text()
+        m = re.search(r'py_body = f"""(.*?)"""', src, re.DOTALL)
+        self.assertIsNotNone(m)
+        from chimera.modules.cdn_ranges import cdn_cidrs_compact
+        body = eval(f'f"""{m.group(1)}"""',
+                    {"threshold": 10, "window": 5,
+                     "_cdn_json": json.dumps(cdn_cidrs_compact())})
+        m2 = re.search(r'auto_wl = set\(\).*?(?=\nimport ipaddress)',
+                       body, re.DOTALL)
+        self.assertIsNotNone(m2, "фрагмент auto_wl не найден")
+        return m2.group(0)
+
+    def test_own_ips_collected_with_null_chain_nodes(self):
+        """Режим A (chain_nodes: null, chain_exit_host: null): собственные
+        IP сервера всё равно попадают в auto_wl — раньше оба блока молча
+        умирали (NameError _re) и сервер банил сам себя."""
+        from types import SimpleNamespace
+        snippet = self._auto_wl_snippet()
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "state.json").write_text(json.dumps(
+                {"install_mode": "A", "chain_nodes": None,
+                 "chain_exit_host": None}))
+            snippet = snippet.replace(
+                "Path('/var/lib/xray-installer/state.json')",
+                f"Path('{tmp / 'state.json'}')")
+            g: dict = {}
+            prelude = ("import json, os, re, subprocess, sys, time, shutil\n"
+                       "from pathlib import Path\n"
+                       "from datetime import datetime\n"
+                       "def _resolve_fresh(h):\n    return ''\n")
+            with patch("subprocess.run") as m_run:
+                m_run.return_value = SimpleNamespace(
+                    returncode=0,
+                    stdout="8.8.8.8 via 10.0.0.1 dev eth0 "
+                           "src 203.0.113.77 uid 0\n")
+                exec(prelude + snippet, g)
+            self.assertIn("203.0.113.77", g["auto_wl"],
+                          "auto_wl пуст — регресс NameError _re / "
+                          "chain_nodes None вернулся")
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_chain_list_resolved_without_per_loop_import(self):
+        """Каскад из 2 нод: IP-хост сразу в auto_wl, домен — через
+        _resolve_fresh; per-loop `import re as _re` удалён."""
+        from types import SimpleNamespace
+        snippet = self._auto_wl_snippet()
+        code_lines = [l.strip() for l in snippet.splitlines()]
+        self.assertFalse(
+            any(l.startswith("import re as _re") for l in code_lines),
+            "per-loop import re as _re вернулся")
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "state.json").write_text(json.dumps({
+                "chain_nodes": [{"host": "203.0.113.5"},
+                                {"host": "exit.example.com"}],
+                "chain_exit_host": "198.51.100.7"}))
+            snippet = snippet.replace(
+                "Path('/var/lib/xray-installer/state.json')",
+                f"Path('{tmp / 'state.json'}')")
+            g: dict = {}
+            prelude = ("import json, os, re, subprocess, sys, time, shutil\n"
+                       "from pathlib import Path\n"
+                       "from datetime import datetime\n"
+                       "def _resolve_fresh(h):\n    return '198.51.100.5'\n")
+            with patch("subprocess.run") as m_run:
+                m_run.return_value = SimpleNamespace(returncode=0,
+                                                     stdout="")
+                exec(prelude + snippet, g)
+            self.assertIn("203.0.113.5", g["auto_wl"])
+            self.assertIn("198.51.100.5", g["auto_wl"])   # резолв домена
+            self.assertIn("198.51.100.7", g["auto_wl"])   # chain_exit_host
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestParserSkipsOutboundNoise(unittest.TestCase):
+    """R2-2: app/proxyman/outbound и proxy/freedom — штатные обрывы
+    клиентских TCP (сокет <SERVER>:443-><CLIENT>:port) — больше не
+    считаются атакой; в стрелочных строках атакующий = адрес ПОСЛЕ
+    стрелки (до неё — локальный сокет)."""
+
+    def setUp(self):
+        _setup_core()
+        self._tmp = Path(tempfile.mkdtemp())
+        self._state = self._tmp / "autoban.json"
+        self._errlog = self._tmp / "error.log"
+        self._state.write_text(json.dumps({
+            "enabled": True, "threshold": 10, "window_min": 10,
+            "whitelist": ["127.0.0.1", "::1"],
+            "banned": {}, "ban_history": [],
+        }))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _run(self):
+        from chimera.modules import autoban
+        banned_calls: list = []
+        with patch.object(autoban, "_XRAY_BAN_STATE", self._state), \
+             patch.object(autoban, "_XRAY_ERROR_LOG", self._errlog), \
+             patch.object(autoban, "_autoban_get_chain_ips", lambda: []), \
+             patch.object(autoban, "_fw_ban",
+                          lambda ip: (banned_calls.append(ip), True)[1]), \
+             patch.object(autoban, "_fw_unban_batch", lambda ips: 0):
+            autoban._autoban_run_once()
+        return banned_calls
+
+    def test_proxyman_outbound_not_counted(self):
+        """10 штатных proxyman/outbound-обрывов с <SERVER_IP>:443->... —
+        сервер НЕ баниет сам себя (инцидент 11:41:02 BAN <SERVER_IP>)."""
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+        lines = []
+        for i in range(10):
+            lines.append(
+                f"{ts} [Info] [tag] app/proxyman/outbound: "
+                f"failed to process request > proxy/freedom: "
+                f"read tcp 203.0.113.77:443->198.51.100.9:{40000 + i}: "
+                f"read: connection reset by peer")
+        for i in range(12):   # реальные сканер-зонды REALITY
+            lines.append(
+                f"{ts} [Info] transport/internet/tcp: REALITY: processed "
+                f"invalid connection from 203.0.113.66:{41000 + i}: "
+                f"failed to read client hello")
+        self._errlog.write_text("\n".join(lines) + "\n")
+        banned = self._run()
+        self.assertEqual(banned, ["203.0.113.66"],
+                         f"proxyman/outbound-шум посчитан атакой: {banned}")
+        cfg = json.loads(self._state.read_text())
+        self.assertNotIn("203.0.113.77", cfg["banned"])
+        self.assertIn("203.0.113.66", cfg["banned"])
+
+    def test_arrow_line_takes_remote_not_local(self):
+        """Строка со стрелкой без proxyman-маркера: атакующий — адрес
+        ПОСЛЕ стрелки; первый IPv4 до стрелки (локальный сокет) — нет."""
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+        lines = [f"{ts} [Warning] transport/internet/tcp: "
+                 f"read tcp 203.0.113.77:443->203.0.113.66:41441: "
+                 f"tls: handshake failure: connection reset by peer"] * 12
+        self._errlog.write_text("\n".join(lines) + "\n")
+        banned = self._run()
+        self.assertEqual(banned, ["203.0.113.66"],
+                         "локальный адрес до стрелки ошибочно атакующий")

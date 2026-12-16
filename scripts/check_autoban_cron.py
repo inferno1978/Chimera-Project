@@ -39,9 +39,15 @@ def main() -> int:
     body_template = m.group(1)
 
     # Подставляем переменные (как делает f-string в _autoban_install_cron).
+    # _cdn_json — с инцидента 2026-10-29 (CDN-гард): cron-скрипт автономен,
+    # список CIDR прокси-сетей интерполируется литералом при установке.
+    import json
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from chimera.modules.cdn_ranges import cdn_cidrs_compact
     threshold = 10
     window = 5
-    body = body_template.format(threshold=threshold, window=window)
+    body = body_template.format(threshold=threshold, window=window,
+                                _cdn_json=json.dumps(cdn_cidrs_compact()))
 
     # Парсим как Python.
     try:

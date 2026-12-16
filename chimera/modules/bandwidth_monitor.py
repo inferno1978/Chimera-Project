@@ -191,7 +191,18 @@ PROBE_MB_BIG   = 760                   # суммарный бюджет пол�
 STREAM_ACTIVE_CAP_LIGHT = 15           # сек на поток (лёгкая)
 STREAM_ACTIVE_CAP_BIG   = 30           # сек на поток (полный)
 RAMP_DISCARD_SEC = 0.5                 # разгон TCP не входит в среднюю
+RAMP_DISCARD_MAX_SHARE = 0.5           # доля бюджета в разгоне, выше
+                                       # которой отбрасывать его нельзя
+                                       # (багрепорт 16.12.2026: быстрый
+                                       # канал + хвостовой поток — «разгон»
+                                       # захватывал сам замер, avg =
+                                       # остаток/хвост = 16-50 Mbps)
 PEAK_WINDOW_SEC  = 1.0                 # окно расчёта пика
+PEAK_SANITY_RATIO = 2.5                # peak-санити: пик в 1с-окне ≥
+                                       # 2.5× critical-границы → «красный»
+                                       # avg — артефакт измерения, а не
+                                       # обрез канала (багрепорт 16.12.2026:
+                                       # критичные пробы при peak 346-480)
 READ_BLOCK_BYTES = 65536
 
 # Базлайн для level_mode=auto
@@ -528,18 +539,29 @@ def _steady_and_peak(events: list, t0: float, duration: float,
 
     events — отсортированный [(t, bytes_cum)]; t0 — старт замера; duration —
     полная длительность в сек. Возвращает (steady_bps, peak_bps).
+
+    Гард доли разгона (багрепорт 16.12.2026): если к отметке ramp_t уже
+    скачана ≥ RAMP_DISCARD_MAX_SHARE бюджета — «разгон» захватил сам
+    замер (гигабитный канал, лёгкая проба 60 MB, 5 из 6 потоков
+    закончились за 0.5 с) и отбрасывать его нельзя: steady превращался
+    в «остаток хвостового потока / время его дотягивания» — avg 16-50
+    Mbps при честных сотнях (peak 400-480 Mbps в ту же секунду).
     """
     total_bytes = events[-1][1]
     end_t = events[-1][0]
     ramp_t = t0 + ramp_discard_sec
+    cum_at_ramp = 0
     if end_t - ramp_t > 0.2:
-        cum_at_ramp = 0
         for ts, cum in events:
             if ts <= ramp_t:
                 cum_at_ramp = cum
             else:
                 break
-        steady_bps = (total_bytes - cum_at_ramp) / (end_t - ramp_t)
+        if cum_at_ramp < RAMP_DISCARD_MAX_SHARE * total_bytes:
+            steady_bps = (total_bytes - cum_at_ramp) / (end_t - ramp_t)
+        else:
+            #  разгон = сам замер → средняя по всей длительности
+            steady_bps = (total_bytes / duration) if duration > 0 else 0.0
     else:
         steady_bps = (total_bytes / duration) if duration > 0 else 0.0
 
@@ -796,6 +818,25 @@ def _classify_level(download_mbps: float, cfg: dict,
     return "critical"
 
 
+def _critical_boundary_mbps(cfg: dict, big: bool = False,
+                            verified: bool = False) -> float:
+    """Нижняя граница уровня critical в активном режиме (Mbps) — зеркало
+    веток _classify_level (port/auto/absolute). Используется peak-санити
+    в measure_once: avg ниже границы при живом пике = артефакт измерения,
+    а не обрез канала (багрепорт 16.12.2026).
+    """
+    th = cfg.get("thresholds") or {}
+    if _port_thresholds_active(cfg, big, verified):
+        return _port_mbps(cfg) * float(cfg.get("port_degraded_ratio",
+                                               PORT_DEGRADED_RATIO))
+    mode = str(cfg.get("level_mode", "absolute") or "absolute").strip().lower()
+    if mode == "auto":
+        baseline = _baseline_mbps()
+        if baseline:
+            return baseline * float(cfg.get("baseline_degraded_ratio", 0.2))
+    return float(th.get("degraded_mbps", 100.0))
+
+
 def _run_download_probe(cfg: dict, big: bool) -> dict:
     """Загрузочный тест согласно cfg. Единственная точка выбора методики:
     Ookla (opt-in, только полный) → параллельные потоки → легаси-однопоток.
@@ -902,6 +943,17 @@ def measure_once(big: bool = False) -> dict:
     #    auto: относительно базлайна 24ч; см. _classify_level)
     verified = probe.get("source") == "ookla"
     level = _classify_level(download_mbps, cfg, big=big, verified=verified)
+    #  5. Peak-санити (багрепорт 16.12.2026): avg-артефакт хвостового
+    # потока не должен красить пробу красной — если в ЭТОМ же замере
+    # пик в 1с-окне ≥ PEAK_SANITY_RATIO × critical-границы активного
+    # режима, канал жив и «критичный» avg — артефакт измерения (все
+    # 12 ложных 🔴 за неделю имели peak 346-480 Mbps). Честный обрез
+    # канала пика такой величины не даёт (пик согласован с avg).
+    # Ookla/легаси-однопоток без peak — не трогаем.
+    if level == "critical" and peak_mbps:
+        _crit_bound = _critical_boundary_mbps(cfg, big, verified)
+        if peak_mbps >= PEAK_SANITY_RATIO * _crit_bound:
+            level = "degraded"
 
     sample = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1166,9 +1218,19 @@ def _check_alert(sample: dict, cfg: dict) -> Optional[str]:
     recent = read_samples(days=1)[-consecutive_needed:]
     if len(recent) < consecutive_needed:
         return None
-    all_degraded = all(s.get("level") in ("degraded", "critical")
+    #  FIX (багрепорт 16.12.2026): «degraded» — ШТАТНОЕ состояние
+    # гигабитной ноды при флэт-пороге normal=1000 (медиана лёгкой пробы
+    # 940 Mbps) → цепочка «degraded → critical» пропускала одиночный
+    # артефактный провал как 🔴 КРИТИЧНО (инцидент 14.12 14:30 и
+    # 15.12 22:00). Красный алерт теперь требует N критичных ПОДРЯД;
+    # жёлтый (opt-in alert_degraded) — как раньше degraded/critical
+    # (оба ниже нормы — для жёлтого это честная серия).
+    if level == "critical":
+        chain_ok = all(s.get("level") == "critical" for s in recent)
+    else:
+        chain_ok = all(s.get("level") in ("degraded", "critical")
                        for s in recent)
-    if not all_degraded:
+    if not chain_ok:
         return None
 
     # Формируем алерт: шапка — канонический заголовок сервера
@@ -1465,10 +1527,27 @@ def install_bandwidth_monitor(cfg: Optional[dict] = None) -> tuple:
         for p in (SAMPLE_SCRIPT, REPORT_SCRIPT, DAILY_SCRIPT, CRON_FILE):
             p.parent.mkdir(parents=True, exist_ok=True)
 
+        #  flock + разнос минут (багрепорт 16.12.2026, самоколлизия
+        # sample/report): в 00:00/06:00/12:00/18:00 одновременно стартовали
+        # лёгкая проба (6 потоков) и полный замер (8 потоков) = 14
+        # параллельных TLS-потоков на 1 vCPU (медиана :00-проб 621 Mbps
+        # против 971 на :30 — минус 36%). Лечим: единый лок — проба
+        # пропускается (flock -n), полный замер ждёт до 120 с (flock -w);
+        # минуты старта разнесены с «часапика» :00 (sample → :02, report
+        # → :15), где одновременно стартуют ещё 5 cron-задач ноды.
+        _lock = "/var/lock/chimera-bandwidth.lock"
+        if sample_interval >= 60:
+            # часовой интервал (и вырожденные >60 — cron минутами не
+            # выразить, как и раньше) — сдвиг :00 → :02
+            sample_expr = "2 * * * *"
+        else:
+            sample_expr = f"2-59/{sample_interval}"   # 30 → 2,32; 15 → 2,17,32,47
+
         SAMPLE_SCRIPT.write_text(f"""#!/bin/bash
 # bandwidth-sample.sh — лёгкая проба (Chimera bandwidth_monitor)
 export PYTHONPATH="{installer_path}:$PYTHONPATH"
-{python} -c "
+# идёт полный замер (report)? — пробу пропускаем: следующая через {sample_interval} мин
+flock -n {_lock} {python} -c "
 import sys
 sys.path.insert(0, '{installer_path}')
 from chimera.modules.bandwidth_monitor import sample_once
@@ -1480,7 +1559,8 @@ sample_once()
         REPORT_SCRIPT.write_text(f"""#!/bin/bash
 # bandwidth-report.sh — периодический отчёт (Chimera bandwidth_monitor)
 export PYTHONPATH="{installer_path}:$PYTHONPATH"
-{python} -c "
+# полный замер приоритетнее: короткая проба кончится — ждём до 120 с
+flock -w 120 {_lock} {python} -c "
 import sys
 sys.path.insert(0, '{installer_path}')
 from chimera.modules.bandwidth_monitor import send_periodic_report
@@ -1503,8 +1583,8 @@ send_daily_report()
 
         CRON_FILE.write_text(
             f"""# bandwidth-monitor — Chimera
-*/{sample_interval} * * * * root {SAMPLE_SCRIPT} >/dev/null 2>&1
-0 */{report_hours} * * * root {REPORT_SCRIPT} >/dev/null 2>&1
+{sample_expr} * * * * root {SAMPLE_SCRIPT} >/dev/null 2>&1
+15 */{report_hours} * * * root {REPORT_SCRIPT} >/dev/null 2>&1
 {daily_minute} {daily_hour} * * * root {DAILY_SCRIPT} >/dev/null 2>&1
 """, encoding="utf-8")
         CRON_FILE.chmod(0o644)
@@ -1512,7 +1592,7 @@ send_daily_report()
         # Сохранить конфиг
         save_config(cfg)
 
-        _log(f"установлен: sampler */{sample_interval} мин + report */{report_hours}ч + daily {daily_hour:02d}:{daily_minute:02d}")
+        _log(f"установлен: sampler {sample_expr} + report 15 */{report_hours}ч + daily {daily_hour:02d}:{daily_minute:02d} (flock, минуты разнесены с :00)")
         return True, (f"Bandwidth-мониторинг установлен:\n"
                       f"  • лёгкая проба: каждые {sample_interval} мин\n"
                       f"  • полный отчёт: каждые {report_hours} ч\n"

@@ -479,9 +479,11 @@ class TestCronScriptCdn(unittest.TestCase):
         # гард в скане: CDN-проверка до whitelist-проверки
         self.assertLess(body.index("if _in_cdn(im.group(1)): continue"),
                         body.index("if _wl_hit(im.group(1)): continue"))
-        # гард в fw_ban: отказ до вызова ufw
+        # гард в fw_ban: отказ до вызова ufw (бинаррь — через _bin,
+        # PATH-гард багрепорта 16.12.2026)
         self.assertLess(body.index("if _in_cdn(ip):"),
-                        body.index("'ufw','insert','1','deny'"))
+                        body.index("'insert','1','deny'"))
+        self.assertIn("_bin('ufw')", body)
 
     def test_cron_script_renders_valid_python_with_real_cidrs(self):
         """Рендер шаблона целиком: extract → unescape → compile.

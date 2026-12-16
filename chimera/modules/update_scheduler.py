@@ -333,19 +333,24 @@ def apply_cron_expr(settings: dict) -> str:
 def interval_cron_expr(minutes: int) -> Optional[str]:
     """Интервал (мин) → cron-выражение проверки; None = cron не умеет.
 
-    Поддерживается честно: N<60 из {10,15,20,30} → «*/N * * * *»;
-    60≤N≤720 кратно 60 → «0 */N/60 * * *». «Каждые 90 минут» cron'ом
+    Поддерживается честно: N<60 из {10,15,20,30} → «4-59/N»;
+    60≤N≤720 кратно 60 → «4 */N/60». «Каждые 90 минут» cron'ом
     не выражается без двойного срабатывания — возвращаем None, меню
     предлагает только поддерживаемые значения.
+
+    Смещение с ровного :00 (багрепорт 16.12.2026): проверка апдейтера
+    ложилась в ту же секунду с остальными cron-задачами ноды
+    (xray-autoban, tg-monitor, steal-sample, traffic-snapshot,
+    bandwidth-sample — 6 задач на 1 vCPU) — теперь своя минута (:04).
     """
     try:
         m = int(minutes)
     except (TypeError, ValueError):
         return None
     if m in (10, 15, 20, 30):
-        return f"*/{m} * * * *"
+        return f"4-59/{m} * * * *"
     if 60 <= m <= 720 and m % 60 == 0:
-        return f"0 */{m // 60} * * *"
+        return f"4 */{m // 60} * * *"
     return None
 
 

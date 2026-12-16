@@ -265,15 +265,16 @@ class TestApplyCronExpr(unittest.TestCase):
 class TestIntervalCronExpr(unittest.TestCase):
 
     def test_subhour_steps(self):
-        self.assertEqual(us.interval_cron_expr(15), "*/15 * * * *")
-        self.assertEqual(us.interval_cron_expr(30), "*/30 * * * *")
-        self.assertEqual(us.interval_cron_expr(10), "*/10 * * * *")
-        self.assertEqual(us.interval_cron_expr(20), "*/20 * * * *")
+        # смещение с :00 (багрепорт 16.12.2026): 4-59/N
+        self.assertEqual(us.interval_cron_expr(15), "4-59/15 * * * *")
+        self.assertEqual(us.interval_cron_expr(30), "4-59/30 * * * *")
+        self.assertEqual(us.interval_cron_expr(10), "4-59/10 * * * *")
+        self.assertEqual(us.interval_cron_expr(20), "4-59/20 * * * *")
 
     def test_hour_steps(self):
-        self.assertEqual(us.interval_cron_expr(60), "0 */1 * * *")
-        self.assertEqual(us.interval_cron_expr(120), "0 */2 * * *")
-        self.assertEqual(us.interval_cron_expr(720), "0 */12 * * *")
+        self.assertEqual(us.interval_cron_expr(60), "4 */1 * * *")
+        self.assertEqual(us.interval_cron_expr(120), "4 */2 * * *")
+        self.assertEqual(us.interval_cron_expr(720), "4 */12 * * *")
 
     def test_unsupported(self):
         for bad in (90, 45, 5, 0, -60, 800, None, "час", 59, 61):
@@ -319,7 +320,7 @@ class TestManageCrons(SchedTempBase):
     def test_check_cron_install_content(self):
         self.assertTrue(us.manage_check_cron(True))
         text = self.check_cron.read_text(encoding="utf-8")
-        self.assertIn("0 */1 * * *", text)     # дефолт 60 мин
+        self.assertIn("4 */1 * * *", text)     # дефолт 60 мин (смещение :04)
         self.assertIn("root", text)
         self.assertIn("--check", text)
         self.assertIn(str(us.MODULE_PATH), text)
@@ -327,13 +328,13 @@ class TestManageCrons(SchedTempBase):
     def test_check_cron_respects_interval(self):
         us.save_sched(interval_min=30)
         self.assertTrue(us.manage_check_cron(True))
-        self.assertIn("*/30 * * * *",
+        self.assertIn("4-59/30 * * * *",
                       self.check_cron.read_text(encoding="utf-8"))
 
     def test_check_cron_unsupported_interval_falls_back(self):
         us.save_sched(interval_min=90)         # cron не умеет — дефолт 60
         self.assertTrue(us.manage_check_cron(True))
-        self.assertIn("0 */1 * * *",
+        self.assertIn("4 */1 * * *",
                       self.check_cron.read_text(encoding="utf-8"))
 
     def test_check_cron_remove(self):
@@ -361,9 +362,9 @@ class TestSyncCrons(SchedTempBase):
         self.assertFalse(self.cron_file.exists())
 
     def test_installed_check_cron_rewritten(self):
-        us.manage_check_cron(True)             # 0 */1
+        us.manage_check_cron(True)             # 4 */1
         us.save_sched(interval_min=120)
-        self.assertIn("0 */2 * * *",
+        self.assertIn("4 */2 * * *",
                       self.check_cron.read_text(encoding="utf-8"))
 
     def test_absent_check_cron_not_installed_by_sync(self):

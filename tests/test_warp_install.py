@@ -228,6 +228,34 @@ class TestUninstallKeepsAccount(unittest.TestCase):
             self.assertFalse(wg_config.exists())
             self.assertTrue(account.exists())        # СОЗНАТЕЛЬНО остался
 
+    def test_uninstall_removes_auxiliary_warp_crons(self):
+        """Багрепорт 16.12.2026 (R1-6): uninstall_warp обязан снимать и
+        автономные кроны warp-curated-lists-sync / warp-scan-pools-sync —
+        иначе они ежедневно дёргают GitHub на ноде без WARP (кэши
+        сохраняются, как wgcf-account.toml)."""
+        from chimera.modules import warp_curated_lists, warp_scan_pools
+        with tempfile.TemporaryDirectory(prefix="chimera-warp-crons-") as td:
+            base = Path(td)
+            with patch.object(warp_mod, "WG_CONFIG",
+                              base / "wg-warp.conf"), \
+                 patch.object(warp_mod, "WGCF_ACCOUNT_FILE",
+                              base / "wgcf-account.toml"), \
+                 patch.object(warp_mod, "ORIG_ROUTE_FILE",
+                              base / "orig-route.conf"), \
+                 patch.object(warp_mod, "_manage_cron"), \
+                 patch.object(warp_mod, "_clear_active_routes"), \
+                 patch.object(warp_mod, "_run", MagicMock()), \
+                 patch.object(warp_mod, "_state_set"), \
+                 patch.object(warp_mod, "_warp_state_save_autonomously"), \
+                 patch.object(warp_mod, "info"), \
+                 patch.object(warp_mod, "success"), \
+                 patch.object(warp_curated_lists, "_manage_cron") as m_cl, \
+                 patch.object(warp_scan_pools, "_manage_cron") as m_sp:
+                ok = warp_mod.uninstall_warp()
+            self.assertTrue(ok)
+            m_cl.assert_called_once_with(False)
+            m_sp.assert_called_once_with(False)
+
 
 class TestRegisterErrorBox(unittest.TestCase):
     def test_429_box(self):

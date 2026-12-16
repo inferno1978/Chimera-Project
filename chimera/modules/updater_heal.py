@@ -122,6 +122,9 @@ CACHE_FILE       = STATE_DIR / "update_check.json"       # фактически�
 HEAL_LOG_FILE    = Path("/var/log/chimera-update.log")   # общий с updater
 QUARANTINE_DIR   = STATE_DIR / "updater-quarantine"
 RESCUE_DIR       = STATE_DIR / "updater-rescue"
+#  Post-update перегенерация автономных cron-артефактов (багрепорт
+# 16.12.2026, R2-3): существование cron-файла = фича включена на ноде.
+AUTOBAN_CRON_FILE = Path("/etc/cron.d/xray-autoban")
 
 FETCH_TIMEOUT = 90     # сек — сеть
 GIT_TIMEOUT   = 60     # сек — локальные git-операции
@@ -1223,6 +1226,40 @@ def _classify_fetch_err(err: str) -> str:
 
 
 # ── ГЛАВНЫЙ ПАЙПЛАЙН ─────────────────────────────────────────────────────────
+def _refresh_generated_crons(act) -> None:
+    """Post-update: перегенерация автономных cron-артефактов (багрепорт
+    16.12.2026): автообновление тянуло код, но не трогало установленные
+    ранее ГЕНЕРАТОРЫ — /usr/local/bin/xray-autoban.sh литерально
+    интерполирует логику/CDN-списки/пороги при установке, ноды на
+    автообновлении месяцами гоняли старый скрипт (коммит 7a432480 на
+    диске от 2026-11-28). Правило: cron-файл фичи существует (= фича
+    включена) → перегенерировать артефакт текущим кодом с сохранёнными
+    в state настройками. Сбой перегенерации НЕ роняет обновление.
+
+    Гард тестовой изоляции: в CI (CHIMERA_TEST_ISOLATE=1) прод-пути
+    /etc/cron.d для тестов не изолированы — перегенерация из теста
+    была бы записью в прод живой ноды-раннера.
+    """
+    if os.environ.get("CHIMERA_TEST_ISOLATE") == "1":
+        return
+    try:
+        if not AUTOBAN_CRON_FILE.exists():
+            return
+        from chimera.modules import autoban as _ab
+        _cfg = _ab._autoban_load()
+        _ab._autoban_install_cron(
+            int(_cfg.get("threshold", _ab._BAN_THRESHOLD_DEFAULT)),
+            int(_cfg.get("window_min", _ab._BAN_WINDOW_MINUTES)),
+        )
+        act("ok", "refresh-autoban-cron",
+            "xray-autoban.sh перегенерирован (AutoBan включён, пороги из "
+            "autoban.json) — cron-скрипт догнал новый код")
+    except Exception as e:  # noqa: BLE001 — перегенерация не роняет обновление
+        act("warn", "refresh-autoban-cron",
+            f"перегенерация xray-autoban.sh не удалась "
+            f"({type(e).__name__}: {e}) — включите AutoBan заново в TUI")
+
+
 def heal_and_update(repo: Path, *, unattended: bool = True,
                     ask: Optional[Callable[[str, str, bool], bool]] = None,
                     apply: bool = True) -> dict:
@@ -1492,6 +1529,9 @@ def heal_and_update(repo: Path, *, unattended: bool = True,
             f"код обновлён: {(R['old_head'] or '?')[:9]} → {new_head[:9]} "
             f"(origin/{rb}, +{behind})" if div_res != "merge" else
             f"код обновлён (merge): origin/{rb} влит, HEAD {new_head[:9]}")
+        #  post-update: генераторы cron-артефактов догоняют новый код
+        # (багрепорт 16.12.2026 — см. _refresh_generated_crons)
+        _refresh_generated_crons(act)
     else:
         act("warn", "verify",
             f"HEAD {new_head[:9] if new_head else '?'} != origin/{rb} — проверьте вручную")

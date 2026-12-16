@@ -1080,6 +1080,17 @@ def _autoban_run_once() -> int:
         re.IGNORECASE
     )
     ip_pattern = re.compile(r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})')
+    #  FIX (багрепорт 16.12.2026, само-бан): app/proxyman/outbound и
+    # proxy/freedom — ШТАТНЫЕ обрывы клиентских TCP (connection reset /
+    # broken pipe) с сокетом <LOCAL_IP>:443-><REMOTE>:port — первый IPv4
+    # в строке собственный адрес сервера, 10 таких строк = BAN самого
+    # себя (11:41:02 BAN <SERVER_IP>: 10 errors). Исходящий шум не
+    # считаем (уровень [Info] НЕ отбрасываем — REALITY-зонды тоже
+    # [Info]); в строках со стрелкой атакующий — адрес ПОСЛЕ стрелки
+    # (до неё — локальный сокет, никогда не нарушитель).
+    out_noise_re = re.compile(
+        r'proxyman/outbound|proxy/freedom|common/mux', re.IGNORECASE)
+    arrow_pattern = re.compile(r'->\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})')
 
     try:
         lines = error_log.read_text(errors="replace").splitlines()[-5000:]
@@ -1097,7 +1108,10 @@ def _autoban_run_once() -> int:
                     pass
             if not tls_patterns.search(line):
                 continue
-            ip_m = ip_pattern.search(line)
+            if out_noise_re.search(line):
+                continue
+            am = arrow_pattern.search(line)
+            ip_m = am or ip_pattern.search(line)
             if not ip_m:
                 continue
             ip = ip_m.group(1)
@@ -1198,7 +1212,11 @@ def _autoban_install_cron(threshold: int, window: int) -> None:
     _cdn_json = json.dumps(cdn_cidrs_compact())
     # Используем heredoc + iptables-fallback для совместимости с Debian 13
     # (нет ufw по умолчанию, textwrap.dedent ломает shebang)
-    py_body = f"""import json, re, subprocess, sys, time, shutil
+    #  PATH-фрилос (багрепорт 16.12.2026): cron Debian 13 стартует задачи
+    # с PATH=/usr/bin:/bin, а ufw/iptables/ipset живут в /usr/sbin —
+    # обёртка экспортирует полный PATH (ниже, в lines), а fw_ban дополнительно
+    # резолвит бинарри по абсолютным путям (_bin) и не роняет прогон.
+    py_body = f"""import json, os, re, subprocess, sys, time, shutil
 from pathlib import Path
 from datetime import datetime
 
@@ -1241,6 +1259,17 @@ def tg(msg):
             subprocess.run(_cmd,capture_output=True)
     except: pass
 
+def _bin(name):
+    #  PATH-гард (багрепорт 16.12.2026, Debian 13): cron-окружение не
+    # содержит /usr/sbin — ufw/iptables/ipset ищем и по абсолютным путям.
+    _p = shutil.which(name)
+    if _p:
+        return _p
+    for _c in ('/usr/sbin/'+name, '/sbin/'+name, '/usr/bin/'+name, '/bin/'+name):
+        if os.path.isfile(_c) and os.access(_c, os.X_OK):
+            return _c
+    return None
+
 def fw_ban(ip):
     #  FIX (кейс AS25369): deny ПЕРВОЙ строкой ufw-user-input — обычный
     # `ufw deny` добавляется в конец, ПОСЛЕ allow-правил портов,
@@ -1253,13 +1282,21 @@ def fw_ban(ip):
     if _in_cdn(ip):
         return False
     _ok = False
-    if shutil.which('ufw'):
-        _ok = subprocess.run(['ufw','insert','1','deny','from',ip,'to','any','comment','xray-autoban'],
-            capture_output=True).returncode == 0
-    else:
-        _ok = subprocess.run(['iptables','-I','INPUT','-s',ip,'-j','DROP',
-            '-m','comment','--comment','xray-autoban'],
-            capture_output=True).returncode == 0
+    #  Недоступность FW-бинарря не роняет весь прогон (багрепорт
+    # 16.12.2026: FileNotFoundError до сохранения autoban.json ронял
+    # баны и state): бан останется в ip_errors и применится на
+    # следующем такте, когда бинаррь снова найдётся.
+    try:
+        if _bin('ufw'):
+            _ok = subprocess.run([_bin('ufw'),'insert','1','deny','from',ip,'to','any','comment','xray-autoban'],
+                capture_output=True).returncode == 0
+        else:
+            _ipt = _bin('iptables') or 'iptables'
+            _ok = subprocess.run([_ipt,'-I','INPUT','-s',ip,'-j','DROP',
+                '-m','comment','--comment','xray-autoban'],
+                capture_output=True).returncode == 0
+    except Exception:
+        _ok = False
     if _ok:
         try:
             subprocess.run(['ipset','create','xray_autoban','hash:ip','family','inet',
@@ -1388,18 +1425,24 @@ try:
     _state_f = Path('/var/lib/xray-installer/state.json')
     if _state_f.exists():
         _st = json.loads(_state_f.read_text())
-        for _nd in _st.get('chain_nodes', []):
+        #  FIX (багрепорт 16.12.2026): (1) chain_nodes в Режиме A — null:
+        # .get('chain_nodes', []) возвращал None → TypeError глушился
+        # пустым except; (2) `import re as _re` жил ВНУТРИ цикла — на
+        # пустом/None списке _re не определялся, а оба блока ниже падали
+        # с NameError → auto_wl оставался ПУСТЫМ и сервер банил сам себя
+        # (10 штатных connection reset в error.log = BAN собственного IP).
+        # Лечим: or [] вместо дефолта и модульный re (импортирован в шапке).
+        for _nd in (_st.get('chain_nodes') or []):
             _h = _nd.get('host','')
             if not _h: continue
-            import re as _re
-            if _re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _h):
+            if re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _h):
                 auto_wl.add(_h)
             else:
                 _r = _resolve_fresh(_h)
                 if _r: auto_wl.add(_r)
-        _lh = _st.get('chain_exit_host','')
+        _lh = _st.get('chain_exit_host') or ''
         if _lh:
-            if _re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _lh):
+            if re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _lh):
                 auto_wl.add(_lh)
             else:
                 _r = _resolve_fresh(_lh)
@@ -1421,14 +1464,14 @@ try:
             _idx = _parts.index('src')
             if _idx + 1 < len(_parts):
                 _candidate = _parts[_idx + 1]
-                if _re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _candidate):
+                if re.match(r'^\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}$', _candidate):
                     auto_wl.add(_candidate)
     # 2. Все IPv4 на всех интерфейсах
     _r_addr = _sp2.run(['ip', '-4', 'addr', 'show'],
                        capture_output=True, text=True, timeout=5)
     if _r_addr.returncode == 0:
         for _line in _r_addr.stdout.splitlines():
-            _m = _re.search(r'inet\\s+(\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}})', _line)
+            _m = re.search(r'inet\\s+(\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}})', _line)
             if _m:
                 _ip = _m.group(1)
                 if not _ip.startswith('127.'):
@@ -1568,6 +1611,15 @@ cutoff = time.time() - window * 60
 ip_errors = {{}}
 tls_re = re.compile(r'tls.*handshake|failed to read|invalid header|connection reset|broken pipe', re.I)
 ip_re  = re.compile(r'(\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}})')
+#  FIX (багрепорт 16.12.2026, само-бан): app/proxyman/outbound и
+# proxy/freedom — ШТАТНЫЕ обрывы клиентских TCP (connection reset /
+# broken pipe) с сокетом <LOCAL_IP>:443-><REMOTE>:port — первый IPv4
+# в строке собственный адрес сервера, 10 таких строк = BAN самого
+# себя. Исходящий шум не считаем (уровень [Info] НЕ отбрасываем —
+# REALITY-зонды тоже [Info]); в строках со стрелкой атакующий —
+# адрес ПОСЛЕ стрелки (до неё — локальный сокет, никогда не нарушитель).
+out_skip_re = re.compile(r'proxyman/outbound|proxy/freedom|common/mux', re.I)
+arrow_re = re.compile(r'->\\s*(\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}})')
 for line in error_log.read_text(errors='replace').splitlines()[-5000:]:
     m = re.match(r'(\\d{{4}}/\\d{{2}}/\\d{{2}})\\s+(\\d{{2}}:\\d{{2}}:\\d{{2}})', line)
     if m:
@@ -1576,7 +1628,9 @@ for line in error_log.read_text(errors='replace').splitlines()[-5000:]:
             if ts < cutoff: continue
         except: pass
     if not tls_re.search(line): continue
-    im = ip_re.search(line)
+    if out_skip_re.search(line): continue
+    am = arrow_re.search(line)
+    im = am or ip_re.search(line)
     if not im: continue
     #  CDN-ГАРД: edge-IP прокси-сетей не кандидаты на бан (self-DoS)
     if _in_cdn(im.group(1)): continue
@@ -1665,7 +1719,15 @@ _ab_set_sync()
     # user_ip_whitelist (sys.path + импорт chimera); репо переехал/модуля
     # нет → || true, молча (сет жив, снапшот обновится с TUI-стороны).
     _installer = _installer_path_cron()
-    lines = (["#!/bin/bash", "python3 - <<'PYEOF'"]
+    #  PATH-фрилос (багрепорт 16.12.2026): cron Debian 13 даёт задачам
+    # PATH=/usr/bin:/bin, а ufw/iptables/ipset — в /usr/sbin: 12 крашей
+    # FileNotFoundError('iptables') в /var/log/xray-autoban.log, баны не
+    # применялись, autoban.json не сохранялся. Обёртка обязана ставить
+    # полный PATH сама (по образцу /etc/cron.d/certbot — и в cron-файле).
+    _full_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    lines = (["#!/bin/bash",
+              f'export PATH="{_full_path}"',
+              "python3 - <<'PYEOF'"]
              + py_body.splitlines()
              + ["PYEOF",
                 f"python3 -c 'import sys; "
@@ -1676,6 +1738,10 @@ _ab_set_sync()
     sh.write_text("\n".join(lines) + "\n")
     sh.chmod(0o750)
     _XRAY_BAN_CRON.write_text(
+        #  PATH в cron-файле (багрепорт 16.12.2026): Debian-13 cron даёт
+        # задачам PATH=/usr/bin:/bin — как /etc/cron.d/certbot, ставим
+        # полный PATH отдельной строкой (файл парсится cron'ом как env).
+        f"PATH={_full_path}\n"
         f"* * * * * root {sh} >> /var/log/xray-autoban.log 2>&1\n"
     )
     _XRAY_BAN_CRON.chmod(0o644)

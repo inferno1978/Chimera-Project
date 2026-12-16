@@ -1,3 +1,50 @@
+# v44: +23 теста — fix(bugreport-16122026): внешний багрепорт пользователя,
+# 9 позиций по итогам живого расследования на Debian 13 (1 vCPU, Mode A):
+# (R1-1, критично) cron-скрипт xray-autoban падал с FileNotFoundError
+# 'iptables' — cron Debian 13 даёт PATH=/usr/bin:/bin, а ufw/iptables/
+# ipset в /usr/sbin: обёртка xray-autoban.sh и /etc/cron.d/xray-autoban
+# ставят полный PATH, fw_ban в py_body резолвит бинарри через _bin()
+# (абсолютные пути) и не роняет прогон до сохранения autoban.json;
+# (R2-1, критично) auto_wl в cron-шаблоне умирал на Режиме A —
+# chain_nodes: null (.get(..., []) → None → TypeError) + import re as
+# _re ВНУТРИ цикла → NameError в блоках собственных IP → auto_wl пуст →
+# сервер забанил сам себя; or [] + модульный re;
+# (R2-2) парсер error.log считал атакой штатные app/proxyman/outbound
+# обрывы (сокет <SERVER>:443-><CLIENT>:port, первый IPv4 — свой адрес;
+# 15 из 23 матчей — ложные): исходящий шум (proxyman/outbound,
+# proxy/freedom, common/mux) не считаем, в стрелочных строках атакующий
+# — адрес ПОСЛЕ стрелки; TUI-путь и cron-шаблон;
+# (R2-3) автообновление не перегенерировало установленный
+# /usr/local/bin/xray-autoban.sh (генератор интерполирует логику при
+# установке): post-update хук _refresh_generated_crons в updater_heal
+# (cron-файл существует → перегенерация с порогами из autoban.json,
+# гард CHIMERA_TEST_ISOLATE);
+# (R1-2) _steady_and_peak: отбрасывание разгона захватывало сам замер
+# на быстром канале (55 из 60 MB за 0.5 c + хвостовой поток → avg 16-50
+# Mbps при peak 400-480) — гард доли RAMP_DISCARD_MAX_SHARE=0.5 +
+# peak-санити в measure_once (пик ≥ 2.5× critical-границы → не красный);
+# (R1-4) alert_consecutive=2 пропускал одиночный critical после
+# degraded (degraded — штатное состояние гигабитной ноды при
+# normal=1000, медиана лёгкой пробы 940): красный требует N критичных
+# ПОДРЯД, жёлтый (opt-in) — как раньше;
+# (R1-3) самоколлизия sample/report в :00 (14 TLS-потоков на 1 vCPU,
+# медиана :00-проб 621 против 971 Mbps на :30): flock в обёртках
+# (проба -n пропускается, полный замер -w 120 ждёт) + разнос минут
+# (sample 2-59/N, report :15, update_scheduler --check с :00 на :04);
+# (R1-5) smt_spread считался суточным перепадом core_max/core_min, а
+# не внутрисэмпловым разбросом между ядрами (1 vCPU: 30.8% вечером
+# против 0.3% ночью ложно давали «SMT-соседа» и совет «просить
+# физические ядра»): внутрисэмпловый max(core_max-core_min) ≥ 15 +
+# per-core поля только при len(per) ≥ 2; тикет: «хроническая» только
+# при boot_steal ≥ warn 3%, stolen_share гейтится busy ≥ 5%, тема —
+# OPSEC (только IP/hostname, без label с доменом VPN-сервера);
+# (R1-6) uninstall_warp не снимал автономные кроны
+# warp-curated-lists-sync / warp-scan-pools-sync (ежедневные GitHub-
+# запросы на ноде без WARP) — снимает, кэши сохраняются.
+# Тесты: test_autoban +7 (PATH/_bin/auto_wl-фрагмент/парсер), test_
+# bandwidth_monitor +10, test_updater_heal +5, test_steal_monitor +13,
+# test_warp_install +1, test_update_scheduler 6 обновлены (смещённые
+# выражения). Модули манифеста не менялись — список прежний (376).
 # v43: +2 теста — fix(tests-drift/leak): три гейт-модуля догоняют
 # продуктовую волну v37 (7a432480, багрепорт 14.12.2026) + зачистка
 # 7 LEAK волны v41 (c38340b8): полный прогон 376 модулей дал 3

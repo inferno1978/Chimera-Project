@@ -1041,7 +1041,8 @@ class TestIdentityCanon(StealMonitorTestBase):
 
     def test_report_canon_recommendations_and_ticket_no_dup(self):
         """Рекомендации/тикет-блок: метка без «(ip)»-дубля; тема тикета —
-        «на VM NL · node-nl.example.com [203.0.113.40]»."""
+        OPSEC (багрепорт 16.12.2026): только IP/hostname, без метки
+        с доменом — peer с host-доменом идентифицируется hostname."""
         self._seed_canon_day()
         with patch.object(sm, "_hostname", return_value="srv-ru1"), \
              patch.object(sm, "_detect_local_ip", return_value="203.0.113.10"):
@@ -1049,13 +1050,17 @@ class TestIdentityCanon(StealMonitorTestBase):
         self.assertIn("🔴 NL · node-nl.example.com [203.0.113.40]:", text)
         self.assertNotIn("NL · node-nl.example.com [203.0.113.40] "
                          "(node-nl.example.com)", text)
-        self.assertIn("на VM NL · node-nl.example.com [203.0.113.40] — "
+        # OPSEC: в теме — только hostname (ip-идентификатор peer — домен,
+        # не IPv4), метка/домен в тему не подставляются
+        self.assertIn("на VM vm134610 — "
                       "требуется миграция", text)
-        # полный идентифатор VM — в теле тикета (IP, hostname)
+        self.assertNotIn("на VM NL · node-nl.example.com", text)
+        # полный идентификатор VM — в теле тикета (IP, hostname)
         self.assertIn("IP node-nl.example.com, hostname vm134610", text)
 
     def test_ticket_subject_old_label_keeps_ip(self):
-        """Старый ident (голый label) → IP в теме тикета как раньше."""
+        """Старый ident (голый label) → OPSEC-тема: IP + hostname,
+        метка ноды в тему не попадает (багрепорт 16.12.2026)."""
         ident = {"label": "NL", "ip": "203.0.113.30", "hostname": "vm134610"}
         stats = {"n_ok": 50, "avg": 12.0, "p95": 14.0, "peak": 16.0,
                  "peak_ts": time.time(), "busy_avg": 10.0,
@@ -1063,8 +1068,13 @@ class TestIdentityCanon(StealMonitorTestBase):
                  "stolen_share": 55.0, "hourly": {"18": (12.0, 10)},
                  "smt_spread": False, "load_max": 2.0}
         txt = sm._ticket_block("nl1", "vm134610", stats, "crit", ident=ident)
-        self.assertIn("на VM NL (203.0.113.30) — требуется миграция", txt)
-
+        self.assertIn("на VM 203.0.113.30 (vm134610) — требуется миграция", txt)
+        self.assertNotIn("на VM NL", txt)
+        # warn-ветка — тот же OPSEC-канон
+        txt_warn = sm._ticket_block("nl1", "vm134610", stats, "warn",
+                                    ident=ident)
+        self.assertIn("на VM 203.0.113.30 (vm134610) — просьба", txt_warn)
+        self.assertNotIn("на VM NL", txt_warn)
 
 class TestTgChunks(StealMonitorTestBase):
 
@@ -1128,3 +1138,128 @@ class TestIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Багрепорт 16.12.2026 (внешний, R1-5): smt_spread — внутрисэмпловый
+#  разброс; per-core поля только мультиядерным; формулировки тикета
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestSmtSpreadIntrasample(StealMonitorTestBase):
+    """smt_spread = разброс между ядрами В ОДИН момент времени, а не
+    суточный перепад steal: на 1 vCPU (core_max==core_min в каждом
+    сэмпле) суточные 30.8%/0.3% ложно давали «SMT-соседа»."""
+
+    def test_single_cpu_daily_swing_not_smt(self):
+        rows = [_mk_sample(0.3, core_max=0.3, core_min=0.3),
+                _mk_sample(3.7, core_max=3.7, core_min=3.7),
+                _mk_sample(30.77, core_max=30.8, core_min=30.8)]
+        st = sm.compute_stats(rows)
+        self.assertFalse(st["smt_spread"],
+                         "суточный перепад на 1 vCPU ложно помечен "
+                         "SMT-разбросом (багрепорт 16.12.2026)")
+
+    def test_real_intrasample_gap_is_smt(self):
+        rows = [_mk_sample(10.0, core_max=30.8, core_min=0.3)]
+        st = sm.compute_stats(rows)
+        self.assertTrue(st["smt_spread"])
+
+    def test_multicore_even_steal_daily_swing_not_smt(self):
+        """Мультиядерная VM с ровным per-core steal: суточный перепад
+        20/2 больше НЕ маркируется SMT (макс. внутрисэмпловый 0.4)."""
+        rows = [_mk_sample(2.0, core_max=2.1, core_min=1.9),
+                _mk_sample(20.0, core_max=20.2, core_min=19.8)]
+        st = sm.compute_stats(rows)
+        self.assertFalse(st["smt_spread"])
+
+    def test_legacy_single_cpu_samples_handled(self):
+        """Старые сэмплы 1-vCPU нод (core_max==core_min в каждом) —
+        обратная совместимость агрегации: smt_spread False."""
+        rows = [_mk_sample(5.0, core_max=5.0, core_min=5.0)]
+        st = sm.compute_stats(rows)
+        self.assertFalse(st["smt_spread"])
+
+
+class TestRecordNodeSamplePercpuGate(StealMonitorTestBase):
+    """per-core поля пишутся только при len(per) >= 2: на 1 vCPU они
+    лишь кормили агрегацию фантомным «разбросом»."""
+
+    @staticmethod
+    def _cpu_ticks(steal: int) -> list:
+        # [user, nice, system, idle, iowait, irq, softirq, steal, guest, gnice]
+        return [100, 0, 100, 1000, 10, 0, 0, steal, 0, 0]
+
+    def _record(self, ncpu: int):
+        prev = {"ts": 1, "cpu": self._cpu_ticks(0),
+                "percpu": [self._cpu_ticks(0) for _ in range(ncpu)]}
+        cur = {"cpu": self._cpu_ticks(60),
+               "percpu": [self._cpu_ticks(60) for _ in range(ncpu)]}
+        cfg = {**sm.DEFAULT_CONFIG, "alerts_enabled": False}
+        return sm._record_node_sample("local", "srv", cur, 0.5, 864000.0,
+                                      {"local": prev}, cfg, {}, [])
+
+    def test_single_cpu_no_core_fields(self):
+        rec = self._record(1)
+        self.assertIsNotNone(rec)
+        self.assertNotIn("core_max", rec)
+        self.assertNotIn("core_min", rec)
+
+    def test_dual_cpu_writes_core_fields(self):
+        rec = self._record(2)
+        self.assertIsNotNone(rec)
+        self.assertIn("core_max", rec)
+        self.assertIn("core_min", rec)
+
+
+class TestTicketWording(StealMonitorTestBase):
+    """R1-5.2: формулировки авто-тикета — «хроническая» только при
+    предупредительном boot-avg; stolen_share гейтится busy ≥ 5%."""
+
+    _BASE_STATS = {"n_ok": 50, "avg": 12.0, "p95": 14.0, "peak": 16.0,
+                   "peak_ts": time.time(), "busy_avg": 10.0,
+                   "boot_steal": 9.0, "boot_busy": 12.0,
+                   "uptime_s": 864000, "stolen_share": 55.0,
+                   "hourly": {"18": (12.0, 10)}, "smt_spread": False,
+                   "load_max": 2.0}
+
+    def test_boot_steal_low_not_chronic(self):
+        """boot_steal 1.42% (ниже warn 3%) — «хроническая» не пишется."""
+        stats = {**self._BASE_STATS, "boot_steal": 1.42}
+        txt = sm._ticket_block("nl1", "vm134610", stats, "crit",
+                               ident={"ip": "203.0.113.30",
+                                      "hostname": "vm134610"})
+        self.assertIn("1.42%", txt)
+        self.assertNotIn("проблема хроническая", txt)
+
+    def test_boot_steal_high_chronic(self):
+        stats = {**self._BASE_STATS, "boot_steal": 9.0}
+        txt = sm._ticket_block("nl1", "vm134610", stats, "crit",
+                               ident={"ip": "203.0.113.30",
+                                      "hostname": "vm134610"})
+        self.assertIn("проблема хроническая", txt)
+
+    def test_stolen_share_gated_on_idle_vm(self):
+        """Почти простаивающая VM (busy 1.7%, stolen_share 59%) — долю
+        «забрал ~59% желаемого CPU» в тикет не пишем (неубедительно)."""
+        stats = {**self._BASE_STATS, "busy_avg": 1.7, "stolen_share": 59.0}
+        txt = sm._ticket_block("nl1", "vm134610", stats, "crit",
+                               ident={"ip": "203.0.113.30",
+                                      "hostname": "vm134610"})
+        self.assertNotIn("желаемого CPU", txt)
+
+    def test_stolen_share_kept_on_busy_vm(self):
+        stats = {**self._BASE_STATS, "busy_avg": 12.0, "stolen_share": 55.0}
+        txt = sm._ticket_block("nl1", "vm134610", stats, "crit",
+                               ident={"ip": "203.0.113.30",
+                                      "hostname": "vm134610"})
+        self.assertIn("желаемого CPU-времени", txt)
+
+    def test_report_stolen_share_gate_too(self):
+        """Тот же гард в дневном отчёте (_node_block)."""
+        stats = {**self._BASE_STATS, "busy_avg": 1.7, "stolen_share": 59.0,
+                 "n_err": 0, "iowait_avg": 0.1, "steal_t": 1500,
+                 "busy_t": 1000, "total_t": 100000, "load_max": 2.0}
+        cfg = {**sm.DEFAULT_CONFIG}
+        lines = sm._node_block("nl1", "vm134610", stats, "crit", [], cfg)
+        joined = "\n".join(lines)
+        self.assertNotIn("желаемого CPU", joined)

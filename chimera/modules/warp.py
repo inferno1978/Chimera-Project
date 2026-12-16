@@ -1407,6 +1407,20 @@ def uninstall_warp() -> bool:
         _engine.uninstall_cron()
     except Exception:  # noqa: BLE001 — движка может не быть (старая установка)
         pass
+    # 3) Автономные кроны курируемых списков и пулов сканирования
+    #    (багрепорт 16.12.2026): после удаления WARP оба cron-файла
+    #    (/etc/cron.d/warp-curated-lists-sync 04:17 и
+    #    /etc/cron.d/warp-scan-pools-sync 04:23) продолжали ежедневно
+    #    дёргать GitHub за кэшами, которые больше некому потреблять.
+    #    Кэши СОХНАНЯЕМ — переустановка не будет качать заново (как с
+    #    wgcf-account.toml); модулей может не быть в старых установках.
+    for _mod_name in ("warp_curated_lists", "warp_scan_pools"):
+        try:
+            _mod = __import__(f"chimera.modules.{_mod_name}",
+                              fromlist=["_manage_cron"])
+            _mod._manage_cron(False)
+        except Exception:  # noqa: BLE001
+            pass
     WG_CONFIG.unlink(missing_ok=True)
     ORIG_ROUTE_FILE.unlink(missing_ok=True)
 
