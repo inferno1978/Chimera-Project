@@ -185,7 +185,9 @@ class TestFetchMirrors(unittest.TestCase):
 class TestRanges(_TmpPaths):
     def test_defaults_empty_cache(self):
         cache = wsp._cache_load()
-        self.assertEqual(cache, {"pools": [], "auto": wsp.DEFAULT_AUTO})
+        # pools_v6 — с багрепорта 16.12.2026: v6-пулы лежат рядом с v4
+        self.assertEqual(cache, {"pools": [], "pools_v6": [],
+                                 "auto": wsp.DEFAULT_AUTO})
         self.assertTrue(wsp.DEFAULT_AUTO)  # авто ВКЛ по умолчанию
 
     def test_get_ranges_static_only_when_no_cache(self):

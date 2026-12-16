@@ -1153,6 +1153,26 @@ def _default_route_args() -> list[str] | None:
     return None
 
 
+def _default_route_args_v6() -> list[str] | None:
+    """v6-зеркало _default_route_args (багрепорт 16.12.2026): `ip -6 route
+    show default` → ['via', GW, 'dev', IF] / ['dev', IF]. None — годного
+    v6-дефолта нет (нет транзита — v6-кандидата и не должно быть)."""
+    r = _run(["ip", "-6", "route", "show", "default"], capture=True, check=False)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    for line in r.stdout.splitlines():
+        if _warp_iface_name() in line:
+            continue  # дефолт через прод-туннель (FULL) не годится
+        parts = line.split()
+        if "dev" not in parts or parts.index("dev") + 1 >= len(parts):
+            continue
+        dev = parts[parts.index("dev") + 1]
+        if "via" in parts and parts.index("via") + 1 < len(parts):
+            return ["via", parts[parts.index("via") + 1], "dev", dev]
+        return ["dev", dev]
+    return None
+
+
 def _live_tunnel_v4() -> str | None:
     """IPv4 живого прод-интерфейса (конфиг addressless — адрес добавлен
     руками). None, если интерфейса/адреса нет."""
@@ -1261,7 +1281,9 @@ class WGProbeSession:
             self.setup_error = f"некорректный endpoint {self.endpoint!r}"
             return
         self.host, self.port = host, port
-        self.candidate = f"{host}:{port}"
+        # wg set требует скобки для v6-эндпоинта ([2606:...]:2408);
+        # host без скобок живёт отдельно — для маршрутов/сокетов.
+        self.candidate = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
         if not _command_exists("ip") or not _command_exists(_wg_bin()):
             self.setup_error = f"нет утилит ip/{_wg_bin()} — проба невозможна"
             return
@@ -1296,14 +1318,15 @@ class WGProbeSession:
             return
         self._link_added = True
 
-        # 3. ключи + пир-кандидат (allowed-ips 0.0.0.0/0 — маршрутизацию
-        #    делаем сами; keepalive=1 форсирует initiation в пределах секунды)
+        # 3. ключи + пир-кандидат (allowed-ips 0.0.0.0/0,::/0 — v4 и v6:
+        #    маршрутизацию делаем сами; keepalive=1 форсирует initiation
+        #    в пределах секунды)
         set_args = [_wg_bin(), "set", PROBE_IFACE,
                     "listen-port", "0",
                     "private-key", keyfile,
                     "peer", self.pub,
                     "endpoint", self.candidate,
-                    "allowed-ips", "0.0.0.0/0",
+                    "allowed-ips", "0.0.0.0/0,::/0",
                     "persistent-keepalive", "1"]
         set_args.extend(_awg_probe_junk_args())
         r_set = _run(set_args, capture=True, check=False)
@@ -1316,25 +1339,46 @@ class WGProbeSession:
             self._teardown()
             return
 
-        # 4-6. адрес / MTU / up
+        # 4-6. адрес (v4 + v6, если он есть в конфиге туннеля) / MTU / up
         _run_ip_tolerant(["ip", "addr", "add", f"{self.src_v4}/32", "dev", PROBE_IFACE])
+        _v6_tun = _warp_addr_v4_v6(self.fields)[1]
+        if _v6_tun:
+            # v6-адрес туннеля: у v6-кандидата handshake идёт с v6-адреса
+            _run_ip_tolerant(["ip", "-6", "addr", "add", f"{_v6_tun}/128",
+                              "dev", PROBE_IFACE])
         mtu = str((self.fields or {}).get("mtu") or "").strip()
         if mtu.isdigit():
             _run_ip_tolerant(["ip", "link", "set", PROBE_IFACE, "mtu", mtu])
         _run_ip_tolerant(["ip", "link", "set", PROBE_IFACE, "up"])
 
-        # 7. host-маршрут до кандидата через исходный шлюз — только если
-        #    FULL сейчас заворачивает его /1-маршрутом в прод-туннель
-        r_get = _run(["ip", "route", "get", self.host], capture=True, check=False)
-        if r_get.returncode == 0 and _warp_iface_name() in (r_get.stdout or ""):
-            gw = _default_route_args()
-            if gw:
-                if _run_ip_tolerant(["ip", "route", "add", f"{self.host}/32"] + gw):
-                    self._del_routes.append(
-                        ["ip", "route", "del", f"{self.host}/32"])
-            else:
-                info("Исходный шлюз не определён — handshake wg-probe может "
-                     "уйти через прод-туннель (FULL).")
+        # 7. host-маршрут до кандидата через исходный шлюз (семейно-осознанно:
+        #    v6 — `ip -6 ... /128`) — только если FULL сейчас заворачивает
+        #    его split-маршрутом в прод-туннель
+        if ":" in (self.host or ""):
+            r_get = _run(["ip", "-6", "route", "get", self.host],
+                         capture=True, check=False)
+            if r_get.returncode == 0 and _warp_iface_name() in (r_get.stdout or ""):
+                gw = _default_route_args_v6()
+                if gw:
+                    if _run_ip_tolerant(
+                            ["ip", "-6", "route", "add", f"{self.host}/128"] + gw):
+                        self._del_routes.append(
+                            ["ip", "-6", "route", "del", f"{self.host}/128"])
+                else:
+                    info("Исходный v6-шлюз не определён — handshake wg-probe может "
+                         "уйти через прод-туннель (FULL v6).")
+        else:
+            r_get = _run(["ip", "route", "get", self.host],
+                         capture=True, check=False)
+            if r_get.returncode == 0 and _warp_iface_name() in (r_get.stdout or ""):
+                gw = _default_route_args()
+                if gw:
+                    if _run_ip_tolerant(["ip", "route", "add", f"{self.host}/32"] + gw):
+                        self._del_routes.append(
+                            ["ip", "route", "del", f"{self.host}/32"])
+                else:
+                    info("Исходный шлюз не определён — handshake wg-probe может "
+                         "уйти через прод-туннель (FULL).")
 
         # 8. резервный маршрут данных 1.1.1.1/32 через wg-probe (replace;
         #    прежний /32, если был, восстанавливается в teardown)
@@ -1415,7 +1459,7 @@ class WGProbeSession:
              capture=True, quiet=True, check=False)
         args = [wg, "set", PROBE_IFACE, "peer", self.pub,
                 "endpoint", self.candidate or "",
-                "allowed-ips", "0.0.0.0/0",
+                "allowed-ips", "0.0.0.0/0,::/0",
                 "persistent-keepalive", "1"]
         args.extend(_awg_probe_junk_args())
         _run(args, capture=True, quiet=True, check=False)
@@ -1803,7 +1847,11 @@ def evaluate_endpoint(endpoint: str, settings: dict | None = None,
     Прод wg-warp не трогается: L2-L4 идут через временный wg-probe
     (таблица 304 / правило 139), поднимаемый и сносимый внутри
     WGProbeSession (гарантированный teardown — try/finally в __exit__).
-    Результат пишется в отчёт (дедуп по endpoint) + журнал ('probe')."""
+    Результат пишется в отчёт (дедуп по endpoint) + журнал ('probe').
+
+    Endpoint нормализуется в каноническую форму (warp._normalize_endpoint_str:
+    v6 — в скобках '[v6]:порт'); кривой формат — сразу unverified, без
+    поднятия wg-probe."""
     t_total = time.perf_counter()
     settings = settings if settings is not None else settings_load()
     if with_speed is None:
@@ -1812,6 +1860,24 @@ def evaluate_endpoint(endpoint: str, settings: dict | None = None,
         with_tg = bool(settings.get("tg_enabled"))
     res = HealthResult(endpoint=str(endpoint))
     fields = fields if fields is not None else _warp_fields()
+
+    # Каноническая форма (багрепорт 16.12.2026): v6 — только в скобках;
+    # отчёт/журнал/список выбора оперируют единым видом строки.
+    norm = None
+    try:
+        norm = _warp_mod()._normalize_endpoint_str(str(endpoint))
+    except Exception:  # noqa: BLE001 — warp.py старой версии без хелпера
+        norm = None
+    if norm is None:
+        res.reason = (f"некорректный endpoint {endpoint!r} "
+                      "(ожидается ip:port / [ipv6]:port / домен:порт)")
+        res.recommendation = _recommendation(res)
+        res.details["l2"] = {"status": "unverified", "reason": res.reason}
+        if persist:
+            _persist_result(res)
+        return res
+    endpoint = norm
+    res.endpoint = norm
 
     if not _command_exists("ip") or not _command_exists(_wg_bin()):
         res.reason = f"нет утилит ip/{_wg_bin()} — проверка невозможна"
@@ -2166,8 +2232,18 @@ def _section_title(title: str) -> str:
 def _scan_candidate_hosts(limit: int = 220) -> list[str]:
     """Хосты для TCP-разведки: live-пулы warp_scan_pools (автообновляемые,
     идея warpscout) → статический базис warp.WARP_SCAN_RANGES → fallback.
-    Из каждой /24 — 2-4 случайных хоста (Anycast: весь /24 — одна
-    логическая точка входа CF; канон _select_scan_targets в warp.py)."""
+    Из каждой /24 — 3-6 случайных хоста (Anycast: весь /24 — одна
+    логическая точка входа CF; канон _select_scan_targets в warp.py —
+    диапазон warp.WARP_HOSTS_PER_SUBNET, не локальный хардкод).
+
+    v6 (багрепорт 16.12.2026): при наличии v6-транзита на сервере
+    (warp._server_has_ipv6) — по 3-6 случайных адресов из каждого пула
+    /48 (warp_scan_pools.get_scan_ranges_v6: блок poolsV6 warpscout +
+    статика CF; /48 нельзя .hosts() — 2^80 адресов, случайный сэмплинг
+    как у warpscout; диапазон — warp.WARP_V6_HOSTS_PER_POOL), в конец
+    списка; v4 НЕ вытесняет v6: v4-цикл ограничен бюджетом limit-12
+    (резерв под v6-хвост: 2 пула × до 6 адресов), общий лимит держит
+    финальный срез [:limit]."""
     ranges: tuple | list = ()
     try:
         from chimera.modules import warp_scan_pools
@@ -2180,6 +2256,15 @@ def _scan_candidate_hosts(limit: int = 220) -> list[str]:
         except Exception:
             ranges = ()
     hosts: list[str] = []
+    # Диапазон «хостов на /24» — константа warp-модуля (канон
+    # _select_scan_targets; после её смены в warp.py — без правок здесь).
+    try:
+        v4_lo, v4_hi = getattr(_warp_mod(), "WARP_HOSTS_PER_SUBNET", (3, 6))
+    except Exception:
+        v4_lo, v4_hi = 3, 6
+    # Бюджет v4: limit − 12 (резерв под v6-хвост: 2 пула × до 6 адресов) —
+    # иначе заполненный v4-кэш пулов вытеснял бы v6 из глубокого скана.
+    v4_budget = max(1, limit - 12)
     for cidr in ranges:
         try:
             net = ipaddress.ip_network(cidr, strict=False)
@@ -2188,10 +2273,30 @@ def _scan_candidate_hosts(limit: int = 220) -> list[str]:
         pool = list(net.hosts())
         if not pool:
             continue
-        k = min(len(pool), random.randint(2, 4))
+        k = min(len(pool), random.randint(v4_lo, v4_hi))
         hosts.extend(str(h) for h in random.sample(pool, k))
-        if len(hosts) >= limit:
+        if len(hosts) >= v4_budget:
             break
+    # v6-хвост: гейт — реальный v6-транзит сервера (без него сканить v6
+    # бессмысленно: зонды уйдут в чёрную дыру без маршрута)
+    try:
+        warp = _warp_mod()
+        if warp._server_has_ipv6():
+            from chimera.modules import warp_scan_pools
+            for cidr in warp_scan_pools.get_scan_ranges_v6() or ():
+                try:
+                    net = ipaddress.ip_network(cidr, strict=False)
+                except ValueError:
+                    continue
+                host_bits = net.max_prefixlen - net.prefixlen
+                if host_bits <= 0:
+                    continue
+                for _ in range(random.randint(*warp.WARP_V6_HOSTS_PER_POOL)):
+                    offset = random.getrandbits(host_bits)
+                    hosts.append(
+                        str(ipaddress.ip_address(int(net.network_address) + offset)))
+    except Exception:  # noqa: BLE001 — v6 — лучший-эффорт, не рвёт v4-разведку
+        pass
     if not hosts:
         for ep in _fallback_endpoints():
             host, _p = _parse_endpoint_host_port(ep)
@@ -2202,14 +2307,20 @@ def _scan_candidate_hosts(limit: int = 220) -> list[str]:
 
 def _aggregate_best_per_subnet(rows: list[dict]) -> list[dict]:
     """Лучший (минимальный RTT) эндпоинт на каждую /24, сортировка по RTT
-    (канон aggregate_best_per_subnet в warp_subnet_table)."""
+    (канон aggregate_best_per_subnet в warp_subnet_table). v6-хосты
+    (багрепорт 16.12.2026) группируются по /48 своего пула: случайные
+    адреса внутри одного anycast-/48 по /24-ключу разлетелись бы по
+    «разным подсетям»."""
     best: dict[str, dict] = {}
     for r in rows or []:
         host = r.get("host") or ""
         if not host:
             continue
         try:
-            key = str(ipaddress.ip_network(f"{host}/24", strict=False))
+            if ":" in host:
+                key = str(ipaddress.ip_network(f"{host}/48", strict=False))
+            else:
+                key = str(ipaddress.ip_network(f"{host}/24", strict=False))
         except ValueError:
             continue
         cur = best.get(key)

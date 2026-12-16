@@ -124,6 +124,7 @@ from chimera.modules.warp_curated_lists import (
 from chimera.modules.warp_scan_pools import (
     STATIC_SCAN_RANGES as WARP_SCAN_RANGES,
     get_scan_ranges,
+    get_scan_ranges_v6,
     ensure_pools_ready,
     scan_pools_auto,
     do_manage_scan_pools,
@@ -350,37 +351,20 @@ WG_CONFIG_ENDPOINT_BACKUP = Path("/etc/wireguard/wg-warp.conf.endpoint-backup")
 
 # УТ-12: единый список портов — используется и при массовом сканировании,
 # и при точечном зонде конкретного (текущего/ручного/исторического) Endpoint.
-# Полный список UDP-портов, поддерживаемых Cloudflare WARP (WireGuard):
+# Багрепорт 16.12.2026 («сканировать по всем портам»): полный официальный
+# список UDP-портов Cloudflare WARP из документации Cloudflare One (59, по
+# возрастанию) —
 # https://developers.cloudflare.com/cloudflare-one/connections/connect-devices/warp/warp-modes/
-# Дополнительно оставлены 1701 (L2TP) и 4500 (IPsec NAT-T) — на некоторых
-# хостингах WARP работает через них (неофициально, но встречается).
+# Прежние 27 портов (2408 + чередные + 500/1701/4500) покрывали не все
+# хостинги: CF держит WARP и на 8886, и на 6666, и на 1010 — скан обязан
+# видеть их все. 1701 (L2TP) и 4500 (IPsec NAT-T) — legacy, входят в
+# официальный список и остаются на хостингах, где WARP ходит через них.
 WARP_SCAN_PORTS: tuple[int, ...] = (
-    2408,   # основной порт WARP (WireGuard)
-    500,    # IPSec NAT-T (fallback)
-    854,    # WARP alternate
-    859,    # WARP alternate
-    864,    # WARP alternate
-    878,    # WARP alternate
-    880,    # WARP alternate
-    890,    # WARP alternate
-    891,    # WARP alternate
-    894,    # WARP alternate (был в старом списке)
-    903,    # WARP alternate
-    908,    # WARP alternate
-    928,    # WARP alternate
-    934,    # WARP alternate
-    939,    # WARP alternate
-    942,    # WARP alternate
-    943,    # WARP alternate
-    945,    # WARP alternate
-    946,    # WARP alternate
-    955,    # WARP alternate
-    968,    # WARP alternate
-    987,    # WARP alternate
-    988,    # WARP alternate
-    1002,   # WARP alternate
-    1701,   # L2TP (legacy, на некоторых хостингах)
-    4500,   # IPsec NAT-T (legacy, на некоторых хостингах)
+    500, 854, 859, 864, 878, 880, 890, 891, 894, 903, 908, 928, 934,
+    939, 942, 943, 945, 946, 955, 968, 987, 988, 1002, 1010, 1014, 1018,
+    1070, 1074, 1180, 1387, 1701, 1843, 2371, 2408, 2506, 3138, 3476,
+    3581, 3854, 4177, 4198, 4233, 4500, 5279, 5956, 6107, 6526, 6666,
+    7156, 7493, 7600, 8262, 8530, 8552, 8600, 8601, 8662, 8854, 8886,
 )
 
 # Диапазоны для автоматического поиска (п.2 ТЗ). Определение ВЫНЕСЕНО в
@@ -388,7 +372,13 @@ WARP_SCAN_PORTS: tuple[int, ...] = (
 # эффективный набор скана теперь live-набор — get_scan_ranges() (пулы
 # warpscout, автообновляемые cron'ом, + статические CF, которых у апстрима
 # нет). Алиас выше сохраняет имя для старых ссылок/тестов.
-WARP_HOSTS_PER_SUBNET = (2, 4)  # случайно 2–4 хоста на /24 (Anycast — весь /24 не нужен)
+# Охват v4 поднят 2–4 → 3–6 хостов на /24 (багрепорт 16.12.2026 «наверняка»):
+# Anycast — весь /24 не нужен, но на потеристых хостингах зонд 2 адресов
+# иногда не встречал ни одного отвечающего.
+WARP_HOSTS_PER_SUBNET = (3, 6)  # случайно 3–6 хостов на /24 (Anycast — весь /24 не нужен)
+# v6-цели: случайные адреса внутри каждого пула /48 (блок poolsV6 warpscout
+# + статика CF, см. get_scan_ranges_v6). /48 — anycast, весь /48 не нужен.
+WARP_V6_HOSTS_PER_POOL = (3, 6)  # случайных адресов в каждом v6-пуле (/48 — anycast, весь /48 не нужен)
 
 
 def _build_fallback_endpoints() -> tuple[str, ...]:
@@ -609,16 +599,20 @@ def _load_original_route() -> Optional[tuple[Optional[str], str]]:
     return (gw, dev) if dev else None
 
 
-def _protective_route_cmd(cidr: str, orig_gw: Optional[str], orig_if: str) -> list[str]:
-    """argv для `ip route add` защитного маршрута: через реальный шлюз
+def _protective_route_cmd(cidr: str, orig_gw: Optional[str], orig_if: str,
+                          family: int = 4) -> list[str]:
+    """argv для `ip route add` защитного маршрута (семейно-осознанно:
+    family=6 → `ip -6 route add`; вызов сам подставляет /32 для v4-хоста
+    и /128 для v6 — см. _ensure_endpoint_route): через реальный шлюз
     (с onlink — почему флаг безусловен, см. докстринг _warp_apply_full_mode)
     либо, для on-link дефолта без via, напрямую в интерфейс
     (`ip route add X dev IF` — воспроизводит семантику исходного дефолта,
     просто более конкретным префиксом, поэтому гарантированно выигрывает
     у split-default через wg-warp по longest-prefix-match)."""
+    ip_cmd = ["ip", "-6"] if family == 6 else ["ip"]
     if orig_gw:
-        return ["ip", "route", "add", cidr, "via", orig_gw, "dev", orig_if, "onlink"]
-    return ["ip", "route", "add", cidr, "dev", orig_if]
+        return ip_cmd + ["route", "add", cidr, "via", orig_gw, "dev", orig_if, "onlink"]
+    return ip_cmd + ["route", "add", cidr, "dev", orig_if]
 
 
 def _route_get(ip: str) -> str:
@@ -638,6 +632,34 @@ def _ensure_original_route() -> Optional[tuple[Optional[str], str]]:
     return fresh if fresh else _load_original_route()
 
 
+def _ensure_original_route_v6() -> Optional[tuple[Optional[str], str]]:
+    """v6-зеркало _ensure_original_route для защитного маршрута к
+    v6-эндпоинту: живой `ip -6 route show default` → (gw, dev); нет
+    default-маршрута v6 → None. gw может быть None (on-link — часть
+    провайдеров раздаёт v6 без явного шлюза).
+
+    В отличие от v4, НЕ читает/пишет ORIG_ROUTE_FILE: тот хранит
+    MAIN_GW/MAIN_IF v4-дефолта; v6-дефолт читается живьём каждый раз —
+    v6-транзит появляется/исчезает на живом сервере чаще, чем меняется
+    v4-провайдер (тоннели, ULA-острова awg), а захват «на будущее» до
+    подъёма туннеля здесь не критичен: нет v6-дефолта → нет и v6-петли."""
+    r = _run(["ip", "-6", "route", "show", "default"],
+             capture=True, quiet=True, check=False)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    for line in r.stdout.splitlines():
+        if WG_INTERFACE in line.lower():
+            continue
+        parts = line.split()
+        if "dev" not in parts or parts.index("dev") + 1 >= len(parts):
+            continue
+        dev = parts[parts.index("dev") + 1]
+        if "via" in parts and parts.index("via") + 1 < len(parts):
+            return parts[parts.index("via") + 1], dev
+        return None, dev  # on-link v6-дефолт: шлюза нет, интерфейс известен
+    return None
+
+
 def _get_warp_endpoint() -> Optional[str]:
     """Извлекает IP эндпоинта Cloudflare из сгенерированного конфига — для
     построения защитного маршрута в ядре (см. _ensure_endpoint_route()).
@@ -655,16 +677,20 @@ def _get_warp_endpoint() -> Optional[str]:
     DNS-резолв используется ИСКЛЮЧИТЕЛЬНО для построения маршрута в ядре:
     результат никогда не записывается обратно в Endpoint конфига и не
     кешируется в state.json — живёт только в памяти на время вызова."""
+    import ipaddress
     if not WG_CONFIG.exists():
         return None
     m = re.search(r"^Endpoint\s*=\s*(\S+)", WG_CONFIG.read_text(), re.MULTILINE)
     if not m:
         return None
-    host = m.group(1).rsplit(":", 1)[0].strip()
+    host = m.group(1).rsplit(":", 1)[0].strip().strip("[]")
     if not host:
         return None
-    if re.match(r"^[\d.]+$", host):
+    try:
+        ipaddress.ip_address(host)  # литерал v4/v6 — как есть (без скобок)
         return host
+    except ValueError:
+        pass
     try:
         return socket.gethostbyname(host)
     except OSError as e:
@@ -705,7 +731,13 @@ def _ensure_endpoint_route() -> None:
     _warp_apply_full_mode() при каждом применении режима FULL. Не создаёт
     дублирующихся маршрутов, не использует time.sleep(), не проверяет
     handshake WireGuard (это вне её ответственности — только таблица
-    маршрутизации ядра)."""
+    маршрутизации ядра).
+
+    Семейная осознанность (багрепорт 16.12.2026, v6-эндпоинты): для v6
+    endpoint_ip все операции идут через `ip -6` (get/del/add), исходный
+    маршрут — v6-дефолт (_ensure_original_route_v6), хост-префикс — /128
+    вместо /32. Инвариант тот же: v6-хендшейк не должен заворачиваться
+    в wg-warp, который он сам устанавливает."""
     endpoint_raw = _get_warp_endpoint_full()  # "ip:port" как в конфиге, для диагностики
     endpoint_ip = _get_warp_endpoint()
     if not endpoint_ip:
@@ -716,26 +748,39 @@ def _ensure_endpoint_route() -> None:
              f"{WG_INTERFACE} сохраняется.")
         return
 
-    orig = _ensure_original_route()
-    if not orig or not orig[1]:
-        warn(f"Не удалось определить реальный маршрут сервера (ни via-default, "
-             f"ни on-link default) — защитный маршрут к эндпоинту WARP "
-             f"({endpoint_ip}) не добавлен.")
-        return
+    is_v6 = ":" in endpoint_ip
+    ip_cmd = ["ip", "-6"] if is_v6 else ["ip"]
+    if is_v6:
+        orig = _ensure_original_route_v6()
+        if not orig or not orig[1]:
+            warn(f"Нет default-маршрута IPv6 — защитный маршрут к "
+                 f"v6-эндпоинту ({endpoint_ip}) не добавлен.")
+            return
+    else:
+        orig = _ensure_original_route()
+        if not orig or not orig[1]:
+            warn(f"Не удалось определить реальный маршрут сервера (ни via-default, "
+                 f"ни on-link default) — защитный маршрут к эндпоинту WARP "
+                 f"({endpoint_ip}) не добавлен.")
+            return
     orig_gw, orig_if = orig  # orig_gw может быть None (on-link) — это валидно
+    host_prefix = f"{endpoint_ip}/128" if is_v6 else f"{endpoint_ip}/32"
 
     def _current_route_via_kernel() -> str:
-        r = _run(["ip", "route", "get", endpoint_ip], capture=True, quiet=True, check=False)
+        r = _run(ip_cmd + ["route", "get", endpoint_ip],
+                 capture=True, quiet=True, check=False)
         return r.stdout or ""
 
     # Если маршрут к эндпоинту уже существует, но идёт через сам туннель —
     # ip route add ниже просто откажет с "File exists", и петля останется.
     # Сначала убираем неправильный маршрут.
     if WG_INTERFACE in _current_route_via_kernel():
-        _run(["ip", "route", "del", f"{endpoint_ip}/32"], capture=True, quiet=True, check=False)
+        _run(ip_cmd + ["route", "del", host_prefix],
+             capture=True, quiet=True, check=False)
 
     def _try_add() -> tuple[bool, str]:
-        r = _run(_protective_route_cmd(f"{endpoint_ip}/32", orig_gw, orig_if),
+        r = _run(_protective_route_cmd(host_prefix, orig_gw, orig_if,
+                                       family=6 if is_v6 else 4),
                  capture=True, quiet=True, check=False)
         ok = r.returncode == 0 or "File exists" in (r.stderr or "")
         return ok, (r.stderr or "").strip()
@@ -1839,6 +1884,10 @@ def _endpoint_cache_save(endpoints: list[dict], valid: bool) -> bool:
     valid=False — попытка использовать такой кэш в меню даёт предупреждение
     и предложение пересканировать/взять fallback.
 
+    Список ограничен 100 записями (багрепорт 16.12.2026: п.2 сканирует
+    полный список v4+IPv6 — без лимита state.json распухал бы на каждый
+    скан; записи уже отсортированы по score, обрезка — хвост).
+
     Возвращает True/False — вызывающий код в меню (ветка сканирования)
     обязан проверить результат и сделать паузу перед os.system("clear"),
     иначе сообщение об ошибке физически не видно на экране (warn() в этом
@@ -1857,7 +1906,7 @@ def _endpoint_cache_save(endpoints: list[dict], valid: bool) -> bool:
                 content = f.read()
                 state = json.loads(content) if content else {}
                 state[_ENDPOINT_CACHE_KEY] = {
-                    "endpoints": endpoints,
+                    "endpoints": endpoints[:100],
                     "scanned_at": time.time(),
                     "valid": valid,
                 }
@@ -1956,12 +2005,18 @@ def _icmp_probe(host: str, timeout: float = ENDPOINT_ICMP_TIMEOUT) -> bool:
 
 
 def _select_scan_targets(hosts_per_subnet: Optional[tuple[int, int]] = None) -> list[str]:
-    """Из каждой /24 берёт 2–4 случайных хоста (Anycast — сканировать все
+    """Из каждой /24 берёт 3–6 случайных хостов (Anycast — сканировать все
     254 адреса избыточно: весь /24 отвечает с одной логической точки входа
     Cloudflare). .hosts() уже исключает адрес сети и broadcast.
 
     hosts_per_subnet — переопределение диапазона «хостов на /24» (спец.
-    warp-health: параметры сканера; дефолт — WARP_HOSTS_PER_SUBNET)."""
+    warp-health: параметры сканера; дефолт — WARP_HOSTS_PER_SUBNET).
+
+    IPv6 (багрепорт 16.12.2026): если у сервера есть v6-транзит
+    (_server_has_ipv6), добавляются случайные адреса из каждого v6-пула
+    /48 (get_scan_ranges_v6 — блок poolsV6 warpscout + статика CF).
+    /48 нельзя .hosts() (2^80 адресов) — случайный сэмплинг, как у
+    warpscout; Anycast — весь /48 не нужен."""
     import ipaddress
     import random
     lo, hi = hosts_per_subnet or WARP_HOSTS_PER_SUBNET
@@ -1973,7 +2028,69 @@ def _select_scan_targets(hosts_per_subnet: Optional[tuple[int, int]] = None) -> 
             continue
         k = min(len(hosts), random.randint(lo, hi))
         targets.extend(str(h) for h in random.sample(hosts, k))
+    if _server_has_ipv6():
+        for cidr in get_scan_ranges_v6():
+            net = ipaddress.ip_network(cidr, strict=False)
+            host_bits = net.max_prefixlen - net.prefixlen
+            if host_bits <= 0:
+                continue
+            k = random.randint(*WARP_V6_HOSTS_PER_POOL)
+            for _ in range(k):
+                offset = random.getrandbits(host_bits)
+                targets.append(str(ipaddress.ip_address(int(net.network_address) + offset)))
     return targets
+
+
+_WARP_V6_AVAIL: Optional[bool] = None
+
+
+def _server_has_ipv6() -> bool:
+    """Есть ли у сервера реальный IPv6-транзит: default-маршрут v6 И хотя бы
+    один GUA-адрес (fd00::/8 ULA — не считается: ULA-острова awg не дают
+    интернет-транзита). Результат кэшируется на процесс — маршрут меняется
+    редко, а зовётся из каждого скана/пробы.
+
+    Реализация: `ip -6 route show default` (непустой stdout) + `ip -6 addr
+    show scope global` (строки inet6; fe80 link-local и fd00::/8 ULA
+    отсеиваются; блок адресов wg-warp пропускается целиком — туннельный
+    GUA 2606:4700:… не транзит, реальный транзит = внешний интерфейс).
+    Нет утилиты ip / нет v6 — тихо False (v4-скан не страдает)."""
+    global _WARP_V6_AVAIL
+    if _WARP_V6_AVAIL is not None:
+        return _WARP_V6_AVAIL
+    import ipaddress
+    avail = False
+    try:
+        r_route = _run(["ip", "-6", "route", "show", "default"],
+                       capture=True, quiet=True, check=False)
+        if r_route.returncode == 0 and (r_route.stdout or "").strip():
+            r_addr = _run(["ip", "-6", "addr", "show", "scope", "global"],
+                          capture=True, quiet=True, check=False)
+            # Блок адресов wg-warp пропускаем целиком: туннельный GUA
+            # (2606:4700:…) — не транзит. Заголовок «N: <iface>: <flags>»
+            # задаёт интерфейс для inet6-строк ниже него.
+            on_warp_iface = False
+            for line in (r_addr.stdout or "").splitlines():
+                parts = line.strip().split()
+                if parts and parts[0].endswith(":") and parts[0][:-1].isdigit():
+                    on_warp_iface = WG_INTERFACE in line
+                    continue
+                if on_warp_iface:
+                    continue
+                if len(parts) < 2 or parts[0] != "inet6":
+                    continue
+                try:
+                    addr = ipaddress.ip_address(parts[1].split("/")[0])
+                except ValueError:
+                    continue
+                if addr.is_link_local or addr.is_private:
+                    continue  # fe80::/10 и fd00::/8 ULA — не транзит
+                avail = True
+                break
+    except Exception:  # noqa: BLE001 — определение среды, не даём упасть скану
+        avail = False
+    _WARP_V6_AVAIL = avail
+    return avail
 
 
 def _probe_host_all_ports(host: str, ports: tuple[int, ...] = (),
@@ -2042,10 +2159,13 @@ def _scan_warp_endpoints(top: Optional[int] = 5,
 
     scan_ports: tuple[int, ...] = tuple(ports) if ports else WARP_SCAN_PORTS
     timeout = ENDPOINT_TCP_TIMEOUT if tcp_timeout is None else tcp_timeout
-    info(f"Сканирование {len(targets)} адресов Cloudflare WARP "
-         f"(до {len(scan_ports)} портов на хост, таймаут {timeout}с"
+    v6_targets = sum(1 for t in targets if ":" in t)
+    info(f"Сканирование {len(targets)} адресов CF (v4: {len(targets) - v6_targets}, "
+         f"IPv6: {v6_targets}; до {len(scan_ports)} портов на хост, "
+         f"таймаут {timeout}с"
          + (f", early-stop после {early_stop}" if early_stop else "")
-         + ")... Ctrl+C — прервать.")
+         + ")... Ctrl+C — прервать."
+         + ("  IPv6-пулы подключены." if v6_targets else ""))
 
     # Доп. аргументы пробе — ТОЛЬКО когда отличаются от дефолта: патчи
     # _probe_host_all_ports в тестах (test_warp_subnet_table) ждут вызов
@@ -2079,34 +2199,41 @@ def _scan_warp_endpoints(top: Optional[int] = 5,
 
     for r in results:
         r["score"] = round(_score_probe(r), 1)
-        r["endpoint"] = f"{r['host']}:{r['port']}"
+        r["endpoint"] = (f"[{r['host']}]:{r['port']}" if ":" in r["host"]
+                          else f"{r['host']}:{r['port']}")
     results.sort(key=lambda x: x["score"], reverse=True)
     if top is not None:
         results = results[:top]
     top_res = results[:5] if top is None else results
 
     if top_res:
-        success(f"Найдено {len(results)} отвечающих узлов" +
-                (f", в топ-5 — score {top_res[0]['score']}–{top_res[-1]['score']}."
-                 if top is not None else "."))
+        # Разбивка по семьям (багрепорт 16.12.2026): v6-кандидаты в списке
+        # видны по скобочному адресу, отдельно не помечаются.
+        v4_cnt = sum(1 for r in results if ":" not in r["host"])
+        v6_cnt = len(results) - v4_cnt
+        success(f"Найдено {len(results)} отвечающих узлов (v4: {v4_cnt}, "
+                 f"IPv6: {v6_cnt})"
+                 + (f", лучший score {top_res[0]['score']}–{top_res[-1]['score']}."
+                    if top is not None else "."))
     else:
         warn("Сканирование не нашло ни одного отвечающего узла.")
     return results
 
 
 def _probe_single_endpoint(endpoint: str) -> dict:
-    """Дешёвый ПРЕДФИЛЬТР одного 'ip:port' (текущий / из истории / fallback):
-    TCP-RTT на указанный порт + ICMP (п.7 ТЗ). С bug 1.4 НЕ является
-    вердиктом о живости WireGuard-эндпоинта: WARP работает по UDP, и
-    TCP-connect может молча дропаться на полностью рабочем эндпоинте
-    (и наоборот — edge Cloudflare отвечает SYN на почти любой порт, не
-    гарантируя UDP-WireGuard). Авторитетная проверка —
+    """Дешёвый ПРЕДФИЛЬТР одного 'ip:port'/'[v6]:port' (текущий / из
+    истории / fallback): TCP-RTT на указанный порт + ICMP (п.7 ТЗ). С bug 1.4
+    НЕ является вердиктом о живости WireGuard-эндпоинта: WARP работает по
+    UDP, и TCP-connect может молча дропаться на полностью рабочем
+    эндпоинте (и наоборот — edge Cloudflare отвечает SYN на почти любой
+    порт, не гарантируя UDP-WireGuard). Авторитетная проверка —
     _probe_endpoint_handshake(); здесь — только ранжирование по RTT."""
     try:
         host, port_s = endpoint.rsplit(":", 1)
         port = int(port_s)
     except ValueError:
         return {"endpoint": endpoint, "tcp_ok": False, "icmp_ok": False, "rtt_ms": None}
+    host = host.strip().strip("[]")  # [v6]:порт — сокетам нужен голый адрес
     rtt = _tcp_probe(host, port)
     icmp_ok = _icmp_probe(host) if rtt is not None else False
     return {
@@ -2515,21 +2642,60 @@ def _tunnel_handshake_fresh(iface: str = WG_INTERFACE) -> bool:
 
 
 def _parse_endpoint_host_port(endpoint: str) -> tuple[Optional[str], Optional[int]]:
-    """'host:port' → (host, port); домен резолвится в IPv4 (для `wg set`).
+    """'host:port' / '[v6]:port' → (host, port) — host БЕЗ скобок (сокетам
+    и маршрутам нужен голый адрес; скобки нужны только в конфиге/wg set
+    endpoint, см. _normalize_endpoint_str). Литералы v4/v6
+    возвращаются как есть; домен резолвится в IPv4 (для `wg set`).
     (None, None) — некорректный формат/нерезолвящийся домен."""
+    import ipaddress
     try:
         host, port_s = endpoint.rsplit(":", 1)
         port = int(port_s)
     except ValueError:
         return None, None
+    host = host.strip().strip("[]")
     if not host or not (1 <= port <= 65535):
         return None, None
-    if not re.fullmatch(r"[\d.]+", host):
-        try:
-            host = socket.gethostbyname(host)
-        except OSError:
-            return None, None
-    return host, port
+    try:
+        ipaddress.ip_address(host)  # валидный литерал v4/v6 — как есть
+        return host, port
+    except ValueError:
+        pass
+    try:
+        return socket.gethostbyname(host), port
+    except OSError:
+        return None, None
+
+
+def _normalize_endpoint_str(raw: str) -> Optional[str]:
+    """'ip:port' | '[v6]:port' | 'домен:порт' → канонический вид для
+    конфига/wg set: v6 — ТОЛЬКО в скобках. None при кривом формате.
+
+    Единая точка нормализации ручного ввода (Endpoint Manager п.5) и
+    применения (_change_warp_endpoint): голый 'v6:порт' неоднозначен
+    (где заканчивается адрес, где порт), поэтому канон для v6 —
+    '[v6]:порт' в скобках, как требует wg-quick/wg set."""
+    import ipaddress
+    if not raw:
+        return None
+    s = raw.strip()
+    try:
+        host, port_s = s.rsplit(":", 1)
+    except ValueError:
+        return None
+    host = host.strip().strip("[]")
+    if not host or any(ch.isspace() for ch in host):
+        return None
+    if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+        return None
+    port = int(port_s)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return f"{host}:{port}"  # домен:порт — как ввели (резолвит wg set/проба)
+    if ":" in host:
+        return f"[{host}]:{port}"  # v6-литерал — только в скобках
+    return f"{host}:{port}"
 
 
 def _stderr_one_line(err, limit: int = 200) -> str:
@@ -2622,7 +2788,9 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
     if host is None or port is None:
         return _unverified(
             f"некорректный endpoint {endpoint!r} (ожидается ip:port или домен:порт, домен должен резолвиться)")
-    candidate = f"{host}:{port}"
+    # wg set требует скобки для v6 (канон _normalize_endpoint_str); host
+    # из _parse_endpoint_host_port — БЕЗ скобок (для сокетов/маршрутов).
+    candidate = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
     pub = fields["public_key"]
     keepalive = str(fields.get("keepalive") or 25)
 
@@ -2735,7 +2903,9 @@ def _probe_endpoint_handshake(endpoint: str, fields: Optional[dict] = None,
                     if cfg_ep:
                         _h, _p = _parse_endpoint_host_port(cfg_ep)
                         if _h and _p:
-                            restore_endpoint = f"{_h}:{_p}"
+                            # v6 — в скобках (wg set; канон _normalize_endpoint_str)
+                            restore_endpoint = (f"[{_h}]:{_p}" if ":" in _h
+                                                 else f"{_h}:{_p}")
                 restore_args = [wg_bin, "set", WG_INTERFACE, "peer", pub]
                 if restore_endpoint:
                     restore_args += ["endpoint", restore_endpoint]
@@ -3219,6 +3389,14 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
     механизма для Endpoint-менеджера не вводится."""
     if not WG_CONFIG.exists():
         warn("WARP не установлен — менять Endpoint нечего.")
+        return False
+
+    # Каноническая форма ДО всего (багрепорт 16.12.2026): v6 — только в
+    # скобках '[v6]:порт' (иначе рsplit по ':' в глубине конвейера режет
+    # адрес неверно), домен/ip — как введены.
+    new_endpoint = _normalize_endpoint_str(new_endpoint)
+    if not new_endpoint:
+        warn("Некорректный формат Endpoint — ожидается ip:port или [ipv6]:port.")
         return False
 
     current = _get_warp_endpoint_full()
@@ -4115,40 +4293,100 @@ def _menu_change_ssh_ip() -> None:
 # =============================================================================
 def _show_endpoint_pick_list(candidates: list[dict], title: str) -> None:
     """Общий список выбора для результатов скана / кэша / fallback —
-    показывает RTT/score, если они есть, и применяет выбранный Endpoint."""
+    показывает RTT/score, если они есть, и применяет выбранный Endpoint.
+
+    Полный список с пагинацией (багрепорт 16.12.2026: п.2 больше не топ-5):
+    страницы по 15 строк, нумерация СКВОЗНАЯ (абсолютная) по всему списку —
+    выбрать можно любой номер из 1..len(candidates), находясь на любой
+    странице; Enter листает вперёд (на последней странице — выход), b —
+    назад («и» на RU-раскладке), 0 — выход.
+
+    Маркеры вердиктов движка здоровья (ленивый импорт, один раз на вызов):
+    свежие (<24 ч) записи отчёта движка подсвечивают кандидатов «✓ раб» /
+    «✗ мёртв» / «◇ непров.» с возрастом — видно до применения, живой ли
+    кандидат по мнению L0-L4. Нет движка/отчёта — строки без маркеров.
+    IPv6-кандидаты отдельной меткой не помечаются: скобочный адрес
+    [2606:...]:порт самочевиден."""
     if not candidates:
         warn("Список пуст.")
         input(f"{BLUE}Нажмите Enter...{NC}")
         return
 
-    os.system("clear")
-    _box_top(title)
-    _box_row()
-    for i, c in enumerate(candidates, start=1):
-        extra = ""
-        if c.get("rtt_ms") is not None:
-            extra = f"  RTT={c['rtt_ms']}мс  score={c.get('score', '?')}" \
-                    f"{'  ICMP+' if c.get('icmp_ok') else ''}"
-        _box_row(f"  {GREEN}{i}{NC}  {c['endpoint']}{extra}")
-    _box_row()
-    _box_row(f"  {RED}0{NC}  ← Назад")
-    _box_bottom()
+    # Вердикты движка из его отчёта (state-файл движка; свежесть 24 ч).
+    verdicts: dict[str, tuple[str, int]] = {}
+    try:
+        import chimera.modules.warp_endpoint_health as engine
+        st = engine.state_load()
+        now = time.time()
+        for row in st.get("report") or []:
+            ts = int(row.get("ts") or 0)
+            verdict = row.get("verdict")
+            if ts and verdict and now - ts < 24 * 3600:
+                verdicts[str(row.get("endpoint"))] = (str(verdict), ts)
+    except Exception:  # noqa: BLE001 — маркеры не гейт: нет движка/отчёта — без них
+        verdicts = {}
 
-    choice = input("  Выбор: ").strip()
-    if not choice or choice == "0":
-        return
-    if not choice.isdigit() or not (1 <= int(choice) <= len(candidates)):
-        warn("Неверный выбор.")
-        time.sleep(1)
-        return
+    def _engine_marker(ep: str) -> str:
+        hit = verdicts.get(ep)
+        if not hit:
+            return ""
+        verdict, ts = hit
+        age_h = max(0, int((time.time() - ts) // 3600))
+        age_s = f" ({age_h}ч)"
+        if verdict == "working":
+            return f"  {GREEN}✓ раб{NC}{age_s}"
+        if verdict in ("dead", "torn_down"):
+            return f"  {RED}✗ мёртв{NC}{age_s}"
+        if verdict == "unverified":
+            return f"  {DIM}◇ непров.{NC}{age_s}"
+        return ""
 
-    chosen_row = candidates[int(choice) - 1]
-    chosen = chosen_row["endpoint"]
-    if input(f"{YELLOW}Применить Endpoint {chosen}? [y/N]:{NC} ").strip().lower() == "y":
-        # rtt_ms — только для сообщения «RTT-кандидат найден (X мс)»; живость
-        # проверит handshake-проба внутри _change_warp_endpoint (bug 1.4).
-        _change_warp_endpoint(chosen, rtt_ms=chosen_row.get("rtt_ms"))
-    input(f"{BLUE}Нажмите Enter...{NC}")
+    per_page = 15
+    pages = max(1, -(-len(candidates) // per_page))
+    page = 0
+    while True:
+        os.system("clear")
+        _box_top(f"{title} — страница {page + 1}/{pages}")
+        _box_row()
+        start = page * per_page
+        for i, c in enumerate(candidates[start:start + per_page], start=start + 1):
+            extra = ""
+            if c.get("rtt_ms") is not None:
+                extra = f"  RTT={c['rtt_ms']}мс  score={c.get('score', '?')}" \
+                        f"{'  ICMP+' if c.get('icmp_ok') else ''}"
+            _box_row(f"  {GREEN}{i}{NC}  {c['endpoint']}{extra}"
+                     f"{_engine_marker(c['endpoint'])}")
+        _box_row()
+        _box_row(f"  {DIM}№=выбор · Enter=далее · b=назад · 0=выход{NC}")
+        _box_row(f"  {RED}0{NC}  ← Выход")
+        _box_bottom()
+
+        choice = input("  Выбор: ").strip()
+        if not choice:
+            if page + 1 < pages:
+                page += 1
+                continue
+            return  # Enter на последней странице — выход
+        # «b» латиницей; «и» — та же клавиша на RU-раскладке
+        if choice.lower() in ("b", "и"):
+            if page > 0:
+                page -= 1
+            continue
+        if choice == "0":
+            return
+        if not choice.isdigit() or not (1 <= int(choice) <= len(candidates)):
+            warn("Неверный выбор.")
+            time.sleep(1)
+            continue  # страница перерисуется — выход только по 0/Enter
+
+        chosen_row = candidates[int(choice) - 1]
+        chosen = chosen_row["endpoint"]
+        if input(f"{YELLOW}Применить Endpoint {chosen}? [y/N]:{NC} ").strip().lower() == "y":
+            # rtt_ms — только для сообщения «RTT-кандидат найден (X мс)»; живость
+            # проверит handshake-проба внутри _change_warp_endpoint (bug 1.4).
+            _change_warp_endpoint(chosen, rtt_ms=chosen_row.get("rtt_ms"))
+        input(f"{BLUE}Нажмите Enter...{NC}")
+        return
 
 
 def _show_history_pick_list(history: list[dict]) -> None:
@@ -4849,7 +5087,7 @@ def _menu_endpoint_manager() -> None:
         _box_row()
         _box_sep()
         _box_row(f"  {GREEN}1{NC}  Подобрать лучший Endpoint (авто-сравнение с текущим)")
-        _box_row(f"  {GREEN}2{NC}  Сканировать заново и выбрать из топ-5")
+        _box_row(f"  {GREEN}2{NC}  Сканировать заново и выбрать из полного списка (v4+IPv6)")
         _box_row(f"  {GREEN}3{NC}  Выбрать из кэша последнего сканирования")
         _box_row(f"  {GREEN}4{NC}  Выбрать из истории")
         _box_row(f"  {GREEN}5{NC}  Ввести Endpoint вручную (ip:port)")
@@ -4896,14 +5134,19 @@ def _menu_endpoint_manager() -> None:
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "2":
+            # Багрепорт 16.12.2026: полный список кандидатов вместо топ-5 —
+            # пользователь сам выбирает из ВСЕГО, что ответило (страницы по
+            # 15 в _show_endpoint_pick_list, v6-кандидаты — со скобочным
+            # адресом). Топ/срез логики скана не трогаем (п.1/таблица
+            # подсетей зависят от дефолтного top=5).
             ensure_pools_ready()
             try:
-                candidates = _scan_warp_endpoints()
+                candidates = _scan_warp_endpoints(top=None)
             except KeyboardInterrupt:
                 candidates = []
             if not _endpoint_cache_save(candidates, valid=bool(candidates)):
                 input(f"{BLUE}Нажмите Enter, чтобы продолжить...{NC}")
-            _show_endpoint_pick_list(candidates, "Результаты сканирования (топ-5)")
+            _show_endpoint_pick_list(candidates, "Результаты сканирования (полный список)")
 
         elif ch == "3":
             fresh_cache = _endpoint_cache_load()
@@ -4930,11 +5173,14 @@ def _menu_endpoint_manager() -> None:
             # и отклоняет только действительно мёртвые кандидаты. Прежний
             # TCP-гейт отбрасывал рабочие UDP-эндпоинты на хостингах,
             # дропающих TCP к портам WARP.
-            raw = input("  Введите Endpoint в формате ip:port: ").strip()
-            if not raw or ":" not in raw:
-                warn("Неверный формат — ожидается ip:port.")
+            # Нормализация (багрепорт 16.12.2026): v6 — ТОЛЬКО в скобках
+            # '[v6]:порт' (иначе конвейер режет адрес по последнему ':').
+            raw = input("  Введите Endpoint в формате ip:port или [ipv6]:port: ").strip()
+            endpoint = _normalize_endpoint_str(raw)
+            if not endpoint:
+                warn("Некорректный формат — ожидается ip:port или [ipv6]:port.")
             else:
-                _change_warp_endpoint(raw)
+                _change_warp_endpoint(endpoint)
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "6":

@@ -378,8 +378,10 @@ class TestWGProbeSession(TmpStateMixin, unittest.TestCase):
             self.assertEqual(res["attempts"], 2)
         flat = fake.flat()
         self.assertEqual(flat.count("wg set wg-probe peer PUBKEY remove"), 1)
+        # allowed-ips 0.0.0.0/0,::/0 — v4 и v6 (багрепорт 16.12.2026:
+        # v6-кандидаты в конвейере пробы)
         self.assertIn("wg set wg-probe peer PUBKEY endpoint 1.2.3.4:2408 "
-                      "allowed-ips 0.0.0.0/0 persistent-keepalive 1", flat)
+                      "allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 1", flat)
 
     def test_t0_guard_rejects_stale_handshake(self):
         """t0-гард: старый latest-handshake (>0, но раньше установки пира)

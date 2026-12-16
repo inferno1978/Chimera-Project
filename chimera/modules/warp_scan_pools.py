@@ -18,11 +18,19 @@ chimera/modules/warp_scan_pools.py
             netip.MustParsePrefix("8.6.112.0/24"),
             ...
         }
-    Парсится ТОЛЬКО блок poolsV4 (блоки masquePoolsV4/poolsV6 — другие
-    режимы/семейства, их брать нельзя). Файл «сырой» Go-код — layout
-    стабилен с момента порта; при переименовании блока парсер честно
-    откажется, кэш останется прежним (философия layout-probe из
-    upstream_updates.py: лучше отложить обновление, чем поставить мусор).
+        var poolsV6 = []netip.Prefix{
+            netip.MustParsePrefix("2606:4700:d0::/48"),
+            ...
+        }
+    Парсится блок poolsV4 и (с 16.12.2026) блок poolsV6 — v6-цели скана
+    warp.py это случайные адреса внутри /48-пулов (anycast: весь /48 не
+    нужен). НЕ берётся только masquePoolsV4 — режим MASQUE (QUIC/h3),
+    не WireGuard-скан Химеры. Файл «сырой» Go-код — layout стабилен с
+    момента порта; при переименовании блока парсер честно откажется,
+    кэш останется прежним (философия layout-probe из upstream_updates.py:
+    лучше отложить обновление, чем поставить мусор). Отказ разбора
+    poolsV6 НЕ роняет v4-синк: v6-пулы просто остаются прежними/
+    статическими.
 
 СЛИЯНИЕ СО СТАТИКОЙ (никакой регрессии офлайна):
     STATIC_SCAN_RANGES — полный офлайн-базис (8.x + классические CF
@@ -47,18 +55,26 @@ chimera/modules/warp_scan_pools.py
       одна быстрая попытка синхронизации (2-3 зеркала × 10 с).
 
 НЕ-ЦЕЛИ (осознанно вне модуля):
-    • WARP_SCAN_PORTS — порт WARP фиксирован документацией CF, меняется
-      реже пулов и не «ломает» скан;
-    • poolsV6 — TCP-зонд Химеры работает по IPv4;
+    • WARP_SCAN_PORTS — полный список портов WARP живёт в warp.py
+      (документация CF One, меняется реже пулов и не «ломает» скан);
     • wgcf — не постоянный компонент: установщик качает его в /tmp
       каждый раз заново, с resolve latest + pinned fallback (warp.py,
       _get_latest_wgcf_url);
     • TELEGRAM_DCS — константы протокола Telegram, меняются раз в
       десятилетие.
 
+IPv6 (с 16.12.2026): блок poolsV6 того же pools.go парсится тем же
+синком и ложится в кэш рядом с v4 (ключ pools_v6). Скан warp.py берёт
+его через get_scan_ranges_v6(): пулы апстрима + статический офлайн-
+базис STATIC_SCAN_RANGES_V6 (2606:4700:d0::/48 и 2606:4700:d1::/48 —
+документация
+Cloudflare One, тот же принцип что STATIC_SCAN_RANGES), гейт — наличие
+v6-транзита на сервере (warp._server_has_ipv6).
+
 Точки входа:
     from chimera.modules.warp_scan_pools import (
-        get_scan_ranges,      # -> tuple[str, ...]  (скан в warp.py)
+        get_scan_ranges,      # -> tuple[str, ...]  (скан v4 в warp.py)
+        get_scan_ranges_v6,   # -> tuple[str, ...]  (скан v6 в warp.py)
         ensure_pools_ready,   # -> None             (перед сканом, TUI)
         do_manage_scan_pools, # -> подменю          (меню WARP → 9)
     )
@@ -156,6 +172,13 @@ MAX_POOLS = 64
 MIN_PREFIXLEN = 20   # шире /20 апстрим сам не сканирует (targetMinBitsV4)
 MAX_PREFIXLEN = 24   # уже /24 в pools.go не встречается и скану не нужно
 
+# Границы для v6: у апстрима всего 2 пула /48, поэтому минимум 1 (MIN_POOLS=4
+# здесь НЕ применим — иначе честный poolsV6 из двух записей браковался бы).
+MIN_POOLS_V6 = 1
+MAX_POOLS_V6 = 16
+MIN_PREFIXLEN_V6 = 40  # шире /40 v6-пулы CF не раздаются
+MAX_PREFIXLEN_V6 = 64  # уже /64 для anycast-пула бессмысленно (один адрес)
+
 # ── Офлайн-базис: то, что сегодня в warp.WARP_SCAN_RANGES (алиас) ──────────
 # Порядок осмысленный: новые CF-пулы 8.x (дефолтный набор vernette/warpscout,
 # MIT) — из RU/EU часто лучше классики; далее классические диапазоны из
@@ -172,10 +195,20 @@ STATIC_SCAN_RANGES: tuple[str, ...] = (
     "104.16.10.0/24", "104.17.10.0/24",
 )
 
+# Офлайн-базис v6 (блок poolsV6 апстрима vernette/warpscout — те же
+# 2606:4700:d0::/48 и 2606:4700:d1::/48; static = офлайн-базис на случай, когда
+# синка ещё не было, тот же принцип что STATIC_SCAN_RANGES).
+STATIC_SCAN_RANGES_V6: tuple[str, ...] = (
+    "2606:4700:d0::/48", "2606:4700:d1::/48",
+)
+
 # Блок poolsV4 в pools.go. Ленивое (.*?) до ПЕРВОЙ '}' — внутри блока нет
 # вложенных фигурных скобок, поэтому стоп — корректный конец блока.
 _POOLS_V4_RE = re.compile(
     r"var\s+poolsV4\s*=\s*\[\]netip\.Prefix\s*\{(.*?)\}", re.S)
+# Тот же приём для блока poolsV6 (зеркальная регулярка, тот же CIDR-хвост).
+_POOLS_V6_RE = re.compile(
+    r"var\s+poolsV6\s*=\s*\[\]netip\.Prefix\s*\{(.*?)\}", re.S)
 _CIDR_RE = re.compile(r'MustParsePrefix\("([^"]+)"\)')
 
 
@@ -210,6 +243,36 @@ def _parse_pools_go(text: str) -> list[str]:
     return out
 
 
+def _parse_pools_v6(text: str) -> list[str]:
+    """pools.go → список v6-CIDR (только IPv6, блок poolsV6). Зеркально
+    _parse_pools_go, но границы свои (см. MIN_POOLS_V6/MAX_POOLS_V6 и
+    /40–/64): у апстрима всего 2 пула — 4-пуловый минимум v4 сюда не
+    переносится. ValueError — раскладка изменилась/пул подозрителен:
+    вызывающий сохраняет прежний кэш (v4-синк от этого НЕ падает)."""
+    m = _POOLS_V6_RE.search(text)
+    if not m:
+        raise ValueError("блок var poolsV6 в pools.go не найден (layout изменён?)")
+    out: list[str] = []
+    for cidr in _CIDR_RE.findall(m.group(1)):
+        try:
+            net = ipaddress.ip_network(cidr, strict=True)
+        except ValueError:
+            warn(f"Пул {cidr!r} не парсится как CIDR — пропускаю.")
+            continue
+        if net.version != 6:
+            continue  # poolsV6 по смыслу v6 — но застрахуемся
+        if not (MIN_PREFIXLEN_V6 <= net.prefixlen <= MAX_PREFIXLEN_V6):
+            warn(f"Пул {cidr} вне допустимой ширины /{MIN_PREFIXLEN_V6}–/{MAX_PREFIXLEN_V6} — пропускаю.")
+            continue
+        if cidr not in out:
+            out.append(cidr)
+    if not (MIN_POOLS_V6 <= len(out) <= MAX_POOLS_V6):
+        raise ValueError(
+            f"подозрительное число v6-пулов после разбора: {len(out)} "
+            f"(ожидались {MIN_POOLS_V6}–{MAX_POOLS_V6}) — обновление отменено")
+    return out
+
+
 def _fetch_pools_go() -> Optional[tuple[str, str]]:
     """Зеркала по очереди → (текст pools.go, метка источника).
     None = все зеркала недоступны — кэш не трогаем."""
@@ -233,12 +296,13 @@ def _fetch_pools_go() -> Optional[tuple[str, str]]:
 # =============================================================================
 def _cache_load() -> dict:
     if not CACHE_FILE.exists():
-        return {"pools": [], "auto": DEFAULT_AUTO}
+        return {"pools": [], "pools_v6": [], "auto": DEFAULT_AUTO}
     try:
         data = json.loads(CACHE_FILE.read_text())
     except Exception:
-        return {"pools": [], "auto": DEFAULT_AUTO}
+        return {"pools": [], "pools_v6": [], "auto": DEFAULT_AUTO}
     data.setdefault("pools", [])
+    data.setdefault("pools_v6", [])
     data.setdefault("auto", DEFAULT_AUTO)
     return data
 
@@ -248,7 +312,8 @@ def _cache_update(mutator: Callable[[dict], dict]) -> dict:
     файл открывается один раз, блокируется, перечитывается перед записью."""
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if not CACHE_FILE.exists():
-        CACHE_FILE.write_text(json.dumps({"pools": [], "auto": DEFAULT_AUTO}))
+        CACHE_FILE.write_text(json.dumps(
+            {"pools": [], "pools_v6": [], "auto": DEFAULT_AUTO}))
         CACHE_FILE.chmod(0o600)
     with CACHE_FILE.open("r+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -260,6 +325,7 @@ def _cache_update(mutator: Callable[[dict], dict]) -> dict:
             except json.JSONDecodeError:
                 cache = {}
             cache.setdefault("pools", [])
+            cache.setdefault("pools_v6", [])
             cache.setdefault("auto", DEFAULT_AUTO)
             cache = mutator(cache)
             f.seek(0)
@@ -292,6 +358,7 @@ def sync_scan_pools() -> dict:
         warn("pools.go недоступен ни через одно зеркало — пулы не тронуты.")
         result = _cache_update(lambda c: dict(c, ok=False, last_error="network"))
         return {"ok": False, "pools": result.get("pools", []),
+                "pools_v6": result.get("pools_v6", []),
                 "added": [], "removed": [], "source": None,
                 "fetched_at": result.get("fetched_at")}
     body, url = fetched
@@ -301,8 +368,18 @@ def sync_scan_pools() -> dict:
         warn(f"Разбор pools.go провалился: {e} — пулы не тронуты.")
         result = _cache_update(lambda c: dict(c, ok=False, last_error=f"parse: {e}"))
         return {"ok": False, "pools": result.get("pools", []),
+                "pools_v6": result.get("pools_v6", []),
                 "added": [], "removed": [], "source": None,
                 "fetched_at": result.get("fetched_at")}
+
+    # v6-пулы — лучший-эффорт рядом с v4: отказ разбора poolsV6 НЕ роняет
+    # v4-синк (v6 остаются прежними/статическими — их просто не обновит
+    # этот проход, следующий догонит).
+    pools_v6: Optional[list[str]] = None
+    try:
+        pools_v6 = _parse_pools_v6(body)
+    except ValueError as e:
+        warn(f"Разбор poolsV6 провалился: {e} — v6-пулы не тронуты.")
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     old = list(_cache_load().get("pools") or [])
@@ -314,11 +391,14 @@ def sync_scan_pools() -> dict:
             "pools": pools, "fetched_at": now, "ok": True,
             "source": url, "last_error": None,
         })
+        if pools_v6 is not None:
+            cache["pools_v6"] = pools_v6
         return cache
 
     cache = _cache_update(_mutator)
     return {
         "ok": True, "pools": cache.get("pools", []),
+        "pools_v6": cache.get("pools_v6", []),
         "added": added, "removed": removed,
         "source": url, "fetched_at": cache.get("fetched_at"),
     }
@@ -334,6 +414,14 @@ def get_scan_ranges() -> tuple[str, ...]:
     pools = _cache_load().get("pools") or []
     seen = set(pools)
     merged = list(pools) + [c for c in STATIC_SCAN_RANGES if c not in seen]
+    return tuple(merged)
+
+
+def get_scan_ranges_v6() -> tuple[str, ...]:
+    """Пулы v6 апстрима + статические v6, которых нет у апстрима. Без сети."""
+    pools = _cache_load().get("pools_v6") or []
+    seen = set(pools)
+    merged = list(pools) + [c for c in STATIC_SCAN_RANGES_V6 if c not in seen]
     return tuple(merged)
 
 
@@ -403,6 +491,9 @@ def do_manage_scan_pools() -> None:
         pools: list[str] = cache.get("pools") or []
         effective = get_scan_ranges()
         static_extra = len(effective) - len(pools)
+        pools_v6: list[str] = cache.get("pools_v6") or []
+        effective_v6 = get_scan_ranges_v6()
+        static_extra_v6 = len(effective_v6) - len(pools_v6)
         fetched_at = _fmt_ts(cache.get("fetched_at"))
         fail_note = f"  {YELLOW}(посл. попытка неудачна{': ' + str(cache.get('last_error')) if cache.get('last_error') else ''}){NC}" \
             if cache.get("ok") is False else ""
@@ -415,6 +506,8 @@ def do_manage_scan_pools() -> None:
         _box_row(f"  Источник:  {POOLS_SOURCE_LABEL} (MIT)")
         _box_row(f"  Пулов:     {len(pools)} от warpscout + {static_extra} статических CF"
                  f"  →  скан {len(effective)} /24")
+        _box_row(f"  Пулов v6:  {len(pools_v6)} от warpscout + {static_extra_v6} статических CF"
+                 f"  →  скан {len(effective_v6)} /48 (IPv6)")
         _box_row(f"  Синхронизированы: {fetched_at}{fail_note}")
         _box_row()
         _box_row(f"  Автообновление (04:23 daily): {auto_str}  ·  cron: {cron_str}")
@@ -461,6 +554,7 @@ def do_manage_scan_pools() -> None:
         elif ch == "r":
             def _mutator(c: dict) -> dict:
                 c["pools"] = []
+                c["pools_v6"] = []
                 c["fetched_at"] = None
                 c["ok"] = None
                 c["source"] = None

@@ -729,6 +729,11 @@ def run_subnet_table_flow() -> None:
         results = _warp._scan_warp_endpoints(top=None)
     except KeyboardInterrupt:
         results = []
+    # v6-кандидаты не попадают в v4-/24-таблицу: их видит полный список п.2
+    # и движок (п.12) — аналитика /24, wg-scout-проба нод и Telegram-проба
+    # здесь v4-конвейер. Единая точка фильтрации: до агрегации по /24 и до
+    # топ-5 в кэш (скобочный адрес сломал бы ip_network(host/24) и пробу).
+    results = [r for r in results if ":" not in r.get("host", "")]
     if not results:
         _warp.warn("Скан не нашёл отвечающих узлов.")
         input(f"{BLUE}Нажмите Enter...{NC}")
