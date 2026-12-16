@@ -1,3 +1,13 @@
+# v41: +21 тест (+2 модуля) — feat(warp-flow): CF WARP в установочном
+# Flow (unswitch-style «Exit за WARP"). Режим A — гео-чек + красное
+# жирное ТСПУ-предупреждение для РФ (гео-чек иногда врёт — при не-РФ
+# предупреждение мягче), Exit-роль каскада → ОБЯЗАТЕЛЬНЫЙ IP Entry
+# красным жирным (иначе FULL разорвёт связь Entry↔Exit); режим B —
+# вопрос отдельно по КАЖДОЙ exit-ноде (VLESS/AWG — SSH-креды, удалённая
+# установка warp_remote.py; H2 — инфо: WARP предложится при настройке
+# ноды через меню 7); configure_warp(protect_ips) персистентная защита
+# Entry-IP; сбои WARP не валят инсталл. НОВЫЕ модули:
+# test_warp_remote +13, test_warp_flow_prompts +8.
 # v40: +21 тест — fix(tg_bots) helper-деплой (инцидент 15.12.2026: все
 # секции админ-бота сыпали «[Errno 2] No such file or directory:
 # /usr/local/bin/chimera-remote-cmd.py» — скрипт не деплоился никем):
@@ -812,8 +822,10 @@ tests.test_warp_awg
 tests.test_warp_curated_lists
 tests.test_warp_endpoint_health
 tests.test_warp_exit_memory
+tests.test_warp_flow_prompts
 tests.test_warp_install
 tests.test_warp_pool
+tests.test_warp_remote
 tests.test_warp_scan_pools
 tests.test_warp_ssh_guard
 tests.test_warp_subnet_table
