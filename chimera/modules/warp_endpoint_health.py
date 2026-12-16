@@ -486,6 +486,54 @@ def _fallback_endpoints() -> list[str]:
     ]
 
 
+def _canonical_probe_endpoints(cap: int = 8) -> list[str]:
+    """Канонические эндпоинты для посева в глубокий скан на хостингах,
+    где CF не отвечает по TCP (багрепорт 16.12.2026: TCP-разведка
+    систематически пропускает РАБОЧИЕ UDP-эндпоинты — 162.159.192.1:2408
+    и 8.6.112.45:864 двигались в dead, движковый handshake давал working
+    с 0% потерь). Источники посева: фиксированный fallback-набор +
+    актуальный A/AAAA-резолв engage.cloudflareclient.com (это СЕЙЧАС
+    обслуживающие anycast-адреса CF). Текущий runtime-эндпоинт прод-туннеля
+    исключается (проба по нему конфликтует роумингом WireGuard-пира с
+    живым keepalive прода). v6 — в скобках."""
+    out: list[str] = []
+    for ep in ("162.159.192.1:2408", "162.159.193.1:500", "162.159.195.1:1701",
+               "162.159.204.1:894", "162.159.239.1:4500"):
+        if ep not in out:
+            out.append(ep)
+    # Резолв engage: v4 → ip:2408, v6 → [v6]:2408; по 2 адреса на семью
+    # (anycast — больше информации не несёт). Резолв может не ехать (нет
+    # DNS в cron-окружении) — тихо пропускаем, фиксы остаются.
+    try:
+        infos = socket.getaddrinfo("engage.cloudflareclient.com", None)
+    except OSError:
+        infos = []
+    added_v4 = added_v6 = 0
+    for fam, _t, _p, _cn, sa in infos or []:
+        ep = f"[{sa[0]}]:2408" if fam == socket.AF_INET6 else f"{sa[0]}:2408"
+        if ep in out:
+            continue
+        if fam == socket.AF_INET6:
+            if added_v6 >= 2:
+                continue
+            added_v6 += 1
+        else:
+            if added_v4 >= 2:
+                continue
+            added_v4 += 1
+        out.append(ep)
+    # Текущий runtime-эндпоинт прода исключаем: wg-probe по нему
+    # конфликтует роумингом пира с живым keepalive прода (сравнение
+    # строковое — "[v6]:порт"/"ip:порт"/"домен:порт" как отдал конфиг).
+    try:
+        current = _warp_mod()._get_warp_endpoint_full()
+    except Exception:
+        current = None
+    if current:
+        out = [ep for ep in out if ep != current]
+    return out[:cap]
+
+
 def _warp_fields() -> dict | None:
     """Поля [Interface]/[Peer] прода (канон — warp._parse_wg_config_fields;
     фолбэк — собственный парсер того же формата). None = ключей нет."""
@@ -2338,7 +2386,17 @@ def deep_scan(ports: list[int] | None = None, early_stop_after: int | None = 60,
     """Глубокий скан (п. меню 12): дешёвая TCP-разведка своих портов с
     early-stop после N успехов (идея soroushse7o/warp-endpoint-scanner —
     не сканировать всё, когда топ уже набран) → топ-N подсетей на полный
-    L2+L3 → отчёт-таблица. Результаты — в отчёт (персистентность)."""
+    L2+L3 → отчёт-таблица. Результаты — в отчёт (персистентность).
+
+    Посев канонических эндпоинтов (багрепорт 16.12.2026, TCP-слепые
+    хостинги): на серверах, где CF не отвечает по TCP на WARP-портах,
+    TCP-разведка систематически пропускает РАБОЧИЕ UDP-эндпоинты
+    (162.159.192.1:2408 → движковый handshake working, 0% потерь, при
+    мёртвом TCP). Поэтому канонические адреса CF
+    (_canonical_probe_endpoints: фиксы + резолв engage) сеются в
+    верификацию ВСЕГДА — с резервом слотов в топ-N: без резерва десятки
+    TCP-находок вытесняли бы посев из среза, и на TCP-слепом хостинге
+    скан снова возвращал бы пустоту."""
     settings = settings if settings is not None else settings_load()
     ports = [int(p) for p in (ports or settings.get("ports") or WARP_PORTS_DEFAULT)]
     timeout = float(settings.get("tcp_timeout_sec", 1.5) or 1.5)
@@ -2364,10 +2422,32 @@ def deep_scan(ports: list[int] | None = None, early_stop_after: int | None = 60,
                     for other in futures:
                         other.cancel()
                     break
+    # Посев канонических эндпоинтов (багрепорт 16.12.2026, TCP-слепые
+    # хостинги): CF может не отвечать по TCP на WARP-портах при живом
+    # UDP — канонические адреса сеются в верификацию ВСЕГДА (rtt_ms=None:
+    # TCP-RTT у них нет и не будет). v6-host — скобки срезаем: ключ
+    # группировки _aggregate_best_per_subnet ждёт голый адрес.
+    seeded = 0
+    for ep in _canonical_probe_endpoints():
+        if ep not in {r["endpoint"] for r in ok_rows}:
+            ok_rows.append({"host": ep.rsplit(":", 1)[0].strip("[]"),
+                            "endpoint": ep, "rtt_ms": None})
+            seeded += 1
     if not ok_rows:
         warn("TCP-разведка не нашла отвечающих хостов — запустите diagnose.")
         return []
     rows = _aggregate_best_per_subnet(ok_rows)
+    # Резерв слотов для посева: rtt=None сортируется последним и без
+    # резерва вытеснялся бы TCP-находками из среза топ-N. Сеем до 4
+    # строк, суммарно — не больше бюджета топ-N.
+    budget = max(1, top_n)
+    seeded_rows = [r for r in rows if r.get("rtt_ms") is None][:min(4, budget)]
+    tcp_rows = [r for r in rows if r.get("rtt_ms") is not None]
+    rows = (tcp_rows[:max(0, budget - len(seeded_rows))] + seeded_rows)[:budget]
+    if seeded:
+        info(f"Посеяно {seeded} канонических эндпоинтов CF "
+             f"(резерв слотов: {len(seeded_rows)} из топ-{budget}) — "
+             f"TCP-слепые хостинги: UDP-only кандидатов проверяет движок.")
     info(f"Топ-{min(top_n, len(rows))} подсетей → полный L2+L3 "
          f"(handshake + данные через wg-probe)...")
     results: list[HealthResult] = []

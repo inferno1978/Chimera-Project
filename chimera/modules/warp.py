@@ -1921,6 +1921,63 @@ def _endpoint_cache_save(endpoints: list[dict], valid: bool) -> bool:
         return False
 
 
+def _merge_engine_verified_rows(candidates: list[dict]) -> list[dict]:
+    """Список выбора п.2/п.3 = TCP-находки ⊕ верифицированные движком
+    (working, <24 ч) ⊕ текущий runtime-эндпоинт (багрепорт 16.12.2026:
+    на хостингах, где CF не отвечает по TCP, рабочие UDP-эндпоинты в
+    TCP-список не попадают вовсе — теперь строки движка приходят из его
+    отчёта). Порядок: текущий runtime (метка «текущий») → движковые
+    working (по score движка) → TCP-находки (как отсканированы). Дубликаты
+    по endpoint убираются; движковые строки несут rtt_ms/score движка."""
+    current = _get_warp_endpoint_full()
+    engine_rows: list[dict] = []
+    try:
+        import chimera.modules.warp_endpoint_health as engine
+        st = engine.state_load()
+        now = time.time()
+        for row in st.get("report") or []:
+            if not isinstance(row, dict) or row.get("verdict") != "working":
+                continue
+            ts = int(row.get("ts") or 0)
+            if not ts or now - ts >= 24 * 3600:
+                continue
+            ep = str(row.get("endpoint") or "")
+            if not ep or ep == current:
+                continue
+            engine_rows.append({
+                "endpoint": ep,
+                "rtt_ms": row.get("rtt_ms"),
+                "score": row.get("score"),
+                "icmp_ok": None,
+                "engine": True,
+            })
+    except Exception:  # noqa: BLE001 — нет движка/отчёта — только TCP-находки
+        engine_rows = []
+
+    def _score_key(r: dict) -> tuple[bool, float]:
+        s = r.get("score")
+        return (not isinstance(s, (int, float)),
+                -float(s) if isinstance(s, (int, float)) else 0.0)
+
+    engine_rows.sort(key=_score_key)  # score desc, None — в конец
+    out: list[dict] = []
+    seen: set[str] = set()
+    if current:
+        out.append({"endpoint": current, "rtt_ms": None, "score": None,
+                    "icmp_ok": None, "current": True})
+        seen.add(current)
+    for row in engine_rows:
+        if row["endpoint"] not in seen:
+            out.append(row)
+            seen.add(row["endpoint"])
+    for c in candidates or []:
+        ep = c.get("endpoint")
+        if ep and ep not in seen:
+            out.append(c)
+            seen.add(ep)
+    return out
+
+
 def _endpoint_history_load() -> list[dict]:
     core = _core_module()
     if not core.STATE_FILE.exists():
@@ -4305,12 +4362,19 @@ def _show_endpoint_pick_list(candidates: list[dict], title: str) -> None:
     свежие (<24 ч) записи отчёта движка подсвечивают кандидатов «✓ раб» /
     «✗ мёртв» / «◇ непров.» с возрастом — видно до применения, живой ли
     кандидат по мнению L0-L4. Нет движка/отчёта — строки без маркеров.
+    Текущий runtime-эндпоинт помечается «[текущий]» — строка приходит из
+    _merge_engine_verified_rows (багрепорт 16.12.2026: на TCP-слепых
+    хостингах текущий рабочий эндпоинт в TCP-находки не попадает и без
+    метки был бы не виден в списке вовсе).
     IPv6-кандидаты отдельной меткой не помечаются: скобочный адрес
     [2606:...]:порт самочевиден."""
     if not candidates:
         warn("Список пуст.")
         input(f"{BLUE}Нажмите Enter...{NC}")
         return
+
+    # Текущий runtime-эндпоинт — ОДИН вызов на список (метка «[текущий]»).
+    current_ep = _get_warp_endpoint_full() or ""
 
     # Вердикты движка из его отчёта (state-файл движка; свежесть 24 ч).
     verdicts: dict[str, tuple[str, int]] = {}
@@ -4354,7 +4418,10 @@ def _show_endpoint_pick_list(candidates: list[dict], title: str) -> None:
             if c.get("rtt_ms") is not None:
                 extra = f"  RTT={c['rtt_ms']}мс  score={c.get('score', '?')}" \
                         f"{'  ICMP+' if c.get('icmp_ok') else ''}"
-            _box_row(f"  {GREEN}{i}{NC}  {c['endpoint']}{extra}"
+            cur_mark = (f"  {CYAN}[текущий]{NC}"
+                        if (c.get("current") or c["endpoint"] == current_ep)
+                        else "")
+            _box_row(f"  {GREEN}{i}{NC}  {c['endpoint']}{cur_mark}{extra}"
                      f"{_engine_marker(c['endpoint'])}")
         _box_row()
         _box_row(f"  {DIM}№=выбор · Enter=далее · b=назад · 0=выход{NC}")
@@ -5146,6 +5213,23 @@ def _menu_endpoint_manager() -> None:
                 candidates = []
             if not _endpoint_cache_save(candidates, valid=bool(candidates)):
                 input(f"{BLUE}Нажмите Enter, чтобы продолжить...{NC}")
+            # Мерж движковых вердиктов (багрепорт 16.12.2026): TCP-находки ⊕
+            # working из отчёта движка (<24 ч) ⊕ текущий runtime-эндпоинт —
+            # на хостингах, где CF не отвечает по TCP, без мержа список был
+            # бы пуст. В кэш пишутся ТОЛЬКО TCP-находки (чистота данных скана).
+            candidates = _merge_engine_verified_rows(candidates)
+            # Подсказка UDP-only: v6-пулы CF не отвечают по TCP вообще —
+            # пустой v6 в находках НЕ значит, что v6-эндпоинтов нет.
+            try:
+                had_v6 = _server_has_ipv6() and bool(list(get_scan_ranges_v6()))
+            except Exception:  # noqa: BLE001 — подсказка не гейт
+                had_v6 = False
+            if had_v6 and not any("[" in str(c.get("endpoint") or "")
+                                  for c in candidates):
+                info("IPv6-цели не отвечают по TCP (CF слушает только UDP): "
+                     "v6/UDP-only кандидаты верифицируются движком — п.10 "
+                     "тест-драйв или п.12 глубокий скан; их вердикты попадают "
+                     "в этот список.")
             _show_endpoint_pick_list(candidates, "Результаты сканирования (полный список)")
 
         elif ch == "3":
@@ -5155,6 +5239,11 @@ def _menu_endpoint_manager() -> None:
                      "или fallback-список (6).")
                 input(f"{BLUE}Нажмите Enter...{NC}")
             else:
+                # Мерж движковых вердиктов (багрепорт 16.12.2026): кэш хранит
+                # только TCP-находки скана, рабочие UDP-only кандидаты и
+                # текущий runtime-эндпоинт добавляются при показе.
+                fresh_cache["endpoints"] = _merge_engine_verified_rows(
+                    fresh_cache["endpoints"])
                 _show_endpoint_pick_list(fresh_cache["endpoints"], "Узлы из кэша")
 
         elif ch == "4":
