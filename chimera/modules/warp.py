@@ -100,7 +100,7 @@ if __name__ == "__main__":
         sys.path.insert(0, str(_project_root))
 
 from chimera.modules.box_renderer import (
-    _box_top, _box_row, _box_sep, _box_bottom,
+    _box_top, _box_row, _box_sep, _box_bottom, _get_box_width,
     RED, GREEN, BLUE, CYAN, YELLOW, DIM, NC,
 )
 
@@ -4732,67 +4732,204 @@ def _health_screen_now() -> None:
     print("\n".join(engine.render_status()))
 
 
-def _render_health_report_rows(report: list, limit: int = 15) -> None:
-    """Сохранённый отчёт движка (дедуп по endpoint, свежие сверху) —
-    компактная таблица вне рамок (паттерн «широкий контент»)."""
+_HEALTH_VERDICT_RU = {
+    # verdict движка → (короткий русский ярлык, цвет) для таблицы отчёта
+    # (багрепорт 16.12.2026 «некрасиво»: сырые working/dead без цвета).
+    "working":    ("рабочий", GREEN),
+    "dead":       ("мёртв", RED),
+    "torn_down":  ("рвётся", YELLOW),
+    "unverified": ("не пров.", DIM),
+}
+
+_HEALTH_BEST_BY_RU = {
+    # политика best_by → по-русски (строка «Лучший рабочий»)
+    "score": "по score",
+    "loss": "по потерям",
+    "rtt": "по RTT",
+}
+
+
+def _fmt_health_num(v, suffix: str = "") -> str:
+    """Число без хвостовых нулей: 84.0 → '84', 84.25 → '84.2', None → '-'.
+    Один формат для таблицы и строки «Лучший рабочий» (багрепорт 16.12.2026:
+    в таблице было 84, в строке — 84.2)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return "-"
+    s = f"{float(v):.1f}".rstrip("0").rstrip(".")
+    return (s or "0") + suffix
+
+
+def _ep_compact(ep: str, cap: int) -> str:
+    """Endpoint под ширину колонки: длинные IPv6 сжимаются посередине —
+    голова (subnet-префикс 2606:4700:…) + … + хвост с портом. IPv4 (18
+    симв.) влезает всегда: адаптивный рендер _render_health_report_rows
+    при нехватке места жертвует колонками НОДА/КОГДА, а не адресом."""
+    if len(ep) <= cap:
+        return ep
+    keep = max(6, cap - 1)          # живых символов остаётся
+    head = keep * 2 // 3
+    tail = keep - head
+    return f"{ep[:head]}…{ep[-tail:]}"
+
+
+def _render_health_report_rows(report: list, page: int = 0,
+                               per_page: int = 20) -> int:
+    """Таблица отчёта движка — ВНУТРИ рамки, через _box_row (единый правый
+    ║ — паттерн репо; багрепорт 16.12.2026 «некрасиво»: раньше печаталась
+    голым print без рамки, IPv6-строки раздували таблицу до ~106 колонок
+    и терминал переносил строки — столбцы разъезжались; список обрезался
+    «… и ещё N (state-файл движка)» — developer-speak в UI).
+
+    Исправления: пагинация «+/-» (весь отчёт доступен, экран компактный);
+    адаптивные колонки — при нехватке ширины сначала уходит КОГДА, затем
+    НОДА, адрес сжимается _ep_compact только в самом крайнем случае;
+    вердикты по-русски в цвете (рабочий/мёртв/рвётся/не пров.);
+    числовые колонки прижаты вправо, score единым форматом; год в
+    «КОГДА» показывается только для прошлогодних записей; текущий
+    runtime-эндпоинт подсвечен цианетом (жалоба «не вижу, какой Endpoint
+    вообще активен»). Возвращает число страниц."""
     if not report:
-        print("  отчёт пуст — запустите глубокий скан или тест-драйв")
-        return
-    headers = ("ENDPOINT", "ВЕРДИКТ", "SCORE", "ПОТЕРИ", "RTT", "НОДА", "КОГДА")
-    rows = []
-    for r in report[:limit]:
-        score = r.get("score")
-        loss = r.get("loss_pct")
-        rtt = r.get("rtt_ms")
-        rows.append((
-            str(r.get("endpoint", "?")),
-            str(r.get("verdict", "?")),
-            f"{score:.0f}" if isinstance(score, (int, float)) else "—",
-            f"{loss:.0f}%" if isinstance(loss, (int, float)) else "—",
-            f"{rtt:.0f}мс" if isinstance(rtt, (int, float)) else "—",
-            str(r.get("colo") or "—"),
-            time.strftime("%m-%d %H:%M", time.localtime(r.get("ts", 0))),
-        ))
-    widths = [len(h) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            widths[i] = max(widths[i], len(cell))
-    print("  " + "  ".join(h.ljust(w) for h, w in zip(headers, widths)))
-    for row in rows:
-        print("  " + "  ".join(c.ljust(w) for c, w in zip(row, widths)))
-    if len(report) > limit:
-        print(f"  {DIM}… и ещё {len(report) - limit} (весь отчёт — "
-              f"state-файл движка){NC}")
+        _box_row("  отчёт пуст — запустите глубокий скан (1) или тест-драйв")
+        return 1
+
+    per_page = max(1, per_page)
+    total_pages = max(1, -(-len(report) // per_page))
+    page = max(0, min(page, total_pages - 1))
+    rows = report[page * per_page:(page + 1) * per_page]
+
+    current_ep = _get_warp_endpoint_full() or ""
+
+    def _when(r) -> str:
+        ts = r.get("ts") or 0
+        try:
+            t = time.localtime(ts)
+            now = time.localtime()
+            fmt = "%d.%m %H:%M" if t.tm_year == now.tm_year \
+                else "%d.%m.%y %H:%M"
+            return time.strftime(fmt, t)
+        except Exception:  # noqa: BLE001 — битый ts не роняет экран
+            return "-"
+
+    plain = []
+    for r in rows:
+        ep = str(r.get("endpoint", "?"))
+        verdict = str(r.get("verdict") or "?")
+        label, colour = _HEALTH_VERDICT_RU.get(verdict, (verdict, ""))
+        plain.append({
+            "ep": ep,
+            "cur": ep == current_ep,
+            "vd": label,
+            "vd_col": colour,
+            "sc": _fmt_health_num(r.get("score")),
+            "ls": _fmt_health_num(r.get("loss_pct"), "%"),
+            "rt": _fmt_health_num(r.get("rtt_ms"), "мс"),
+            "co": str(r.get("colo") or "-"),
+            "wh": _when(r),
+        })
+
+    box_w = _get_box_width()
+    w_vd = max(7, max(len(p["vd"]) for p in plain))     # «ВЕРДИКТ»
+    w_sc = max(5, max(len(p["sc"]) for p in plain))    # «SCORE»
+    w_ls = max(6, max(len(p["ls"]) for p in plain))    # «ПОТЕРИ»
+    w_rt = max(3, max(len(p["rt"]) for p in plain))    # «RTT»
+    w_co = max(4, max(len(p["co"]) for p in plain))    # «НОДА»
+    w_wh = max(5, max(len(p["wh"]) for p in plain))    # «КОГДА»
+
+    def _ep_cap(show_colo: bool, show_when: bool) -> int:
+        cols = [w_vd, w_sc, w_ls, w_rt]
+        if show_colo:
+            cols.append(w_co)
+        if show_when:
+            cols.append(w_wh)
+        return box_w - 2 - sum(cols) - 2 * len(cols)
+
+    show_colo, show_when = True, True
+    ep_cap = _ep_cap(show_colo, show_when)
+    if ep_cap < 19:                 # IPv4-адрес обязан влезать целиком:
+        show_when = False           # первым жертвуем колонкой времени
+        ep_cap = _ep_cap(show_colo, show_when)
+    if ep_cap < 19:
+        show_colo = False           # затем — нодой; адрес сжимаем в крайнем
+        ep_cap = _ep_cap(show_colo, show_when)
+    ep_cap = max(12, ep_cap)
+
+    ep_w = max(8, max(len(_ep_compact(p["ep"], ep_cap)) for p in plain))
+
+    hdr = ["ENDPOINT".ljust(ep_w), "ВЕРДИКТ".ljust(w_vd),
+           "SCORE".rjust(w_sc), "ПОТЕРИ".rjust(w_ls), "RTT".rjust(w_rt)]
+    if show_colo:
+        hdr.append("НОДА".ljust(w_co))
+    if show_when:
+        hdr.append("КОГДА".ljust(w_wh))
+    hdr_line = "  " + "  ".join(hdr)
+    _box_row(f"{DIM}{hdr_line}{NC}")
+    # разделитель — ровно по ширине таблицы (все ячейки шапки дополнены)
+    _box_row(f"{DIM}{'─' * len(hdr_line)}{NC}")
+    for p in plain:
+        ep = _ep_compact(p["ep"], ep_cap)
+        ep_cell = (f"{CYAN}{ep}{NC}" + " " * (ep_w - len(ep))) \
+            if p["cur"] else ep.ljust(ep_w)
+        vd_cell = (f"{p['vd_col']}{p['vd']}{NC}"
+                   + " " * (w_vd - len(p["vd"]))) \
+            if p["vd_col"] else p["vd"].ljust(w_vd)
+        line = (f"  {ep_cell}  {vd_cell}  {p['sc'].rjust(w_sc)}"
+                f"  {p['ls'].rjust(w_ls)}  {p['rt'].rjust(w_rt)}")
+        if show_colo:
+            line += f"  {p['co'].ljust(w_co)}"
+        if show_when:
+            line += f"  {p['wh']}"
+        _box_row(line)
+    if total_pages > 1:
+        _box_row(f"  {DIM}страница {page + 1}/{total_pages} · "
+                 f"«+» дальше · «-» назад{NC}")
+    return total_pages
 
 
 def _menu_health_report_and_settings() -> None:
     """Подменю «Отчёт и настройки движка» (п. 12 Endpoint Manager): отчёт
-    (дедуп/keep) + глубокий скан (TCP-разведка → топ-N подсетей → полный
-    L2+L3 — отчёт-таблица ENDPOINT/TCP/HS/LOSS/ТРАССА/НОДА/ВЫХОД/Мбит-с/
-    ВЕРДИКТ), лучший из отчёта (best_by из настроек), настройки движка."""
+    (дедуп/keep, пагинация «+/-» — багрепорт 16.12.2026 «некрасиво»: обрезка
+    «… и ещё N (state-файл движка)») + глубокий скан (TCP-разведка → топ-N
+    подсетей → полный L2+L3 — отчёт-таблица ENDPOINT/TCP/HS/LOSS/ТРАССА/
+    НОДА/ВЫХОД/Мбит-с/ВЕРДИКТ), лучший из отчёта (best_by из настроек),
+    текущий runtime-эндпоинт явной строкой (жалоба «не вижу, какой Endpoint
+    вообще активен»), настройки движка."""
     engine = _health_engine()
+    page = 0
     while True:
         os.system("clear")
         state = engine.state_load()
         settings = engine.settings_load(state)
         report = state.get("report") or []
-        best = engine.best_from_report(exclude=_get_warp_endpoint_full(),
-                                       state=state)
+        current_ep = _get_warp_endpoint_full()
+        best = engine.best_from_report(exclude=current_ep, state=state)
 
         _box_top("ОТЧЁТ И НАСТРОЙКИ ДВИЖКА ЗДОРОВЬЯ")
         _box_row()
-        _box_row(f"  Отчёт: {len(report)} эндпоинтов (дедуп по endpoint, "
-                 f"keep {settings.get('keep_endpoints')}/"
-                 f"{settings.get('keep_days')} дн.)")
+        _box_row(f"  Отчёт: {len(report)} эндпоинтов · по одному на адрес · "
+                 f"хранение {settings.get('keep_days')} дн. "
+                 f"(ёмкость {settings.get('keep_endpoints')})")
+        if current_ep:
+            _box_row(f"  Текущий Endpoint: {CYAN}{current_ep}{NC}")
+        else:
+            _box_row(f"  Текущий Endpoint: {YELLOW}не задан{NC}")
         _box_row()
-        _render_health_report_rows(report)
+        total_pages = _render_health_report_rows(report, page=page)
+        page = min(page, total_pages - 1)   # отчёт мог укорачиваться
         _box_row()
         if best:
-            loss_s = (f", потери {best['loss_pct']:.0f}%"
-                      if isinstance(best.get("loss_pct"), (int, float)) else "")
-            _box_row(f"  Лучший рабочий: {GREEN}{best.get('endpoint')}{NC} "
-                     f"(score {best.get('score', '?')}{loss_s}, "
-                     f"политика best_by={settings.get('best_by')})")
+            _box_row(f"  Лучший рабочий: {GREEN}{best.get('endpoint')}{NC}")
+            bits = [f"score {_fmt_health_num(best.get('score'))}"]
+            if isinstance(best.get("loss_pct"), (int, float)):
+                bits.append(f"потери {best['loss_pct']:.0f}%")
+            if isinstance(best.get("rtt_ms"), (int, float)):
+                bits.append(f"RTT {_fmt_health_num(best['rtt_ms'], 'мс')}")
+            if best.get("colo"):
+                bits.append(f"нода {best['colo']}")
+            bits.append("политика "
+                        + _HEALTH_BEST_BY_RU.get(
+                            str(settings.get("best_by")),
+                            str(settings.get("best_by") or "score")))
+            _box_row(f"    {DIM}{' · '.join(bits)}{NC}")
         else:
             _box_row(f"  Лучший рабочий: {YELLOW}— нет кандидатов{NC} "
                      "(запустите глубокий скан)")
@@ -4814,6 +4951,14 @@ def _menu_health_report_and_settings() -> None:
             return
         if ch in ("0", "q", "Q", ""):
             return
+        if ch in ("+", "="):               # листание отчёта вперёд
+            if page + 1 < total_pages:
+                page += 1
+            continue
+        if ch in ("-", "_"):               # листание отчёта назад
+            if page > 0:
+                page -= 1
+            continue
 
         if ch == "1":
             # Глубокий скан: свои порты + early-stop после N успехов (идея
@@ -4836,6 +4981,7 @@ def _menu_health_report_and_settings() -> None:
                 warn("Глубокий скан прерван — wg-probe снесён контекст-менеджером.")
             except Exception as e:  # noqa: BLE001 — TUI не падает трейсбеком
                 warn(f"Глубокий скан не удался: {type(e).__name__}: {e}")
+            page = 0
             input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "2":
