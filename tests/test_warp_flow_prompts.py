@@ -126,9 +126,9 @@ class TestPromptWarpChoiceModeA(_PromptWarpBase):
         """A3: не-RU + «y» + «y» + IP → защита Entry сохранена (каскад)."""
         self._reset_globals(INSTALL_MODE="A")
         self.GEO = ("EE", "Estonia", "🇪🇪")
-        out = self._run_prompt(["y", "y", "185.20.30.40"])
+        out = self._run_prompt(["y", "y", "198.51.100.40"])
         self.assertTrue(self.core.WARP_INSTALL_LOCAL)
-        self.assertEqual(self.core.WARP_PROTECT_ENTRY_IP, "185.20.30.40")
+        self.assertEqual(self.core.WARP_PROTECT_ENTRY_IP, "198.51.100.40")
         # Красное жирное ОБЯЗАТЕЛЬНОЕ предупреждение про разрыв связи
         self.assertIn("ОБЯЗАТЕЛЬНО", out)
 
@@ -148,7 +148,7 @@ class TestPromptWarpChoiceModeB(_PromptWarpBase):
             INSTALL_MODE="B",
             CHAIN_NODES=[
                 {"host": "93.184.216.34", "port": 443},
-                {"host": "185.20.30.40", "port": 443},
+                {"host": "198.51.100.40", "port": 443},
             ],
         )
         out = self._run_prompt(["y", "1", "n"])
@@ -164,7 +164,7 @@ class TestPromptWarpChoiceModeB(_PromptWarpBase):
         self._reset_globals(
             INSTALL_MODE="B",
             AWG_EXIT_ENABLED=True,
-            AWG_EXIT_HOST="91.224.87.154",
+            AWG_EXIT_HOST="198.51.100.154",
             AWG_SSH_AUTH_METHOD="password",
             AWG_SSH_PASSWORD="secret-pass",
         )

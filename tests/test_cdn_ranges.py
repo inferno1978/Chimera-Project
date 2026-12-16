@@ -286,7 +286,14 @@ class TestFwBanCdnGuard(unittest.TestCase):
                                  f"_fw_ban не отказал для CDN-IP {ip}")
 
     def test_fw_ban_allows_non_cdn(self):
-        """Обычный атакующий проходит в фаервол как раньше (не блокируется гардом)."""
+        """Обычный атакующий проходит в фаервол как раньше (не блокируется гардом).
+
+        После bug 1.1 (7a432480: сеть xray_autoban — зеркало банов для
+        port knocking) _fw_ban делает ТРИ _run-вызова: ufw insert 1 deny
+        + ipset create -exist + ipset add -exist. Старая проверка
+        len(calls)==1 описывала дозеркальную эпоху и падала (3 != 1).
+        Проверяем СОСТАВ: FW-бан первым, зеркало получает тот же IP.
+        """
         from chimera.modules import autoban
         calls = []
         core = SimpleNamespace(_run=lambda cmd, **kw: (calls.append(cmd),
@@ -294,8 +301,19 @@ class TestFwBanCdnGuard(unittest.TestCase):
         with patch.object(autoban, "_core_module", lambda: core), \
              patch("shutil.which", lambda n: "/usr/sbin/ufw"):
             self.assertTrue(autoban._fw_ban("203.0.113.66"))
-        self.assertEqual(len(calls), 1)
+        # FW-бан на месте и идёт ПЕРВЫМ: ufw insert 1 deny from <ip> …
+        self.assertTrue(calls, "гард заблокировал обычный бан: нет ни одного вызова")
+        self.assertEqual(calls[0][:3], ["ufw", "insert", "1"],
+                         f"ожидался ufw insert 1 deny первым: {calls}")
         self.assertIn("203.0.113.66", calls[0])
+        self.assertIn("xray-autoban", calls[0])
+        # Зеркало в ipset xray_autoban (bug 1.1): create + add с этим же IP
+        self.assertEqual([c[0] for c in calls], ["ufw", "ipset", "ipset"],
+                         f"ожидались ufw-ban + ipset create + ipset add: {calls}")
+        self.assertEqual(calls[2][:2], ["ipset", "add"],
+                         f"второй ipset-вызов обязан быть add: {calls}")
+        self.assertIn("203.0.113.66", calls[2],
+                      f"зеркало ipset не получило IP атакующего: {calls}")
 
 
 class _RunOnceBase(unittest.TestCase):

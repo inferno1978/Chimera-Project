@@ -367,12 +367,19 @@ class TestPkFollowPort(_PkBase):
         self.assertEqual(st["ports"], [443])
         self.assertTrue(st["enabled"])
 
-        # правила на 443: 6 штук (3 INSERT + 3 APPEND), тег модуля
+        # правила на 443: 7 штук с --dport (4 INSERT: manual-ban/autoban/wl/
+        # knocked — SCANNERS-BLOCK скипается, сета нет в окружении + 3
+        # APPEND-хвоста; +1 к прежним шести — guard-DROP по xray_autoban,
+        # bug 1.1/7a432480: баны AutoBan не обходятся knocking'ом на
+        # защищённом порту), тег модуля
         v4 = "\n".join(self._iptables_rules)
         self.assertIn("--dport 443", v4)
         self.assertIn("KNOCK443", v4)                    # recent-таблица
         self.assertIn("--match-set xray_knocked src -j ACCEPT", v4)
-        self.assertEqual(v4.count("--dport 443"), 6)
+        # bug 1.1: DROP по xray_autoban на защищённом порту — бан AutoBan
+        # не обходится knocking'ом (появился в 7a432480, count 6→7)
+        self.assertIn("--match-set xray_autoban src -j DROP", v4)
+        self.assertEqual(v4.count("--dport 443"), 7)
         # старых правил на 9443 не осталось
         self.assertNotIn("--dport 9443", v4)
         # ufw delete allow 443 (Bug 3 fix внутри install)

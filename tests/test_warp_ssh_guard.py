@@ -389,8 +389,8 @@ class TestApplyModeWiring(_TmpCase):
         """protect_ips прокидывается до commit-confirm (защита Entry-IP)."""
         with patch.object(self.warp, "_apply_full_mode_with_commit_confirm") as m:
             self.warp._apply_mode(self.warp.MODE_FULL, "198.51.100.7", [], [],
-                                 protect_ips=["185.20.30.40"])
-        m.assert_called_once_with("198.51.100.7", ["185.20.30.40"])
+                                 protect_ips=["198.51.100.40"])
+        m.assert_called_once_with("198.51.100.7", ["198.51.100.40"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

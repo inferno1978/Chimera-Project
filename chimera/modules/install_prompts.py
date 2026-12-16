@@ -1878,7 +1878,7 @@ def prompt_warp_choice() -> None:
             if ch != "y":
                 warn("Введите y или n")
                 continue
-            auth, passwd = def_auth, def_pass
+            auth, ssh_pass = def_auth, def_pass
             if transport == "vless" or not (def_auth == "password" and def_pass):
                 # VLESS-ноды не имеют SSH-кредов из Flow — спрашиваем метод.
                 # AWG-ноды без пароля — тоже (key по умолчанию).
@@ -1893,12 +1893,12 @@ def prompt_warp_choice() -> None:
                         print()
                         return
                     if a in ("", "1"):
-                        auth, passwd = "key", ""
+                        auth, ssh_pass = "key", ""
                         break
                     if a == "2":
                         auth = "password"
                         try:
-                            passwd = getpass(f"  Пароль root@{host}: ")
+                            ssh_pass = getpass(f"  Пароль root@{host}: ")
                         except KeyboardInterrupt:
                             print()
                             warn("Ввод пароля отменён — WARP на ноде пропущен")
@@ -1911,7 +1911,7 @@ def prompt_warp_choice() -> None:
                 "host": host,
                 "transport": transport,
                 "auth_method": auth,
-                "ssh_password": passwd,
+                "ssh_password": ssh_pass,
             })
             success(f"  WARP запланирован для {host}")
             break

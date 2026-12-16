@@ -189,16 +189,30 @@ class TestBug4HealthScreenShowsActualPort(unittest.TestCase):
 # методы 1-4 do_dns_leak_test.
 
 class TestDnsReconciliationBoxV4256(unittest.TestCase):
-    """5 кейсов для блока «Сверка конфигурации» .
+    """Кейсы блока «Сверка конфигурации» + разделение по режимам (bug 2.3).
 
     Логика (см. _render_dns_reconciliation_box docstring):
       - loopback → зелёное "проксируется локально"
       - non-loopback + redirect_active (enabled=True, rules_applied=True)
         → зелёное "редирект активен"
-      - non-loopback + redirect НЕ активен → жёлтое "уходит напрямую"
+      - non-loopback + redirect НЕ активен → жёлтое:
+          * Режим B (entry-нода) → "DNS-запросы уходят напрямую,
+            минуя Xray tunnel" (легаси-формулировка, кейсы 1-5);
+          * Режим A (bug 2.3, 7a432480) → "системные запросы сервера
+            идут напрямую; клиентский VPN-трафик — через 127.0.0.1:53 →
+            AdGuard Home → DNSCrypt (это не утечка клиентов)"
+            (кейсы 3a/3b) — resolv.conf в Режиме A обслуживает только
+            системные процессы, «минуя Xray tunnel» вводило в
+            заблуждение (инцидент-репорт 14.12.2026);
         (включая dnscrypt active но rules_applied=False — ключевой кейс бага)
       - non-loopback + health_check бросает исключение → жёлтое (fallback)
       - loopback=True → redirect-логика не влияет (зелёное "localhost")
+
+    Жёлтая ветка зависит от глобала INSTALL_MODE (дефолт модуля — "A"
+    ещё с rebrand-коммита), поэтому _run_box ПИННИТ режим явно:
+    исторические кейсы 1-5 гоняются в "B" (формулировка, ради которой
+    они писались), режим-A кейсы 3a/3b — в "A". Без пиннинга кейсы
+    зависели бы от дефолта и падали на «DNS-запросы уходят напрямую».
     """
 
     def setUp(self):
@@ -214,7 +228,7 @@ class TestDnsReconciliationBoxV4256(unittest.TestCase):
         return cp
 
     def _run_box(self, configured_resolvers, fake_hc=None, hc_raises=False,
-                 dnscrypt_stdout="inactive"):
+                 dnscrypt_stdout="inactive", install_mode="B"):
         """Вызывает _render_dns_reconciliation_box с моками.
 
         Аргументы:
@@ -224,6 +238,10 @@ class TestDnsReconciliationBoxV4256(unittest.TestCase):
           hc_raises: True = health_check_dns_redirect() бросает RuntimeError
           dnscrypt_stdout: stdout от `systemctl is-active dnscrypt-proxy`
                            ("active" или "inactive")
+          install_mode: пиннинг INSTALL_MODE для жёлтой ветки:
+                        "B" — легаси «минуя Xray tunnel» (кейсы 1-5,
+                        писались до bug 2.3), "A" — формулировка
+                        «это не утечка клиентов» (кейсы 3a/3b)
 
         Возвращает захваченный stdout.
         """
@@ -247,6 +265,7 @@ class TestDnsReconciliationBoxV4256(unittest.TestCase):
              patch.dict(self._core_globals, {
                  "_run": fake_run,
                  "health_check_dns_redirect": hc_value,
+                 "INSTALL_MODE": install_mode,
              }):
             self._render(configured_resolvers)
 
@@ -329,6 +348,61 @@ class TestDnsReconciliationBoxV4256(unittest.TestCase):
         self.assertIn("DNS-запросы уходят напрямую", output,
                       f"Должно быть жёлтое когда redirect выключен, вывод:\n{output}")
         self.assertNotIn("DNS-редирект активен", output)
+
+    # ── Кейс 3a: Режим A (bug 2.3) — «это не утечка клиентов» ───────────────
+    def test_mode_a_redirect_disabled_shows_not_client_leak(self):
+        """Кейс 3a (bug 2.3, 7a432480): Режим A, redirect выключен → жёлтое
+        с формулировкой «это не утечка клиентов» и БЕЗ «минуя Xray tunnel»
+        (та корректна только для Режима B — entry-нода; в Режиме A
+        resolv.conf обслуживает только системные процессы сервера,
+        клиентский VPN-трафик резолвится конфигом Xray через AdGuard)."""
+        fake_hc = {
+            "enabled":       False,
+            "rules_applied": False,
+            "port":          5300,
+            "dnscrypt_active": False,
+            "issues":        [],
+        }
+        output = self._run_box(
+            configured_resolvers=["8.8.8.8"],
+            fake_hc=fake_hc,
+            dnscrypt_stdout="inactive",
+            install_mode="A",
+        )
+        self.assertIn("это не утечка клиентов", output,
+                      f"Режим A требует формулировку bug 2.3, вывод:\n{output}")
+        self.assertIn("системные запросы сервера идут напрямую", output)
+        self.assertNotIn("минуя Xray", output,
+                         f"«минуя Xray tunnel» вводит в заблуждение в Режиме A, "
+                         f"вывод:\n{output}")
+        self.assertNotIn("DNS-редирект активен", output)
+
+    # ── Кейс 3b: Режим A + dnscrypt active без правил — та же формулировка ──
+    def test_mode_a_dnscrypt_active_no_rules_shows_not_client_leak(self):
+        """Кейс 3b: Режим A, dnscrypt active но rules_applied=False → та же
+        формулировка bug 2.3 (жёлтое, без «минуя Xray tunnel») — разделение
+        режимов не должно реанимировать баг 038540f (зелёное при мёртвом
+        редиректе)."""
+        fake_hc = {
+            "enabled":       True,
+            "rules_applied": False,
+            "port":          5300,
+            "dnscrypt_active": True,
+            "issues":        ["редирект включён в state, но правила в iptables отсутствуют"],
+        }
+        output = self._run_box(
+            configured_resolvers=["8.8.8.8", "1.1.1.1"],
+            fake_hc=fake_hc,
+            dnscrypt_stdout="active",
+            install_mode="A",
+        )
+        self.assertIn("это не утечка клиентов", output,
+                      f"Режим A требует формулировку bug 2.3, вывод:\n{output}")
+        self.assertNotIn("минуя Xray", output)
+        self.assertNotIn("DNS-редирект активен", output,
+                         f"зелёное при rules_applied=False — баг 038540f, вывод:\n{output}")
+        # Сервис запущен — строка статуса честно показывает «активен»
+        self.assertIn("активен", output)
 
     # ── Кейс 4: health_check_dns_redirect() бросает исключение ─────────────
     def test_non_loopback_health_check_raises_shows_yellow(self):
