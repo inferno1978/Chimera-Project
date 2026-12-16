@@ -199,6 +199,12 @@ _WARP_STATE_MAP: tuple[tuple[str, str], ...] = (
     ("warp_custom_ips",     "WARP_CUSTOM_IPS"),
     ("warp_custom_domains", "WARP_CUSTOM_DOMAINS"),
     ("warp_active_routes",  "WARP_ACTIVE_ROUTES"),
+    # Дополнительные IP для host-маршрутной защиты при FULL (кейс «этот
+    # сервер — Exit-нода каскада»: IP Entry-ноды должен уходить мимо
+    # wg-warp, иначе split-default уведёт связь Entry↔Exit в туннель и
+    # разорвёт каскад). Персистентно: при следующем FULL из меню WARP
+    # (без явного аргумента protect_ips) защита Entry-IP сохраняется.
+    ("warp_protect_ips",    "WARP_PROTECT_IPS"),
 )
 
 
@@ -1420,7 +1426,28 @@ def uninstall_warp() -> bool:
 # =============================================================================
 #  РЕЖИМЫ МАРШРУТИЗАЦИИ — переключение исключительно через `ip route`
 # =============================================================================
-def _warp_apply_full_mode(ssh_client_ip: str) -> None:
+def _sanitize_extra_protect_ips(extra: Optional[list[str]]) -> list[str]:
+    """Чистит список дополнительных защищаемых IP: голые валидные IPv4
+    (без /32), без дублей, в исходном порядке. Ничего из себя не добавляет —
+    это чистая функция над переданным списком (state-объединение делает
+    вызывающий код)."""
+    result: list[str] = []
+    for raw in (extra or []):
+        ip = (raw or "").strip()
+        if "/" in ip:
+            ip = ip.split("/", 1)[0].strip()
+        if not ip:
+            continue
+        if not _is_valid_ipv4(ip):
+            warn(f"Дополнительный защищаемый IP ({ip!r}) не похож на IPv4 — "
+                 f"host-маршрут для него не строится.")
+            continue
+        if ip not in result:
+            result.append(ip)
+    return result
+
+
+def _warp_apply_full_mode(ssh_client_ip: str, extra_protect_ips: Optional[list[str]] = None) -> None:
     """FULL: весь трафик через WARP. SSH-клиент и сам Cloudflare-эндпоинт
     явно маршрутизируются через реальный (захваченный до WARP) шлюз —
     иначе полный туннель неизбежно оборвёт текущую SSH-сессию.
@@ -1459,6 +1486,15 @@ def _warp_apply_full_mode(ssh_client_ip: str) -> None:
     # state обновляется на месте — кейс окт.2026 №12,
     # см. _refresh_ssh_protection_set.
     protect_ips = _refresh_ssh_protection_set(ssh_client_ip)
+
+    # Дополнительные защищаемые IP (кейс Exit-нода каскада): объединяем
+    # ПЕРЕДАННЫЙ список с персистентным из state.json — при следующем FULL
+    # из меню WARP (без аргумента) защита Entry-IP обязана сохраниться,
+    # иначе каскад Entry↔Exit умрёт без всякого предупреждения.
+    _persisted_extra = _sanitize_extra_protect_ips(_state_get("WARP_PROTECT_IPS", []))
+    for _extra_ip in _sanitize_extra_protect_ips(extra_protect_ips) + _persisted_extra:
+        if _extra_ip not in protect_ips:
+            protect_ips.append(_extra_ip)
     ssh_route_ok = False
     if protect_ips and orig_if:
         ssh_route_ok = True
@@ -1541,9 +1577,10 @@ def _warp_apply_runet_mode() -> None:
     success(f"Режим RUNET активирован. Добавлено {len(RUNET_CIDRS)} подсетей.")
 
 
-def _apply_mode(mode: str, ssh_client_ip: str, custom_ips: list[str], custom_domains: list[str]) -> None:
+def _apply_mode(mode: str, ssh_client_ip: str, custom_ips: list[str], custom_domains: list[str],
+                protect_ips: Optional[list[str]] = None) -> None:
     if mode == MODE_FULL:
-        _apply_full_mode_with_commit_confirm(ssh_client_ip)
+        _apply_full_mode_with_commit_confirm(ssh_client_ip, protect_ips)
     elif mode == MODE_SELECTIVE:
         _warp_apply_selective_mode(custom_ips, custom_domains)
     elif mode == MODE_RUNET:
@@ -1680,7 +1717,8 @@ def _rollback_full_mode() -> None:
     _warp_state_save_autonomously()
 
 
-def _apply_full_mode_with_commit_confirm(ssh_client_ip: str) -> None:
+def _apply_full_mode_with_commit_confirm(ssh_client_ip: str,
+                                         protect_ips: Optional[list[str]] = None) -> None:
     """Обёртка над _warp_apply_full_mode() с commit-confirm защитой.
 
     Порядок принципиален: таймер ставится ДО применения маршрутов — если
@@ -1692,7 +1730,7 @@ def _apply_full_mode_with_commit_confirm(ssh_client_ip: str) -> None:
         warn("Защитная сетка commit-confirm недоступна (нет systemd-run?) — "
              "применяем FULL без страховки, как раньше.")
 
-    _warp_apply_full_mode(ssh_client_ip)
+    _warp_apply_full_mode(ssh_client_ip, protect_ips)
 
     if not watchdog_armed:
         return
@@ -3703,9 +3741,17 @@ def configure_warp(
     ssh_client_ip: str,
     custom_ips: Optional[list[str]] = None,
     custom_domains: Optional[list[str]] = None,
+    protect_ips: Optional[list[str]] = None,
 ) -> bool:
     """Сохранена сигнатура старого публичного API: одной командой
-    устанавливает WARP и применяет режим маршрутизации."""
+    устанавливает WARP и применяет режим маршрутизации.
+
+    Расширение (кейс «Exit-нода каскада», 16.12.2026): protect_ips —
+    дополнительные IP (например, IP Entry-ноды), которые при FULL
+    получают host-маршруты через реальный шлюз (мимо wg-warp) — иначе
+    split-default уведёт связь Entry↔Exit в туннель и разорвёт каскад.
+    Список персистится в state.json (warp_protect_ips) и автоматически
+    применяется при любом следующем FULL из меню WARP."""
     custom_ips = custom_ips or []
     custom_domains = custom_domains or []
 
@@ -3717,13 +3763,15 @@ def configure_warp(
     _state_set("WARP_MODE", mode)
     _state_set("WARP_CUSTOM_IPS", custom_ips)
     _state_set("WARP_CUSTOM_DOMAINS", custom_domains)
+    if protect_ips is not None:
+        _state_set("WARP_PROTECT_IPS", _sanitize_extra_protect_ips(protect_ips))
 
     _ensure_original_route()
     if not install_warp():
         return False
 
     _state_set("WARP_CONNECTED", True)
-    _apply_mode(mode, ssh_client_ip or "", custom_ips, custom_domains)
+    _apply_mode(mode, ssh_client_ip or "", custom_ips, custom_domains, protect_ips)
     _warp_state_save_autonomously()
     return True
 

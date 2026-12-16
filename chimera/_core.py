@@ -401,7 +401,7 @@ from chimera.modules.xray_install import (
 # ── Tier-4 рефакторинг: Install prompts ──────────────────────────────────────
 from chimera.modules.install_prompts import (
     prompt_parameters, prompt_install_mode, prompt_protocol_mode,
-    prompt_awg_exit_mode,
+    prompt_awg_exit_mode, prompt_warp_choice,
 )
 # ── Tier-4 рефакторинг: Users manager ────────────────────────────────────────
 from chimera.modules.users_manager import (
@@ -1077,6 +1077,14 @@ H2_EXIT_ENABLED:     bool = False  # True если выбран Hysteria2 как
 # При H2_EXIT_ENABLED=True: AWG_EXIT_ENABLED=False, prompt_chain_params_multi() пропускается.
 # Xray конфиг генерируется стандартным generate_xray_config_chain_entry_multi() без изменений.
 # После установки вызывается h2_exit_install_local() из hysteria2_exit_mgr.
+# ──────────────────────────────────────────────────────────────────────────────
+# ── Cloudflare WARP в установочном Flow (16.12.2026, схема «Exit за WARP») ─────
+# Заполняются prompt_warp_choice() (install_prompts.py); потребляются
+# _warp_flow_apply() в конце do_full_install(). Пароли в state.json НЕ
+# попадают (WARP_EXIT_PLAN — runtime-only, как AWG_SSH_PASSWORD).
+WARP_INSTALL_LOCAL:      bool = False  # Режим A: поставить WARP на этот сервер
+WARP_PROTECT_ENTRY_IP:  str  = ""     # Режим A: IP Entry-ноды (host-маршрут защиты)
+WARP_EXIT_PLAN:         list = []     # Режим B: [{host, transport, auth_method, ssh_password}]
 # ──────────────────────────────────────────────────────────────────────────────
 AWG_EXIT_HOST:       str  = ""     # IP зарубежного VPS с AWG-сервером
 AWG_EXIT_PORT:       int  = 51820  # UDP-порт AWG-сервера
@@ -4037,6 +4045,116 @@ def _release_prev_vless_port(prev_port: int) -> None:
         warn(f"Port knocking: не удалось перенести на порт {SERVER_PORT}: {e}")
 
 
+# ── Cloudflare WARP (Flow 16.12.2026): применение решений prompt_warp_choice() ────
+WARP_FLOW_RESULT: dict = {}      # {"local": bool} | {"remote_ok": N, "remote_total": M}
+
+
+def _warp_flow_summary_line() -> str:
+    """Строка WARP для финального бокса установки (пустая = не показывать)."""
+    if not WARP_FLOW_RESULT:
+        return ""
+    if WARP_FLOW_RESULT.get("local") is True:
+        return f"{GREEN}активен на этой ноде{NC} {DIM}(egress: Cloudflare){NC}"
+    if WARP_FLOW_RESULT.get("local") is False:
+        return f"{YELLOW}не установлен (см. лог/меню WARP){NC}"
+    ok = WARP_FLOW_RESULT.get("remote_ok", 0)
+    total = WARP_FLOW_RESULT.get("remote_total", 0)
+    if total:
+        color = GREEN if ok == total else (YELLOW if ok else RED)
+        return f"{color}{ok}/{total} exit-нод(ы){NC} {DIM}(egress: Cloudflare){NC}"
+    return ""
+
+
+def _warp_flow_apply() -> None:
+    """Применение решений prompt_warp_choice() в САМОМ конце do_full_install()
+    (после health-check и записи state.json — warp.py пишет свои warp_* ключи
+    автономно, ранняя перезапись STATE_FILE их затёрла бы).
+
+    A (WARP_INSTALL_LOCAL): configure_warp('full') с защитой Entry-IP
+      (WARP_PROTECT_ENTRY_IP → warp_protect_ips в state.json — защита
+      персистит для всех последующих FULL из меню WARP).
+    B (WARP_EXIT_PLAN): warp_remote.warp_remote_install() по каждой ноде —
+      удалённо по SSH, protect_ips=[наш IPv4] (IP Entry как источник SSH).
+
+    Дизайн-инвариант: любой сбой WARP — warning, НЕ исключение: базовая
+    установка уже завершена и обязана остаться в рабочем состоянии.
+    """
+    global WARP_FLOW_RESULT
+    WARP_FLOW_RESULT = {}
+
+    if not WARP_INSTALL_LOCAL and not WARP_EXIT_PLAN:
+        return
+
+    # ── A: WARP на этот сервер (локально, END-to-END через warp.py) ────────────
+    if WARP_INSTALL_LOCAL:
+        print()
+        _box_top("☁  CLOUDFLARE WARP — установка на этот сервер")
+        try:
+            from chimera.modules.warp import configure_warp, _detect_ssh_client_ip
+        except ImportError as _e:
+            warn(f"Модуль warp недоступен: {_e} — установка WARP пропущена")
+            WARP_FLOW_RESULT = {"local": False}
+            return
+        _ssh_ip = _detect_ssh_client_ip()
+        _protect = [WARP_PROTECT_ENTRY_IP] if WARP_PROTECT_ENTRY_IP else []
+        _ok = False
+        try:
+            _ok = configure_warp("full", _ssh_ip, protect_ips=_protect)
+        except Exception as _e:
+            warn(f"WARP: ошибка установки: {_e}")
+        WARP_FLOW_RESULT = {"local": bool(_ok)}
+        if _ok:
+            success("WARP: режим FULL применён — подтвердите связность "
+                    "в commit-confirm промпте выше (y) в течение 45 сек.")
+            _box_row(f"  Endpoint по умолчанию: {DIM}engage.cloudflareclient.com:2408{NC}")
+        else:
+            warn("WARP не установлен (регистрация CF/сеть?) — установка Chimera продолжена.")
+        _box_row(f"  При необходимости протестируйте/смените Endpoint:")
+        _box_row(f"  {BOLD}Главное меню → Настройки сети → [4] Cloudflare WARP{NC}")
+        _box_bottom()
+        return
+
+    # ── B: WARP на exit-ноды (удалённо по SSH через warp_remote) ───────────────
+    print()
+    _box_top(f"☁  CLOUDFLARE WARP — удалённая установка на exit-ноды ({len(WARP_EXIT_PLAN)})")
+    try:
+        from chimera.modules.warp_remote import warp_remote_install
+    except ImportError as _e:
+        warn(f"Модуль warp_remote недоступен: {_e} — WARP на exit-ноды не установлен")
+        return
+    _entry_ip = get_server_ip("4") or ""
+    _ok_count = 0
+    for _plan in WARP_EXIT_PLAN:
+        _host = (_plan.get("host") or "").strip()
+        if not _host:
+            continue
+        _ok = False
+        try:
+            _ok = warp_remote_install(
+                _host,
+                auth_method=_plan.get("auth_method", "key"),
+                ssh_password=_plan.get("ssh_password", ""),
+                protect_ips=[_entry_ip] if _entry_ip else None,
+            )
+        except Exception as _e:
+            warn(f"WARP на {_host}: непредвиденная ошибка: {_e}")
+        if _ok:
+            _ok_count += 1
+            log_to_file("SUCCESS", f"WARP (Flow): установлен на {_host}")
+        else:
+            log_to_file("WARN", f"WARP (Flow): НЕ установлен на {_host} — каскад работает без WARP")
+    WARP_FLOW_RESULT = {"remote_ok": _ok_count, "remote_total": len(WARP_EXIT_PLAN)}
+    _box_row()
+    if _ok_count == len(WARP_EXIT_PLAN):
+        _box_row(f"  Все {GREEN}{_ok_count}{NC} exit-нод(ы) теперь уходят в Интернет через Cloudflare")
+    elif _ok_count:
+        _box_row(f"  WARP: {GREEN}{_ok_count}{NC}/{len(WARP_EXIT_PLAN)} нод — см. лог выше")
+    else:
+        _box_row(f"  {YELLOW}WARP не установлен ни на одну ноду — каскад работает как есть{NC}")
+    _box_row(f"  Endpoint/диагностика на ноде: {BOLD}Настройки сети → [4] Cloudflare WARP{NC}")
+    _box_bottom()
+
+
 def do_full_install() -> None:
     global INSTALL_STARTED, PARAM_USE_DNSCRYPT, DNSCRYPT_INSTALLED
     global PARAM_USE_AGHOME, AGHOME_INSTALLED
@@ -4087,6 +4205,13 @@ def do_full_install() -> None:
 
         # ── TCP Fast Open: промпт с предупреждением (дефолт ВЫКЛ) ──────────────
         prompt_tfo_choice()
+
+        # ── Cloudflare WARP (16.12.2026): A — на этот сервер (гео+ТСПУ-варнинг,
+        #    IP Entry красным жирным при Exit-роли); B — по каждой exit-ноде.
+        #    Мутирует WARP_INSTALL_LOCAL / WARP_PROTECT_ENTRY_IP / WARP_EXIT_PLAN;
+        #    применение — _warp_flow_apply() в САМОМ конце установки (сервисы
+        #    уже подняты, state.json записан — сбои WARP не валят инсталл).
+        prompt_warp_choice()
 
     except KeyboardInterrupt:
         print()
@@ -4569,6 +4694,16 @@ def do_full_install() -> None:
         f"{datetime.now().isoformat()} domain={PARAM_DOMAIN} mode={INSTALL_MODE}\n"
     )
 
+    # ── Cloudflare WARP (Flow 16.12.2026): применение ПОСЛЕ health-check и
+    # записи state.json (warp.py пишет warp_* ключи автономно — раньше его
+    # затёрла бы перезапись STATE_FILE выше). Любой сбой WARP НЕ валит
+    # установку: юзер получает warning + точный путь до WARP manager.
+    try:
+        _warp_flow_apply()
+    except Exception as _warp_flow_err:
+        warn(f"WARP (Flow): непредвиденная ошибка — установка продолжена: {_warp_flow_err}")
+        log_to_file("ERROR", f"_warp_flow_apply: {_warp_flow_err}")
+
     PROGRESS.update(10, "Готово")
 
     install_end  = time.time()
@@ -4663,6 +4798,9 @@ def do_full_install() -> None:
         _box_row(f"  IPv6:         {YELLOW}не обнаружен (IPv4-only){NC}")
     _box_row(f"  Шаблон:       {CYAN}{tmpl_names[int(PARAM_SITE_TEMPLATE or '0')]}{NC}")
     _box_row(f"  BBR:          {CYAN}{bbr_status}{NC}")
+    _warp_line = _warp_flow_summary_line()
+    if _warp_line:
+        _box_row(f"  WARP:         {_warp_line}")
     _box_sep()
     _box_row(f"  IPv4:         {CYAN}{ipv4_show or 'н/д'}{NC}")
     if IS_IPV6_AVAILABLE:

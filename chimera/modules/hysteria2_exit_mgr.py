@@ -495,11 +495,15 @@ def h2_exit_remote_install(
     ports: Optional[list[int]] = None,
     auth_password: str = "",
     ssh_port: int = 22,
+    install_warp: Optional[bool] = None,
 ) -> bool:
     """
     Устанавливает Hysteria2 на удалённую Exit-ноду через SSH.
     Использует тот же SSH-паттерн что cluster_ops.
     ssh_port — SSH-порт удалённой ноды (по умолчанию 22).
+    install_warp — Cloudflare WARP на этой Exit-ноде после H2 (Flow
+    16.12.2026, схема «Exit за WARP»): None — спросить интерактивно
+    (TUI-бокс, дефолт N); True/False — без вопроса (авто-Flow/скрипты).
     """
     info(f"Удалённая установка H2 → {host}:{ssh_port}")
     if not ports:
@@ -683,6 +687,44 @@ def h2_exit_remote_install(
         "h2_up",
         f"Удалённая Exit-нода {h2_node_label(host, ports[0] if ports else 443, _old.get('name', ''))} установлена",
     )
+
+    # ── Cloudflare WARP на H2-exit (Flow 16.12.2026): схема unswitch-style ──
+    # Exit за WARP: интернет видит IP Cloudflare, а не реальный IP ноды.
+    # install_warp=None → интерактивный вопрос (дефолт N); пароль тот же
+    # SSH-пароль, что и для установки H2 (метод — password при ssh_pass,
+    # иначе key). Защита: наш IP (= Entry) уходит в host-маршрутную защиту.
+    if install_warp is None:
+        try:
+            from chimera.modules.box_renderer import _box_top, _box_row, _box_bottom
+            print()
+            _box_top("☁  CLOUDFLARE WARP — Exit-нода H2")
+            _box_row(f"  Хост: {host}")
+            _box_row(f"  Интернет будет видеть IP Cloudflare, а не реальный IP ноды")
+            _box_row()
+            _ans = input(f"  {CYAN}Установить WARP на {host}? [y/N]:{NC}").strip().lower()
+            install_warp = _ans in ("y", "yes", "д", "да")
+            _box_bottom()
+        except Exception:
+            install_warp = False
+    if install_warp:
+        try:
+            from chimera.modules.warp_remote import warp_remote_install
+            _w_auth = "password" if ssh_pass else "key"
+            _entry_ip = ""
+            try:
+                import importlib as _il
+                _entry_ip = _il.import_module("chimera._core").get_server_ip("4") or ""
+            except Exception:
+                pass
+            warp_remote_install(
+                host,
+                auth_method=_w_auth,
+                ssh_password=ssh_pass or "",
+                ssh_port=ssh_port,
+                protect_ips=[_entry_ip] if _entry_ip else None,
+            )
+        except Exception as _w_e:
+            warn(f"WARP на {host}: ошибка: {_w_e} — H2 работает без WARP")
     return True
 
 

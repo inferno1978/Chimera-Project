@@ -3,7 +3,7 @@ chimera/modules/install_prompts.py
 ───────────────────────────────────────────────────────────────────────────────
 Интерактивные запросы параметров установки.
 
-Содержит 4 функции, вынесенные из _core.py:
+Содержит 5 функций, вынесенные из _core.py:
   • ``prompt_parameters()``      — большая (~385 строк) функция, опрашивающая
     пользователя по 11 пунктам (UUID, ShortID, REALITY-ключи, SpiderX, сокет,
     домен, email, domainStrategy, шаблон сайта, DNSCrypt, fingerprint).
@@ -21,11 +21,21 @@ chimera/modules/install_prompts.py
     ``AWG_EXIT_ENABLED``, ``AWG_EXIT_HOST``, ``AWG_EXIT_PORT``, ``AWG_JC`` и
     прочие ``AWG_*``, ``AWG_SSH_AUTH_METHOD``, ``AWG_SSH_PASSWORD``,
     ``PARAM_REALITY_DEST``, ``H2_EXIT_ENABLED``.
+  • ``prompt_warp_choice()``     — Cloudflare WARP в установочном Flow
+    (16.12.2026, схема unswitch-style «Exit за WARP»). Режим A: предложение
+    на этот сервер (гео-чек + красное жирное ТСПУ-предупреждение для РФ,
+    т.к. гео иногда ошибается — предупреждение и не-РФ, но мягче);
+    если сервер будет Exit-нодой каскада — красным жирным ОБЯЗАТЕЛЬНЫЙ
+    ввод IP Entry (иначе FULL разорвёт связь Entry↔Exit).
+    Режим B: вопрос отдельно по КАЖДОЙ exit-ноде (VLESS/AWG — SSH-креды
+    для удалённой установки; H2 — инфо-бокс: WARP предложится при
+    настройке ноды через меню 7). Мутирует ``WARP_INSTALL_LOCAL``,
+    ``WARP_PROTECT_ENTRY_IP``, ``WARP_EXIT_PLAN``.
 
 Точки входа из _core.py:
     from chimera.modules.install_prompts import (
         prompt_parameters, prompt_install_mode, prompt_protocol_mode,
-        prompt_awg_exit_mode,
+        prompt_awg_exit_mode, prompt_warp_choice,
     )
 
 Глобалы ядра мутируются через dual-form паттерн:
@@ -1610,3 +1620,309 @@ def prompt_awg_exit_mode() -> None:
     success("Параметры AWG сохранены")
     # === PATCH v2: спрашиваем о дополнительных нодах ===
     _prompt_awg_additional_nodes()
+
+
+# =============================================================================
+#  CLOUDFLARE WARP В УСТАНОВОЧНОМ FLOW (16.12.2026)
+#  Схема unswitch-style: Клиент → Entry (РФ) → Exit (зарубеж) → WARP → Интернет
+# =============================================================================
+def _warp_prompt_ipv4(text: str) -> str:
+    """Валидированный ввод IPv4 (или домена — мягкая проверка). Пустой
+    ввод переспрашивает: это защита от разрыва каскада, а не опция."""
+    import ipaddress as _ipa
+    warn = _core_module().warn
+    while True:
+        try:
+            raw = input(f"  {text}").strip()
+        except KeyboardInterrupt:
+            print()
+            return ""
+        if not raw:
+            warn("Пустой ввод недопустим — связь Entry↔Exit будет разорвана "
+                 "режимом FULL. Введите IP Entry-ноды (или 's' — пропустить WARP).")
+            continue
+        if raw.lower() == "s":
+            return ""
+        try:
+            _ipa.ip_address(raw)
+            return raw
+        except ValueError:
+            # Домен допустим — маршрут будет строиться по его резолву,
+            # но предупреждаем: IP надёжнее (резолв может смениться).
+            if "." in raw and " " not in raw:
+                warn(f"{raw!r} — не IP, а домен. Это допустимо, но IP надёжнее "
+                     f"(резолв домена может измениться). Введите ещё раз или "
+                     f"Enter-подтвердите домен.")
+                try:
+                    again = input(f"  Оставить домен {raw}? [Y/n]: ").strip().lower()
+                except KeyboardInterrupt:
+                    return ""
+                if again in ("", "y"):
+                    return raw
+                continue
+            warn(f"{raw!r} не похож на IP-адрес — попробуйте ещё раз "
+                 f"(или 's' — пропустить установку WARP).")
+
+
+def prompt_warp_choice() -> None:
+    """Cloudflare WARP в установочном Flow.
+
+    Режим A: предложение поставить WARP на этот сервер.
+      • гео-чек server country (resources.get_server_country_cached):
+        РФ → КРАСНОЕ ЖИРНОЕ предупреждение (ТСПУ зачастую блокирует
+        хендшейк WARP с российских хостингов); не-РФ → жёлтое (гео-чек
+        иногда ошибается — предупреждаем мягко, но предупреждаем);
+      • если сервер будет Exit-нодой каскада — КРАСНЫМ ЖИРНЫМ обязательный
+        ввод IP Entry (host-маршрут защиты, иначе FULL уведёт связь в
+        туннель и разорвёт каскад и SSH).
+
+    Режим B (этот сервер — Entry, РФ): WARP на Entry не нужен и не
+    предлагается. Вместо этого — вопрос ОТДЕЛЬНО ПО КАЖДОЙ exit-ноде
+    (транспорты VLESS/AWG: удалённая SSH-установка через warp_remote;
+    H2 — инфо: WARP предложится при настройке ноды через меню 7).
+
+    Мутирует глобалы ядра: WARP_INSTALL_LOCAL, WARP_PROTECT_ENTRY_IP,
+    WARP_EXIT_PLAN (список dict: host, transport, auth_method,
+    ssh_password).
+    """
+    core = _core_module()
+    _box_top    = core._box_top
+    _box_row    = core._box_row
+    _box_item   = core._box_item
+    _box_desc   = core._box_desc
+    _box_sep    = core._box_sep
+    _box_bottom = core._box_bottom
+    _box_wrap_msg = core._box_wrap_msg
+    success = core.success
+    warn    = core.warn
+    info    = core.info
+    BOLD, RED, YELLOW, CYAN, GREEN, DIM, NC = (
+        core.BOLD, core.RED, core.YELLOW, core.CYAN, core.GREEN, core.DIM, core.NC)
+    getpass = core.getpass
+
+    # Сброс прошлых решений (повторный запуск Flow в том же процессе)
+    WARP_INSTALL_LOCAL = False
+    WARP_PROTECT_ENTRY_IP = ""
+    WARP_EXIT_PLAN = []
+    for _g in ("WARP_INSTALL_LOCAL", "WARP_PROTECT_ENTRY_IP", "WARP_EXIT_PLAN"):
+        setattr(core, _g, locals()[_g])
+
+    INSTALL_MODE     = getattr(core, "INSTALL_MODE", "A")
+    AWG_EXIT_ENABLED = getattr(core, "AWG_EXIT_ENABLED", False)
+    H2_EXIT_ENABLED  = getattr(core, "H2_EXIT_ENABLED", False)
+    CHAIN_NODES      = getattr(core, "CHAIN_NODES", []) or []
+    AWG_EXIT_HOST    = getattr(core, "AWG_EXIT_HOST", "")
+    AWG_NODES        = getattr(core, "AWG_NODES", []) or []
+    AWG_SSH_AUTH_METHOD = getattr(core, "AWG_SSH_AUTH_METHOD", "key")
+    AWG_SSH_PASSWORD    = getattr(core, "AWG_SSH_PASSWORD", "")
+
+    print()
+    _box_top("☁  CLOUDFLARE WARP — выход в Интернет за Cloudflare")
+    _box_row()
+    _box_desc("Интернет будет видеть IP Cloudflare (104.28.x.x), а не реальный IP ноды.")
+    _box_desc("Жалобы/баны уходят в Cloudflare; реальный IP сервера не светится.")
+    _box_row()
+
+    # ── РЕЖИМ A: WARP на этот сервер ─────────────────────────────────────────
+    if INSTALL_MODE == "A":
+        _cc, _cname, _cflag = ("??", "Unknown", "🌐")
+        try:
+            from chimera.modules.resources import get_server_country_cached
+            _cc, _cname, _cflag = get_server_country_cached()
+        except Exception as _e:
+            info(f"Гео-чек недоступен ({_e}) — показываю полное предупреждение.")
+        geo_ru = (_cc or "").upper() == "RU"
+        geo_unknown = (_cc or "") in ("??", "")
+        _box_desc(f"Гео этого сервера: {_cflag} {_cname} ({_cc or '?'})"
+                  f"{YELLOW} — гео-чек иногда ошибается{NC}")
+        _box_row()
+
+        if geo_ru or geo_unknown:
+            # КРАСНОЕ ЖИРНОЕ предупреждение (ТСПУ) — «тонкая игра»: гео-чек
+            # врёт, поэтому при не-РФ предупреждение тоже есть, но мягче (ниже).
+            _box_wrap_msg(f"  {RED}{BOLD}", 2,
+                "⚠ ВНИМАНИЕ: ТСПУ (DPI) зачастую БЛОКИРУЕТ WARP на российских "
+                "хостингах — хендшейк не проходит, туннель мёртв. "
+                "Возможна установка, но с большой вероятностью потребует "
+                f"подбора Endpoint (порт 864/IPv6 и т.п.).{NC}")
+            _box_wrap_msg(f"  {RED}{BOLD}", 2,
+                "Если этот сервер — зарубежная Exit-нода каскада, WARP "
+                "безопасен и рекомендуется.{NC}")
+        else:
+            _box_wrap_msg(f"  {YELLOW}", 2,
+                "Сервер определён как зарубежный — ТСПУ-блокировка WARP "
+                "неактуальна. Но гео-чек иногда ошибается: если сервер "
+                "фактически в РФ — WARP может не прохендшейкаться "
+                "(лечится подбором Endpoint в WARP manager).")
+        _box_row()
+        _box_item("Y", f"{GREEN}Установить WARP{NC} — весь исходящий трафик за Cloudflare")
+        _box_item("N", f"Пропустить{NC}  (по умолчанию — потом можно через "
+                       f"{DIM}Настройки сети → [4] Cloudflare WARP{NC})")
+        _box_row()
+        while True:
+            try:
+                ch = input(f"  {CYAN}Установить Cloudflare WARP? [y/N]:{NC} ").strip().lower()
+            except KeyboardInterrupt:
+                print()
+                return
+            if ch in ("", "n"):
+                success("WARP пропущен")
+                return
+            if ch == "y":
+                break
+            warn("Введите y или n")
+
+        # Этот сервер будет Exit-нодой каскада? → ОБЯЗАТЕЛЬНЫЙ IP Entry
+        _box_row()
+        _box_item("Y", "Этот сервер будет Exit-нодой каскада "
+                       "(chimera на Entry где-то ещё)")
+        _box_desc("Тогда нужен IP Entry-ноды — под него строится защитный")
+        _box_desc("host-маршрут мимо WARP-туннеля.")
+        _box_item("N", "Обычный одиночный сервер (без Entry)")
+        _box_row()
+        while True:
+            try:
+                ch2 = input(f"  {CYAN}Это Exit-нода каскада? [y/N]:{NC} ").strip().lower()
+            except KeyboardInterrupt:
+                print()
+                return
+            if ch2 in ("", "n"):
+                WARP_PROTECT_ENTRY_IP = ""
+                break
+            if ch2 == "y":
+                _box_wrap_msg(f"  {RED}{BOLD}", 2,
+                    "УКАЖИТЕ IP ВХОДНОЙ НОДЫ (Entry) — ОБЯЗАТЕЛЬНО! Без него "
+                    "режим FULL уведёт связь Entry↔Exit в туннель WARP и "
+                    "РАЗОРВЁТ каскад (и, возможно, SSH). "
+                    f"{NC}('s' — отказаться от WARP)")
+                entry_ip = _warp_prompt_ipv4(f"{BOLD}IP Entry-ноды:{NC} ")
+                if not entry_ip:
+                    warn("IP Entry не указан — установка WARP отменена (каскад в безопасности).")
+                    return
+                WARP_PROTECT_ENTRY_IP = entry_ip
+                break
+            warn("Введите y или n")
+
+        WARP_INSTALL_LOCAL = True
+        setattr(core, "WARP_INSTALL_LOCAL", WARP_INSTALL_LOCAL)
+        setattr(core, "WARP_PROTECT_ENTRY_IP", WARP_PROTECT_ENTRY_IP)
+        _box_row()
+        _box_row(f"  WARP: {GREEN}будет установлен на этот сервер{NC}"
+                 + (f"  (защита Entry: {CYAN}{WARP_PROTECT_ENTRY_IP}{NC})"
+                    if WARP_PROTECT_ENTRY_IP else ""))
+        _box_bottom()
+        success("WARP запланирован — установка выполнится после запуска Xray")
+        return
+
+    # ── РЕЖИМ B: этот сервер — Entry; вопрос по каждой exit-ноде ────────────
+    _box_desc(f"Этот сервер — {BOLD}Entry{NC} (РФ). WARP на Entry не нужен:")
+    _box_desc("Entry не выпускает клиентский трафик в Интернет — его роль")
+    _box_desc("транспортировка до Exit. WARP ставится на Exit-нодах.")
+    _box_row()
+
+    if H2_EXIT_ENABLED and not AWG_EXIT_ENABLED:
+        _box_wrap_msg(f"  {YELLOW}", 2,
+            "Hysteria2: Exit-ноды этого транспорта настраиваются ПОСЛЕ "
+            "установки (меню 7 → Hysteria2 транспорт). При настройке "
+            "каждой ноды WARP будет предложен автоматически.")
+        _box_bottom()
+        return
+
+    # Сбор нод: AWG (первая + доп.) или VLESS (CHAIN_NODES)
+    nodes: list = []  # (host, transport, default_auth, default_pass)
+    if AWG_EXIT_ENABLED:
+        if AWG_EXIT_HOST:
+            nodes.append((AWG_EXIT_HOST, "awg", AWG_SSH_AUTH_METHOD, AWG_SSH_PASSWORD))
+        seen = {AWG_EXIT_HOST}
+        for n in AWG_NODES:
+            h = n.get("host", "")
+            if h and h not in seen:
+                seen.add(h)
+                nodes.append((h, "awg",
+                              AWG_SSH_AUTH_METHOD,
+                              n.get("ssh_password", "") or AWG_SSH_PASSWORD))
+        _box_desc(f"Транспорт каскада: AmneziaWG — {len(nodes)} exit-нод(ы)")
+    else:
+        for n in CHAIN_NODES:
+            h = n.get("host", "") if isinstance(n, dict) else ""
+            if h:
+                nodes.append((h, "vless", "key", ""))
+        _box_desc(f"Транспорт каскада: VLESS — {len(nodes)} exit-нод(ы)")
+    _box_row()
+
+    if not nodes:
+        _box_wrap_msg(f"  {YELLOW}", 2,
+            "Exit-ноды не заданы — WARP предложите при их добавлении "
+            "(меню 7/8 или повторный запуск установки).")
+        _box_bottom()
+        return
+
+    for idx, (host, transport, def_auth, def_pass) in enumerate(nodes, 1):
+        _box_item(f"{idx}", f"Exit-нода: {BOLD}{host}{NC}  ({transport.upper()})")
+    _box_row()
+    _box_desc(f"Для каждой ноды — отдельный вопрос. WARP ставится по SSH")
+    _box_desc(f"(удалённо, с этого Entry — ваш IP уже в защите маршрута).")
+    _box_row()
+
+    for idx, (host, transport, def_auth, def_pass) in enumerate(nodes, 1):
+        _box_row()
+        _box_row(f"  Нода {idx}/{len(nodes)}: {BOLD}{host}{NC} ({transport.upper()})")
+        while True:
+            try:
+                ch = input(f"  {CYAN}Установить WARP на {host}? [y/N]:{NC} ").strip().lower()
+            except KeyboardInterrupt:
+                print()
+                return
+            if ch in ("", "n"):
+                break
+            if ch != "y":
+                warn("Введите y или n")
+                continue
+            auth, passwd = def_auth, def_pass
+            if transport == "vless" or not (def_auth == "password" and def_pass):
+                # VLESS-ноды не имеют SSH-кредов из Flow — спрашиваем метод.
+                # AWG-ноды без пароля — тоже (key по умолчанию).
+                _box_row()
+                _box_item("1", f"{GREEN}SSH-ключ{NC}  — ~/.ssh/id_ed25519 / id_rsa (рекомендуется)")
+                _box_item("2", f"{CYAN}Пароль{NC}    — root-пароль ноды")
+                _box_row()
+                while True:
+                    try:
+                        a = input(f"  {CYAN}Метод SSH [1/2, Enter=1]:{NC} ").strip()
+                    except KeyboardInterrupt:
+                        print()
+                        return
+                    if a in ("", "1"):
+                        auth, passwd = "key", ""
+                        break
+                    if a == "2":
+                        auth = "password"
+                        try:
+                            passwd = getpass(f"  Пароль root@{host}: ")
+                        except KeyboardInterrupt:
+                            print()
+                            warn("Ввод пароля отменён — WARP на ноде пропущен")
+                            auth = None
+                        break
+                    warn("Введите 1 или 2")
+                if auth is None:
+                    break
+            WARP_EXIT_PLAN.append({
+                "host": host,
+                "transport": transport,
+                "auth_method": auth,
+                "ssh_password": passwd,
+            })
+            success(f"  WARP запланирован для {host}")
+            break
+
+    setattr(core, "WARP_EXIT_PLAN", WARP_EXIT_PLAN)
+    _box_row()
+    if WARP_EXIT_PLAN:
+        _box_row(f"  Итого: WARP будет установлен на {GREEN}{len(WARP_EXIT_PLAN)}"
+                 f"{NC} exit-нод(ы): {', '.join(p['host'] for p in WARP_EXIT_PLAN)}")
+        _box_desc(f"Установка выполнится после запуска Entry-стека (удалённо, по SSH).")
+    else:
+        _box_desc("WARP не выбран ни для одной ноды — можно добавить позже "
+                  f"({DIM}Настройки сети → [4] Cloudflare WARP{NC})")
+    _box_bottom()

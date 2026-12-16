@@ -375,12 +375,22 @@ class TestApplyFullMode(_TmpCase):
 
 
 class TestApplyModeWiring(_TmpCase):
-    """_apply_mode(FULL) уходит в commit-confirm обёртку с исходным IP."""
+    """_apply_mode(FULL) уходит в commit-confirm обёртку с исходным IP.
+
+    Flow 16.12.2026 (Exit за WARP): сигнатура расширена protect_ips
+    (None = без доп. host-маршрутной защиты Entry-IP — прежнее поведение)."""
 
     def test_full_dispatches_to_commit_confirm(self):
         with patch.object(self.warp, "_apply_full_mode_with_commit_confirm") as m:
             self.warp._apply_mode(self.warp.MODE_FULL, "198.51.100.7", [], [])
-        m.assert_called_once_with("198.51.100.7")
+        m.assert_called_once_with("198.51.100.7", None)
+
+    def test_full_dispatches_with_protect_ips(self):
+        """protect_ips прокидывается до commit-confirm (защита Entry-IP)."""
+        with patch.object(self.warp, "_apply_full_mode_with_commit_confirm") as m:
+            self.warp._apply_mode(self.warp.MODE_FULL, "198.51.100.7", [], [],
+                                 protect_ips=["185.20.30.40"])
+        m.assert_called_once_with("198.51.100.7", ["185.20.30.40"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
