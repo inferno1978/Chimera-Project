@@ -13,30 +13,55 @@ Cloudflare WARP → Интернет. Exit-нода с WARP не светит с
 трафик в интернет — см. WARP_FAQ.md).
 
 Механика (зеркалит warp.py install_warp(), но по SSH и без python-стека
-на удалённой стороне — только bash):
+на удалённой стороне — только bash). Доводка по результатам реального
+деплоя на 5 Exit-нодах (16.12.2026):
   1. SSH-проверка (sshpass -e для пароля, пароль только через env, как в
      awg_transport.awg_setup_remote_server)
-  2. Захват реального шлюза/интерфейса Exit-ноды ДО любых изменений
+  2. Захват реального шлюза/интерфейса Exit-ноды ДО любых изменений +
+     $SSH_CONNECTION → собственный IP ноды (для policy-rule 30000)
   3. apt/dnf install wireguard wireguard-tools
   4. Скачивание wgcf (GitHub, 3 зеркала — github/ghproxy — паттерн
-     hysteria2_exit_mgr), регистрация CF-аккаунта с анти-429 ретраями
-     (3 попытки, паузы 30/60 сек — как warp.py _wgcf_register)
-  5. wgcf generate → Table = off (ядро Exit-ноды не трогает основную
-     таблицу маршрутизации) + вырезаем DNS-строки (как _inject_table_off)
-  6. /etc/wireguard/wg-warp.conf + аккаунт в /etc/wireguard/
-     (переживает удаление — анти-429)
+     hysteria2_exit_mgr). Прод: все зеркала МЕРТВЫ с хостингов нод →
+     SFTP-фолбэк — заливка локального бинаря wgcf с машины-менеджера
+     (scp той же sshpass/BatchMode-машинерией, WGCF_LOCAL_CANDIDATES)
+  5. Пиннинг CF-хостов в /etc/hosts (прод: DNS-стек нод флэйкается —
+     AdGuardHome на 127.0.0.1 + resolv.conf «timeout:1 attempts:1»
+     роняли wgcf register/generate) + регистрация CF-аккаунта с
+     анти-429 ретраями (3 попытки, паузы 30/60 сек — как _wgcf_register)
+  6. wgcf generate → Table = off (ядро Exit-ноды не трогает основную
+     таблицу маршрутизации) + вырезаем DNS-строки (как _inject_table_off);
+     аккаунт в /etc/wireguard/ (переживает удаление — анти-429)
   7. systemctl enable --now wg-quick@wg-warp
   8. ЗАЩИТА маршрутов ДО FULL (иначе каскад и SSH отвалятся):
        - IP нашего SSH-подключения (= IP Entry, если ставим с Entry)
        - protect_ips (аргумент — например, IP Entry-ноды)
+       - established-пиры :443 ноды (борд/панель — прод-деплой)
        - все IPv4 Endpoint'а (engage.cloudflareclient.com — anycast)
   9. Watchdog (systemd-run --on-active=120s): если за 120 сек маркер
      /etc/warp-remote-confirmed не создан — снять split-default
      (связь восстановится сама). Паттерн warp.py commit-confirm.
- 10. FULL: split-default 0.0.0.0/1 + 128.0.0.0/1 (оригинальный default
-     не трогаем — откат = удаление двух оверлеев)
- 11. Верификация с нашей стороны: SSH жив + trace warp=on по SSH-каналу.
-     Успех → маркер + отмена watchdog. Провал → немедленный откат.
+     FULL: split-default 0.0.0.0/1 + 128.0.0.0/1 + таблица 1000
+     (default via gw dev iface) + policy-rule pref 30000 from <IP ноды>
+     lookup 1000 — трафик от собственного IP ноды (SSH/борд) мимо WARP
+ 10. Верификация с нашей стороны: SSH жив + trace warp=on; ПЕРВАЯ проба —
+     https://1.1.1.1/cdn-cgi/trace (без DNS-зависимости), фолбэк —
+     www.cloudflare.com. Провал → диагностика ДО отката: свежесть
+     хендшейка; мёртв (>120 с — DE-инцидент: хостинг резал UDP 2408,
+     рабочий порт нашли свипом — 162.159.192.1:894) → sweep
+     Endpoint-портов CF (WARP_ENDPOINT_RETRY_IPS × 57 портов, триггер
+     ping -I wg-warp, критерий — свежий latest-handshakes <60 с), HIT
+     фиксируется в конфиг + репроверка trace; хендшейк жив → MTU 1280
+     + репроверка. Не помогло → немедленный откат split-default.
+ 11. Успех → маркер + отмена watchdog + ПЕРСИСТЕНТНОСТЬ: PostUp/PostDown
+     в wg-warp.conf — КАЖДЫЙ сегмент с «|| true» (wg-quick исполняет
+     хуки под set -e, а при wg-quick down интерфейс УЖЕ удалён —
+     «; true» в конце цепочки не спасает, DE-инцидент: рестарт помечал
+     сервис failed и WARP лежал) + таблица 1000 + rule 30000 +
+     PersistentKeepalive = 25. Затем РЕСТАРТ-ПРУФ: systemctl restart
+     wg-quick@wg-warp + повторная верификация (SSH/маршруты/trace);
+     провал → восстановление конфига из бэкапа + полный откат. Сбой
+     записи персистентности НЕ валит живой WARP (только warn — не
+     переживёт рестарт, но сейчас работает).
 
 Точки вызова:
   • install_prompts.prompt_warp_choice() + _core.do_full_install() (B:
@@ -108,6 +133,26 @@ WATCHDOG_TIMEOUT_SEC = 120
 REGISTER_RETRY_SLEEPS = (30, 60)
 SSH_TIMEOUT_SEC = 120
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+# Прод-деплой 16.12.2026: ПЕРВАЯ trace-проба — 1.1.1.1 (без DNS-зависимости:
+# DNS-стек нод флэйкается), www.cloudflare.com — фолбэк (он же запиннен в hosts)
+TRACE_PRIMARY = "https://1.1.1.1/cdn-cgi/trace"
+# Пиннинг CF-хостов в /etc/hosts ноды: DNS-резолв с нод падал (AdGuardHome
+# на 127.0.0.1, resolv.conf «timeout:1 attempts:1») — wgcf register/generate
+# не доходили до API. Пары прод-деплоя (anycast Cloudflare — публичные).
+CF_HOSTS_PIN_IPS = (
+    ("api.cloudflareclient.com", "162.159.143.174"),
+    ("engage.cloudflareclient.com", "162.159.192.1"),
+    ("www.cloudflare.com", "104.16.124.96"),
+)
+# SFTP-фолбэк wgcf: все GitHub-зеркала мертвы с хостингов нод (прод) —
+# бинарь заливается с машины-менеджера (на Entry, где стоит Химера,
+# wgcf обычно уже есть в /usr/local/bin/wgcf)
+WGCF_LOCAL_CANDIDATES = ("/usr/local/bin/wgcf", "/tmp/wgcf")
+# Endpoint-retry (DE-инцидент: хостинг резал UDP 2408 к CF — туннель
+# поднимался, хендшейк мёртв; свип нашёл рабочий 162.159.192.1:894).
+# Порядок портов — прод-свип: 2408 первый (дефолт), 894 — выживший на DE.
+WARP_ENDPOINT_RETRY_IPS = ("162.159.192.1", "162.159.193.10", "162.159.192.2")
+WARP_ENDPOINT_RETRY_PORTS = (2408, 894, 500, 1701, 4500, 943, 928, 1002, 2506, 854, 859, 864, 878, 880, 890, 891, 903, 908, 934, 939, 942, 945, 946, 955, 968, 987, 988, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279, 5956, 6106, 6107, 6335, 6461, 7914, 7942, 7963, 8974, 9001, 9008, 9059, 9436)
 
 _ARCH_MAP = {
     "x86_64": "amd64", "amd64": "amd64",
@@ -210,6 +255,120 @@ def cancel_watchdog_cmds() -> str:
             f"systemctl reset-failed {WATCHDOG_UNIT}.service 2>/dev/null; true")
 
 
+def cf_hosts_pin_cmd() -> str:
+    """Пиннинг CF-хостов в /etc/hosts ноды (идемпотентно: grep -qE уже
+    запинненных не трогает). Лечит флэйкающийся DNS-стек нод — прод
+    16.12.2026: wgcf register/generate падали на резолве api/engage.
+    Точка в имени хоста заэкранирована для grep -E ('.' → '\\.', без re)."""
+    segs = []
+    for host, ip in CF_HOSTS_PIN_IPS:
+        host_esc = host.replace(".", "\\.")
+        segs.append(
+            f"grep -qE '^[0-9.]+ +{host_esc}' /etc/hosts "
+            f"|| echo '{ip} {host}' >> /etc/hosts"
+        )
+    return " ; ".join(segs) + " ; echo HOSTS_OK"
+
+
+def postup_cmd(protect_ips, gw, iface: str, node_ip: str = "") -> str:
+    """PostUp-хук wg-quick (персистентность FULL). КАЖДЫЙ сегмент
+    оканчивается «|| true» — КРИТИЧНО: wg-quick исполняется под set -e,
+    хуки идут через (eval "...") в сабшелле (set -e наследуется), и при
+    wg-quick down интерфейс уже удалён (del_if ДО PostDown) — без
+    «|| true» на КАЖДОЙ команде падение первой же роняло весь wg-quick
+    down → systemctl restart помечал сервис failed → WARP лежал
+    (DE-инцидент 16.12.2026; «; true» в конце цепочки НЕ спасает —
+    set -e прерывает на первой упавшей). Сегменты: host-маршруты защиты,
+    таблица 1000 (default via gw), split-default, policy-rule 30000
+    (от собственного IP ноды — SSH/борд — мимо WARP)."""
+    via = f"via {gw} " if gw else ""
+    segs = []
+    for ip in (protect_ips or []):
+        segs.append(f"ip route replace {ip}/32 {via}dev {iface} onlink || true")
+    segs.append(f"ip route replace table 1000 default {via}dev {iface} onlink || true")
+    segs.append("ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null || true")
+    segs.append("ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null || true")
+    if node_ip:
+        segs.append(f"ip rule add pref 30000 from {node_ip} lookup 1000 "
+                    "2>/dev/null || true")
+    segs.append("true")
+    return "; ".join(segs)
+
+
+def postdown_cmd(node_ip: str = "") -> str:
+    """PostDown-хук wg-quick — зеркален postup_cmd (каждый сегмент с
+    «|| true»: на момент PostDown интерфейс wg-warp УЖЕ удалён —
+    «ip route del ... dev wg-warp» даёт non-zero, без «|| true» set -e
+    ронял цепочку и wg-quick down падал — DE-инцидент)."""
+    segs = [
+        "ip route del 0.0.0.0/1 dev wg-warp 2>/dev/null || true",
+        "ip route del 128.0.0.0/1 dev wg-warp 2>/dev/null || true",
+    ]
+    if node_ip:
+        segs.append(f"ip rule del pref 30000 from {node_ip} 2>/dev/null || true")
+    segs.append("ip route del table 1000 default 2>/dev/null || true")
+    segs.append("true")
+    return "; ".join(segs)
+
+
+def persist_wg_conf_cmd(postup: str, postdown: str) -> str:
+    """Запись персистентности в /etc/wireguard/wg-warp.conf: бэкап с
+    таймстампом → PostUp/PostDown после [Interface] (через printf во
+    временный файл + sed 'r' — без sed-разделителей, пути с '/' не
+    конфликтуют) → PersistentKeepalive = 25 под [Peer] (NAT-keepalive,
+    прод: без него хендшейк протухал за молчания) → валидация
+    wg-quick strip (парсер wg-quick обязан принять конфиг) → PERSIST_OK.
+    Одинарные кавычки в хуках экранированы '\'\'' (хуки их не несут,
+    защита от будущих правок)."""
+    esc_up = (postup or "").replace("'", "'\\''")
+    esc_down = (postdown or "").replace("'", "'\\''")
+    return (
+        f"cp {REMOTE_CONF} {REMOTE_CONF}.bak.$(date +%Y%m%d%H%M%S) 2>/dev/null ; "
+        f"printf '%s\\n' 'PostUp = {esc_up}' 'PostDown = {esc_down}' > /tmp/.warp-persist ; "
+        f"sed -i '/^PostUp =/d;/^PostDown =/d' {REMOTE_CONF} ; "
+        f"sed -i '/^\\[Interface\\]$/r /tmp/.warp-persist' {REMOTE_CONF} ; "
+        f"rm -f /tmp/.warp-persist ; "
+        f"grep -q '^PersistentKeepalive' {REMOTE_CONF} || "
+        f"sed -i '/^\\[Peer\\]$/a PersistentKeepalive = 25' {REMOTE_CONF} ; "
+        f"wg-quick strip wg-warp >/dev/null 2>&1 && echo PERSIST_OK"
+    )
+
+
+def handshake_age_cmd() -> str:
+    """Возраст последнего хендшейка wg-warp (сек; 999999 = хендшейка
+    нет/мёртв). Разделитель веток диагностики верификации: >120 —
+    хендшейк мёртв (DE-кейс: хостинг режет UDP-порт) → endpoint-sweep;
+    <=120 — жив, но trace пуст → MTU-кейс."""
+    return ("H=$(wg show wg-warp latest-handshakes 2>/dev/null | awk '{print $2}') ; "
+            "NOW=$(date +%s) ; "
+            'if [ -n "$H" ] && [ "$H" -gt 0 ]; then echo $((NOW-H)) ; '
+            "else echo 999999 ; fi")
+
+
+def endpoint_sweep_cmd(ip: str) -> str:
+    """Серверный sweep Endpoint-портов CF на ОДНОМ IP: весь цикл живёт
+    на ноде (57 портов × (ping-триггер 4с + пауза 3с)), наружу — только
+    итог: WARP_ENDPOINT_HIT <ip>:<port> / SWEEP_EXHAUSTED /
+    SWEEP_NO_PEER. Критерий HIT — свежий latest-handshakes (<60 сек)
+    после ping -I wg-warp (только трафик В туннеле двигает хендшейк).
+    DE-инцидент 16.12.2026: хостинг резал UDP 2408 к CF — свип в порядке
+    WARP_ENDPOINT_RETRY_PORTS (2408 первый, 894 — выживший на DE) нашёл
+    рабочий 162.159.192.1:894."""
+    ports = " ".join(str(p) for p in WARP_ENDPOINT_RETRY_PORTS)
+    return (
+        "PK=$(wg show wg-warp peers | head -1) ; "
+        '[ -n "$PK" ] || { echo SWEEP_NO_PEER ; exit 1 ; } ; '
+        "for P in " + ports + " ; do "
+        "wg set wg-warp peer \"$PK\" endpoint " + ip + ":$P 2>/dev/null ; "
+        "ping -I wg-warp -c 1 -W 4 1.0.0.1 >/dev/null 2>&1 ; sleep 3 ; "
+        "H=$(wg show wg-warp latest-handshakes 2>/dev/null | awk '{print $2}') ; "
+        "NOW=$(date +%s) ; "
+        'if [ -n "$H" ] && [ "$H" -gt 0 ] && [ $((NOW-H)) -lt 60 ]; then '
+        'echo "WARP_ENDPOINT_HIT ' + ip + ':$P" ; exit 0 ; fi ; done ; '
+        "echo SWEEP_EXHAUSTED ; exit 1"
+    )
+
+
 # =============================================================================
 #  SSH-ИНФРАСТРУКТУРА (паттерн awg_transport.awg_setup_remote_server)
 # =============================================================================
@@ -295,6 +454,17 @@ def warp_remote_install(
     откатывает split-default автоматически (watchdog 120 сек + мгновенный
     откат при неудачной верификации).
 
+    Доводка прод-деплоя 16.12.2026 (5 Exit-нод): SFTP-фолбэк wgcf с
+    машины-менеджера (зеркала GitHub мертвы с хостингов); пиннинг
+    CF-хостов в /etc/hosts (флэйкающийся DNS нод); trace 1.1.1.1-first
+    (без DNS-зависимости); endpoint-retry — sweep портов CF при мёртвом
+    хендшейке (DE: UDP 2408 резался хостингом, рабочий 894); MTU 1280
+    при живом хендшейке и пустом trace; established-пиры :443 в защите;
+    персистентность PostUp/PostDown (каждый сегмент «|| true» — wg-quick
+    под set -e) + таблица 1000 + rule 30000 + PersistentKeepalive 25;
+    рестарт-пруф после записи персистентности (провал → бэкап + откат);
+    сбой записи персистентности не валит живой WARP.
+
     Параметры:
       host          — IP/хост Exit-ноды (SSH как root)
       auth_method   — "key" (BatchMode, ~/.ssh/id_*) | "password"
@@ -303,7 +473,9 @@ def warp_remote_install(
       protect_ips   — дополнительные IP для host-маршрутной защиты (IP Entry!)
       quiet         — без боксов (для вызовов из авто-Flow без TTY)
 
-    Возвращает True при успехе (туннель поднят, FULL применён, верифицирован).
+    Возвращает True при успехе (туннель поднят, FULL применён,
+    верифицирован; персистентность записана и доказана рестартом — либо,
+    при сбое записи, живой WARP без гарантии рестарта).
     """
     core = _core_module()
     _run = core._run
@@ -331,6 +503,24 @@ def warp_remote_install(
             core.log_to_file("WARN", f"warp_remote: ssh timeout ({timeout}s) → {host}")
             return subprocess.CompletedProcess([], 124, stdout="", stderr="timeout")
 
+    def scp_to_remote(local_path: str, remote_path: str,
+                      timeout: int = 300) -> subprocess.CompletedProcess:
+        """scp по той же auth-машинерии, что ssh (sshpass -e с паролем в env /
+        BatchMode-ключ): argv строится из ssh_base заменой «ssh» на «scp»,
+        -o-опции и -p порт наследуются. Прод: заливка бинаря wgcf на ноду,
+        когда GitHub-зеркала с её хостинга мертвы."""
+        if ssh_base[0] == "sshpass":
+            argv = [*ssh_base[:2], "scp", *ssh_base[3:],
+                    local_path, f"root@{host}:{remote_path}"]
+        else:
+            argv = ["scp", *ssh_base[1:],
+                    local_path, f"root@{host}:{remote_path}"]
+        try:
+            return _run(argv, capture=True, check=False, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            core.log_to_file("WARN", f"warp_remote: scp timeout ({timeout}s) → {host}")
+            return subprocess.CompletedProcess([], 124, stdout="", stderr="timeout")
+
     if not quiet:
         print()
         _box_top("Cloudflare WARP — Exit-нода (удалённая установка)")
@@ -356,7 +546,16 @@ def warp_remote_install(
         return False
     r = ssh("echo $SSH_CLIENT")
     our_ip = (r.stdout or "").split()[0] if (r.stdout or "").split() else ""
-    banner(f"Шлюз Exit-ноды: {gw or 'on-link ' + iface}; наш IP (виден ноде): {our_ip or '?'}")
+    # Собственный IP ноды ($SSH_CONNECTION: client-ip client-port SERVER-IP
+    # server-port — третий токен) — для policy-rule pref 30000: трафик от
+    # своего IP (SSH/борд ноды) уходит мимо WARP через таблицу 1000.
+    r = ssh("echo $SSH_CONNECTION")
+    _tok = (r.stdout or "").split()
+    node_ip = _tok[2] if len(_tok) >= 3 and _is_ipv4(_tok[2]) else ""
+    if not node_ip and _is_ipv4(host):
+        node_ip = host
+    banner(f"Шлюз Exit-ноды: {gw or 'on-link ' + iface}; наш IP (виден ноде): "
+           f"{our_ip or '?'}; IP самой ноды: {node_ip or '?'}")
 
     # ── Шаг 3: пакеты wireguard ───────────────────────────────────────────────
     banner("Установка wireguard/wireguard-tools на Exit-ноде...")
@@ -401,14 +600,42 @@ def warp_remote_install(
     )
     out = (r.stdout or "")
     if "WGCF_DOWNLOADED" not in out and "WGCF_EXISTS" not in out:
-        _warn("Не удалось скачать wgcf на Exit-ноду (все зеркала). "
-              "Установка WARP прервана (связь не тронута).")
-        return False
+        # Прод-деплой 16.12.2026: ВСЕ зеркала GitHub мертвы с хостингов
+        # нод — бинарь заливается по scp с машины-менеджера (на Entry,
+        # где стоит Химера, wgcf уже есть в /usr/local/bin/wgcf).
+        _warn("Зеркала wgcf недоступны с хостинга ноды (GitHub/ghproxy "
+              "мертвы с хостингов нод — прод-инцидент 16.12.2026)")
+        local_wgcf = ""
+        for cand in WGCF_LOCAL_CANDIDATES:
+            if os.path.isfile(cand):
+                local_wgcf = cand
+                break
+        if not local_wgcf:
+            _warn(f"Локальный бинарь wgcf не найден ({', '.join(WGCF_LOCAL_CANDIDATES)}) "
+                  "— положите wgcf на машину-менеджер и повторите. "
+                  "Установка WARP прервана (связь не тронута).")
+            return False
+        _info(f"Заливаю wgcf с машины-менеджера по scp: {local_wgcf}")
+        scp_to_remote(local_wgcf, "/usr/local/bin/wgcf")
+        r = ssh("chmod 755 /usr/local/bin/wgcf && "
+                "command -v wgcf >/dev/null 2>&1 && echo WGCF_LOCAL_OK")
+        if "WGCF_LOCAL_OK" not in (r.stdout or ""):
+            _warn("scp-заливка wgcf с машины-менеджера не удалась — "
+                  "установка WARP прервана (связь не тронута).")
+            return False
+        _success(f"wgcf залит с машины-менеджера: {local_wgcf}")
     _success(f"wgcf готов ({tag}, {arch})")
 
     # ── Шаг 5: регистрация CF-аккаунта (анти-429 ретраи) ──────────────────────
     banner("Регистрация WARP-аккаунта Cloudflare...")
     ssh(f"mkdir -p {REMOTE_WORKDIR} && chmod 700 {REMOTE_WORKDIR}")
+    # Пиннинг CF-хостов в /etc/hosts ДО register/generate: DNS-стек нод
+    # флэйкается (AdGuardHome на 127.0.0.1, resolv.conf «timeout:1
+    # attempts:1») — прод-деплой: wgcf падал на резолве API (прод-фикс).
+    r = ssh(cf_hosts_pin_cmd(), timeout=30)
+    if "HOSTS_OK" not in (r.stdout or ""):
+        _warn("Пиннинг CF-хостов в /etc/hosts не подтверждён (HOSTS_OK) — "
+              "продолжаю, регистрация может споткнуться о DNS ноды")
     r = ssh(f"test -f {REMOTE_WORKDIR}/wgcf-account.toml || "
             f"( test -f {REMOTE_ACCOUNT} && cp {REMOTE_ACCOUNT} {REMOTE_WORKDIR}/ ) && echo ACC_OK")
     if "ACC_OK" not in (r.stdout or ""):
@@ -464,8 +691,18 @@ def warp_remote_install(
     _success("Туннель поднят")
 
     # ── Шаг 8: защитные host-маршруты ДО FULL ────────────────────────────────
-    banner("Защита связности: SSH/Entry/Endpoint host-маршруты...")
+    banner("Защита связности: SSH/Entry/Endpoint/:443-пиры host-маршруты...")
     protect = sanitize_protect_ips(([our_ip] if our_ip else []) + list(protect_ips or []))
+    # Established-пиры :443 ноды (борд/панель/прочие LIVE-сессии) — их
+    # тоже выводим из WARP (прод-деплой: без этого рвались живые сессии).
+    r = ssh(
+        "ss -tn state established '( sport = :443 )' 2>/dev/null | "
+        "tail -n +2 | awk '{print $5}' | sed 's/:[0-9]*$//' | sort -u",
+        timeout=30,
+    )
+    for peer_ip in sanitize_protect_ips((r.stdout or "").splitlines()):
+        if peer_ip not in protect:
+            protect.append(peer_ip)
     r = ssh(
         "getent ahostsv4 engage.cloudflareclient.com 2>/dev/null | awk '{print $1}' | sort -u | head -5"
     )
@@ -487,12 +724,18 @@ def warp_remote_install(
              f"{', '.join(protect[:6])}{'…' if len(protect) > 6 else ''}")
 
     # ── Шаг 9: watchdog + FULL split-default ─────────────────────────────────
-    banner("Применение FULL (split-default) с watchdog-страховкой 120 сек...")
+    banner("Применение FULL (split-default + таблица 1000 + rule 30000) "
+           "с watchdog-страховкой 120 сек...")
     ssh(f"rm -f {REMOTE_CONFIRM_MARKER}")
     ssh(watchdog_cmd())
+    _gw_part = f"via {gw} " if gw else ""
+    _rule_part = (f"ip rule add pref 30000 from {node_ip} lookup 1000 "
+                  "2>/dev/null; ") if node_ip else ""
     r = ssh(
+        f"ip route replace table 1000 default {_gw_part}dev {iface} onlink; "
         "ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null; "
         "ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null; "
+        f"{_rule_part}"
         "ip route | grep -c wg-warp && echo FULL_OK"
     )
     if "FULL_OK" not in (r.stdout or ""):
@@ -505,31 +748,150 @@ def warp_remote_install(
     # ── Шаг 10: верификация с нашей стороны + подтверждение/откат ────────────
     banner("Верификация: SSH жив + egress за Cloudflare (warp=on)...")
     time.sleep(5)
+
+    def _trace() -> str:
+        """Trace-проба egress: ПЕРВОЙ — https://1.1.1.1/cdn-cgi/trace (без
+        DNS-зависимости — DNS-стек нод флэйкается, прод), фолбэк —
+        www.cloudflare.com (уже запиннен в /etc/hosts)."""
+        r = ssh(f"curl -s --max-time 25 {TRACE_PRIMARY} 2>/dev/null | "
+                f"grep -E '^(warp|ip)=' | tr '\\n' ' '")
+        t = (r.stdout or "").strip()
+        if "warp=" not in t:
+            r = ssh(f"curl -s --max-time 25 {TRACE_URL} 2>/dev/null | "
+                    f"grep -E '^(warp|ip)=' | tr '\\n' ' '")
+            t = (r.stdout or "").strip()
+        return t
+
     r = ssh("echo SSH_ALIVE_OK")
     ssh_ok = "SSH_ALIVE_OK" in (r.stdout or "")
-    warp_on = ""
-    if ssh_ok:
-        r = ssh(f"curl -s --max-time 25 {TRACE_URL} 2>/dev/null | "
-                f"grep -E '^(warp|ip)=' | tr '\\n' ' '")
-        trace = (r.stdout or "").strip()
-        warp_on = "warp=on" in trace
+    trace = _trace() if ssh_ok else ""
+    warp_on = "warp=on" in trace
+    active_endpoint = "engage.cloudflareclient.com:2408 (по умолчанию)"
+
+    if ssh_ok and not warp_on:
+        # Диагностика и ретраи ДО отката (DE-инцидент: UDP 2408 резался
+        # хостингом — туннель поднят, хендшейк мёртв, trace пуст).
+        banner("Trace без warp=on — диагностика (хендшейк/Endpoint/MTU)...")
+        r = ssh(handshake_age_cmd(), timeout=30)
+        try:
+            age = int(((r.stdout or "").strip().splitlines() or [""])[0])
+        except ValueError:
+            age = 999999
+        if age > 120:
+            # Хендшейк мёртв → sweep Endpoint-портов CF (порядок портов —
+            # прод-свип: 2408 первый, 894 — выживший на DE-хостинге).
+            for retry_ip in WARP_ENDPOINT_RETRY_IPS:
+                _warn(f"Хендшейк мёртв (возраст {age} сек) — перебор "
+                      f"Endpoint-портов CF на {retry_ip} "
+                      f"({len(WARP_ENDPOINT_RETRY_PORTS)} портов)...")
+                r = ssh(endpoint_sweep_cmd(retry_ip), timeout=600)
+                hit = ""
+                for ln in (r.stdout or "").splitlines():
+                    ln = ln.strip()
+                    if ln.startswith("WARP_ENDPOINT_HIT ") and len(ln.split()) == 2:
+                        hit = ln.split()[1]
+                        break
+                if not hit:
+                    continue  # SWEEP_NO_PEER / SWEEP_EXHAUSTED → следующий IP
+                _info(f"Рабочий Endpoint найден: {hit} — фиксирую в конфиг...")
+                ssh(f"sed -i 's|^Endpoint *=.*|Endpoint = {hit}|' {REMOTE_CONF}",
+                    timeout=30)
+                active_endpoint = hit
+                trace = _trace()
+                if "warp=on" in trace:
+                    warp_on = True
+                    break
+        else:
+            # Хендшейк жив, но трафик не идёт → MTU-кейс (PMTUD за туннелем).
+            _warn(f"Хендшейк жив ({age} сек), но trace пуст — пробую MTU 1280...")
+            ssh(f"ip link set dev wg-warp mtu 1280 2>/dev/null ; "
+                f"grep -q '^MTU' {REMOTE_CONF} || "
+                f"sed -i '/^\\[Interface\\]$/a MTU = 1280' {REMOTE_CONF} ; true",
+                timeout=30)
+            trace = _trace()
+            if "warp=on" in trace:
+                warp_on = True
+
     if ssh_ok and warp_on:
+        # ── Подтверждение + персистентность + рестарт-пруф ──
         ssh(f"touch {REMOTE_CONFIRM_MARKER} && {cancel_watchdog_cmds()}")
         egress_ip = ""
         for kv in (trace or "").split():
             if kv.startswith("ip="):
                 egress_ip = kv[3:]
+        # Персистентность: PostUp/PostDown + таблица 1000 + rule 30000 +
+        # PersistentKeepalive 25 — FULL переживает рестарт ноды.
+        r = ssh(persist_wg_conf_cmd(
+                    postup_cmd(protect, gw, iface, node_ip),
+                    postdown_cmd(node_ip)),
+                timeout=60)
+        persist_ok = "PERSIST_OK" in (r.stdout or "")
+        restart_proven = False
+        if persist_ok:
+            # Рестарт-пруф: wg-quick down/up с хуками обязан проходить
+            # (DE-инцидент: PostDown ронял wg-quick down под set -e →
+            # рестарт помечал сервис failed и WARP лежал).
+            r = ssh("systemctl reset-failed wg-quick@wg-warp 2>/dev/null ; "
+                    "systemctl restart wg-quick@wg-warp && echo RESTART_OK",
+                    timeout=120)
+            if "RESTART_OK" in (r.stdout or ""):
+                time.sleep(10)
+                r = ssh("echo SSH_ALIVE_OK")
+                alive2 = "SSH_ALIVE_OK" in (r.stdout or "")
+                r = ssh("ip route | grep -c wg-warp")
+                try:
+                    routes_n = int(((r.stdout or "").strip().splitlines()
+                                    or ["0"])[0])
+                except ValueError:
+                    routes_n = 0
+                trace2 = _trace() if alive2 else ""
+                if alive2 and "warp=on" in trace2 and routes_n >= 2:
+                    restart_proven = True
+                else:
+                    _warn("Рестарт-пруф: после рестарта SSH/маршруты/trace "
+                          "не сошлись — восстановление бэкапа и откат")
+            else:
+                _warn("systemctl restart wg-quick@wg-warp не удался "
+                      "(RESTART_OK нет) — восстановление бэкапа и откат")
+            if not restart_proven:
+                r = ssh(f"ls -t {REMOTE_CONF}.bak.* | head -1")
+                _bak = (r.stdout or "").strip().splitlines()
+                bak = _bak[0].strip() if _bak else ""
+                if bak:
+                    ssh(f"cp {bak} {REMOTE_CONF}", timeout=30)
+                ssh(rollback_cmd() + f" && rm -f {REMOTE_CONFIRM_MARKER}")
+                ssh(cancel_watchdog_cmds())
+                _warn("Персистентность не пережила рестарт-пруф — конфиг "
+                      "восстановлен из бэкапа, split-default снят, связь "
+                      "восстановлена")
+                if not quiet:
+                    _box_sep()
+                    _box_row(f"  {RED}{BOLD}WARP отклонён на {host}{NC} — "
+                             f"рестарт-пруф провален")
+                    _box_row(f"  Конфиг восстановлен из бэкапа, маршруты сняты, "
+                             f"связь восстановлена")
+                    _box_bottom()
+                return False
+        else:
+            # Деплой-философия: сбой записи персистентности НЕ валит
+            # живой верифицированный WARP — только warn (не переживёт рестарт).
+            _warn("WARP поднят и верифицирован, но персистентность не записана "
+                  "(PERSIST_OK нет) — не переживёт рестарт ноды. Диагностика "
+                  "на ноде: wg-quick strip wg-warp")
         if not quiet:
             _box_sep()
             _box_row(f"  {GREEN}{BOLD}WARP активен на {host}{NC}")
             _box_row(f"  Egress IP: {CYAN}{egress_ip or 'см. trace на ноде'}{NC} (Cloudflare)")
             _box_row(f"  Защищено IP: {', '.join(protect[:6])}{'…' if len(protect) > 6 else ''}")
-            _box_row(f"  Endpoint: {DIM}engage.cloudflareclient.com:2408 (по умолчанию){NC}")
+            _box_row(f"  Endpoint: {DIM}{active_endpoint}{NC}")
+            _box_row(f"  Персистентность: "
+                     f"{'доказана рестартом' if restart_proven else 'НЕ записана — не переживёт рестарт'}")
             _box_sep()
             _box_row(f"  При необходимости протестируйте/смените Endpoint:")
             _box_row(f"  на Exit-ноде: chimera → Настройки сети → [4] Cloudflare WARP")
             _box_bottom()
-        _success(f"Верифицировано: SSH жив, warp=on, egress={egress_ip or '?'}")
+        _success(f"Верифицировано: SSH жив, warp=on, egress={egress_ip or '?'}"
+                  f"{', персистентность доказана рестартом' if restart_proven else ''}")
         return True
 
     # Провал верификации: немедленный откат (не ждём watchdog)
@@ -540,7 +902,7 @@ def warp_remote_install(
     if not quiet:
         _box_sep()
         _box_row(f"  {RED}{BOLD}WARP отклонён на {host}{NC} — маршруты сняты, связь восстановлена")
-        _box_row(f"  Причина: {'SSH-канал мёртв' if not ssh_ok else 'warp≠on (trace)'}")
+        _box_row(f"  Причина: {'SSH-канал мёртв' if not ssh_ok else 'warp≠on (trace, ретраи не помогли)'}")
         _box_row(f"  Туннель wg-warp оставлен поднятым (без FULL) — "
                  f"диагностика: Настройки сети → [4] Cloudflare WARP")
         _box_bottom()
@@ -558,4 +920,12 @@ if __name__ == "__main__":
     assert sanitize_protect_ips(["1.2.3.4", "1.2.3.4/32", "bad", None, "5.6.7.8"]) == ["1.2.3.4", "5.6.7.8"]
     assert len(wgcf_download_urls("amd64", "v2.2.31")) == 3
     assert "0.0.0.0/1" in rollback_cmd()
+    assert cf_hosts_pin_cmd().endswith("echo HOSTS_OK")
+    assert "|| true" in postup_cmd(["1.2.3.4"], "10.0.0.1", "ens3", "5.6.7.8")
+    assert all(s.strip().endswith("|| true")
+               for s in postdown_cmd("5.6.7.8").split(";")[:-1])
+    assert "PersistentKeepalive = 25" in persist_wg_conf_cmd("A", "B")
+    assert "PERSIST_OK" in persist_wg_conf_cmd("A", "B")
+    assert "999999" in handshake_age_cmd()
+    assert "2408 894 500" in endpoint_sweep_cmd("162.159.192.1")
     print("warp_remote: pure-function smoke OK")
