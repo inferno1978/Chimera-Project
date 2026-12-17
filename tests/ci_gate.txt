@@ -1,3 +1,14 @@
+# v46: +6 тестов — feat(warp-full-v2): «весь трафик за Cloudflare» на Exit-нодах
+# (просьба владельца 17.12.2026: по mtr -rwzbc с нод нигде не должно быть
+# узлов провайдера). FULL v2: host-маршруты ТОЛЬКО эндпоинтам CF (анти-
+# петля) — флот/Entry/SSH-клиенты/:443-пиры больше НЕ хост-маршрутизируются
+# (их защиту несёт генерический policy-rule from <node_ip> → table 1000,
+# ответы на входящие всегда напрямую); IPv6 зеркально в туннеле (table 1000
+# v6 + from-rule v6 + ::/1 + 8000::/1 — иначе v6 утекал через провайдера
+# при domainStrategy UseIPv6v4). test_warp_remote 27→31 (postup FULL v2
+# дефолты+v6, postdown v6, parse_global_v6, интеграция v6-ноды),
+# test_warp_exit_toggle 58→62 (reenable дефолты+v6, WEX_FULL6-маркер,
+# full6-парсер, disable-зачистка v6).
 # v45: +58 тестов — feat(warp-exit-toggle): тумблер фичи «Exit за Cloudflare WARP»
 # на уже установленном сервере (Настройки сети → W) + строка «Exit за CF WARP:
 # On/Off» в шапке главного меню; чистые функции (вердикт-матрица, сбор нод

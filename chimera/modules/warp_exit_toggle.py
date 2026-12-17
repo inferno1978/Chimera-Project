@@ -260,8 +260,9 @@ def collect_exit_nodes(state: dict) -> list:
 def remote_status_cmd() -> str:
     """Одна SSH-команда → все факты о WARP на ноде (маркеры WEX_*).
     Выполняется ОДНИМ roundtrip: конфиг существует / сервис активен /
-    split-default FULL стоит / сколько всего wg-warp-маршрутов / возраст
-    последнего хендшейка (999999 = хендшейка нет)."""
+    split-default FULL стоит (v4) / v6-сплиты стоят (FULL v2) / сколько
+    всего wg-warp-маршрутов / возраст последнего хендшейка (999999 =
+    хендшейка нет)."""
     return (
         "if [ -f " + WG_CONF_REMOTE + " ]; then echo WEX_CONF=1; "
         "else echo WEX_CONF=0; fi; "
@@ -270,6 +271,9 @@ def remote_status_cmd() -> str:
         "if [ -n \"$(ip route show 0.0.0.0/1 dev wg-warp 2>/dev/null)\" ] && "
         "[ -n \"$(ip route show 128.0.0.0/1 dev wg-warp 2>/dev/null)\" ]; "
         "then echo WEX_FULL=1; else echo WEX_FULL=0; fi; "
+        "if [ -n \"$(ip -6 route show ::/1 dev wg-warp 2>/dev/null)\" ] && "
+        "[ -n \"$(ip -6 route show 8000::/1 dev wg-warp 2>/dev/null)\" ]; "
+        "then echo WEX_FULL6=1; else echo WEX_FULL6=0; fi; "
         "echo WEX_ROUTES=$(ip route show 2>/dev/null | grep -c wg-warp); "
         "H=$(wg show wg-warp latest-handshakes 2>/dev/null | "
         "awk '{print $2}'); NOW=$(date +%s); "
@@ -282,7 +286,7 @@ def parse_remote_status(out: str) -> dict:
     """Парсер вывода remote_status_cmd(): маркеры WEX_KEY=value → факты +
     verdict_from_status(). Неизвестные строки игнорируются (systemctl
     disable и пр. могут писать в stdout/stderr свои сообщения)."""
-    vals = {"WEX_CONF": 0, "WEX_SVC": 0, "WEX_FULL": 0,
+    vals = {"WEX_CONF": 0, "WEX_SVC": 0, "WEX_FULL": 0, "WEX_FULL6": 0,
             "WEX_ROUTES": 0, "WEX_HS": 999999}
     for line in (out or "").splitlines():
         line = line.strip()
@@ -303,6 +307,7 @@ def parse_remote_status(out: str) -> dict:
         "installed": installed,
         "active":    active,
         "full":      full,
+        "full6":     bool(vals["WEX_FULL6"]),   # FULL v2: v6-сплиты (инфо)
         "routes":    routes,
         "handshake_age": hs,
         "verdict":   verdict_from_status(installed, active, full, routes, hs),
@@ -330,19 +335,24 @@ def remote_disable_cmd() -> str:
     повторное включение мгновенно, без регистрации и 429).
 
     Порядок: stop (PostDown-хуки, если записаны, чистят split-default/
-    table 1000/rule 30000 сами) → disable (не вернётся после ребута ноды) →
-    снятие маркера confirm → ЯВНАЯ зачистка маршрутов (конфиги БЕЗ
-    персистентных хуков — wg-quick с Table=off маршрутов не знает) →
-    снятие watchdog-таймера установки → маркер успеха. Каждая команда
-    глушится от ошибок: цель — выключить, а не упасть на «маршрута нет»."""
+    table 1000/rules 30000 v4+v6 сами) → disable (не вернётся после
+    ребута ноды) → снятие маркера confirm → ЯВНАЯ зачистка маршрутов
+    v4+v6 (конфиги БЕЗ персистентных хуков — wg-quick с Table=off
+    маршрутов не знает) → снятие watchdog-таймера установки → маркер
+    успеха. Каждая команда глушится от ошибок: цель — выключить, а не
+    упасть на «маршрута нет»."""
     return (
         "systemctl stop wg-quick@wg-warp 2>/dev/null; "
         "systemctl disable wg-quick@wg-warp 2>/dev/null; "
         "rm -f /etc/warp-remote-confirmed; "
         "ip route del 0.0.0.0/1 dev wg-warp 2>/dev/null; "
         "ip route del 128.0.0.0/1 dev wg-warp 2>/dev/null; "
+        "ip -6 route del ::/1 dev wg-warp 2>/dev/null; "
+        "ip -6 route del 8000::/1 dev wg-warp 2>/dev/null; "
         "ip rule del pref 30000 2>/dev/null; "
+        "ip -6 rule del pref 30000 2>/dev/null; "
         "ip route del table 1000 default 2>/dev/null; "
+        "ip -6 route del table 1000 default 2>/dev/null; "
         "systemctl stop warp-remote-confirm.timer 2>/dev/null; "
         "systemctl reset-failed warp-remote-confirm.service 2>/dev/null; "
         "echo WEX_OFF_OK"
@@ -358,18 +368,21 @@ def remote_hard_off_cmd() -> str:
     return remote_disable_cmd() + f"; rm -f {WG_CONF_REMOTE}; echo WEX_HARD_OK"
 
 
-def remote_reenable_cmd(protect_ips: list, gw, iface: str,
-                        node_ip: str = "") -> str:
+def remote_reenable_cmd(endpoint_ips=None, gw=None, iface: str = "",
+                        node_ip: str = "", v6: str = "", v6gw: str = "") -> str:
     """Повторное включение остановленной ноды (конфиг существует).
 
     systemctl enable --now поднимет туннель; записанная при установке
-    персистентность (PostUp) сама восстановит host-маршруты/table 1000/
-    split-default/rule 30000. Для конфигов БЕЗ PostUp (старая установка)
-    те же сегменты выполняются явно — postup_cmd() идемпотентен
-    (route replace / add 2>/dev/null || true), двойное применение с
-    записанной персистентностью безопасно. Защитные host-маршруты в
-    postup-сегментах идут ДО split-default — SSH/Entry не уходят в туннель."""
-    postup = _warp_remote_module().postup_cmd(protect_ips, gw, iface, node_ip)
+    персистентность (PostUp) сама восстановит эндпоинты CF/table 1000
+    v4+v6/сплиты/rules 30000. Для конфигов БЕЗ PostUp (старая
+    установка) те же сегменты выполняются явно — postup_cmd()
+    идемпотентен (route replace / add 2>/dev/null || true), двойное
+    применение с записанной персистентностью безопасно. FULL v2
+    (17.12.2026): host-маршруты — только эндпоинты CF; защита
+    входящих — генерический from-rule; при v6 на ноде — v6-сегменты
+    (иначе v6 утекал бы через провайдера)."""
+    postup = _warp_remote_module().postup_cmd(
+        endpoint_ips, gw, iface, node_ip, v6=v6, v6gw=v6gw)
     return (
         "systemctl enable wg-quick@wg-warp >/dev/null 2>&1; "
         "systemctl start wg-quick@wg-warp; "
@@ -613,9 +626,11 @@ def remote_warp_status(host: str, auth_method: str = "key",
 
 
 def _remote_gw_iface(host, auth_method, ssh_password, ssh_port):
-    """(gw, iface, node_ip, our_ip) ноды — для защитных маршрутов повтора.
+    """(gw, iface, node_ip, our_ip, v6, v6gw) ноды — для FULL v2.
     Зеркалит шаги 2 установки warp_remote_install (ip route show default +
-    $SSH_CONNECTION: client-ip client-port SERVER-IP server-port)."""
+    $SSH_CONNECTION: client-ip client-port SERVER-IP server-port +
+    глобальный v6 + v6-шлюз — v6 тоже за CF, иначе утечка через
+    провайдера при UseIPv6v4)."""
     wr = _warp_remote_module()
     r = _ssh_run(host, "ip route show default", auth_method, ssh_password,
                  ssh_port, timeout=25)
@@ -627,7 +642,16 @@ def _remote_gw_iface(host, auth_method, ssh_password, ssh_port):
     node_ip = tok[2] if len(tok) >= 3 and _is_ipv4(tok[2]) else ""
     if not node_ip and _is_ipv4(host):
         node_ip = host
-    return (gw, iface, node_ip, our_ip)
+    node_v6, node_v6gw = "", ""
+    if iface:
+        r = _ssh_run(host, f"ip -6 addr show dev {iface} scope global",
+                     auth_method, ssh_password, ssh_port, timeout=25)
+        node_v6 = wr.parse_global_v6(r.stdout or "")
+        if node_v6:
+            r = _ssh_run(host, "ip -6 route show default", auth_method,
+                         ssh_password, ssh_port, timeout=25)
+            node_v6gw, _ = wr.parse_default_route(r.stdout or "")
+    return (gw, iface, node_ip, our_ip, node_v6, node_v6gw)
 
 
 # =============================================================================
@@ -639,10 +663,12 @@ def action_remote_install(node: dict, entry_ip: str,
                           ssh_port: int = 22) -> bool:
     """Включение WARP на ноде — ровно та же механика, что в установочном
     Flow: warp_remote.warp_remote_install() (полный контракт: пакеты, wgcf
-    c SFTP-фолбэком, пиннинг CF-хостов, защита SSH/Entry/:443-пиров,
-    watchdog 120с, верификация warp=on, персистентность PostUp/PostDown,
-    рестарт-пруф, endpoint-sweep при мёртвом хендшейке). Защита IP ЭТОГО
-    Entry передаётся обязательно — каскад не должен лечь в туннель."""
+    c SFTP-фолбэком, пиннинг CF-хостов, host-маршруты эндпоинтов CF,
+    watchdog 120с, верификация warp=on, персистентность PostUp/PostDown
+    FULL v2, рестарт-пруф, endpoint-sweep при мёртвом хендшейке).
+    FULL v2 (17.12.2026): IP ЭТОГО Entry больше НЕ получает host-маршрут —
+    весь трафик ноды идёт за CF, каскад защищает генерический from-rule
+    (entry_ip сохранён в вызове для совместимости Flow)."""
     wr = _warp_remote_module()
     host = node.get("host", "")
     ok = False
@@ -697,11 +723,11 @@ def action_remote_reenable(host: str, auth_method: str = "key",
                            ssh_password: str = "",
                            ssh_port: int = 22) -> bool:
     """Быстрое включение УСТАНОВЛЕННОЙ, но остановленной ноды: enable --now
-    + идемпотентные postup-сегменты (защита текущего Entry-IP свежим
-    host-маршрутом — PostUp мог остаться со старым IP) + верификация
-    (маршруты + trace warp=on). Провал верификации → откат в выключенное
-    состояние (связь ноды дороже фичи). Конфига нет → False (нужна
-    установка, пункт 1)."""
+    + идемпотентные postup-сегменты FULL v2 (эндпоинты CF + таблицы 1000
+    v4/v6 + from-rules + сплиты; v6 — при глобальном v6 ноды) +
+    верификация (маршруты + trace warp=on). Провал верификации → откат в
+    выключенное состояние (связь ноды дороже фичи). Конфига нет → False
+    (нужна установка, пункт 1)."""
     st = remote_warp_status(host, auth_method, ssh_password, ssh_port)
     if not st.get("reachable"):
         record_node_status(host, VERDICT_UNREACHABLE)
@@ -712,24 +738,19 @@ def action_remote_reenable(host: str, auth_method: str = "key",
         record_node_status(host, VERDICT_OFF)
         return False
 
-    gw, iface, node_ip, our_ip = _remote_gw_iface(
+    gw, iface, node_ip, our_ip, node_v6, node_v6gw = _remote_gw_iface(
         host, auth_method, ssh_password, ssh_port)
     if not iface:
         _warn(f"{host}: не удалось определить шлюз ноды — быстрый пуск отменён")
         return False
 
-    # Защита: наш текущий IP (Entry как источник SSH) + IP из аргумента-Entry
-    wr = _warp_remote_module()
-    entry_ip = ""
-    try:
-        from chimera.modules.resources import get_server_ip
-        entry_ip = (get_server_ip("4") or "").strip()
-    except Exception:
-        pass
-    protect = wr.sanitize_protect_ips(
-        ([our_ip] if our_ip else []) + ([entry_ip] if entry_ip else []))
-
-    r = _ssh_run(host, remote_reenable_cmd(protect, gw, iface, node_ip),
+    # FULL v2 (17.12.2026): host-маршруты — только эндпоинты CF (postup_cmd
+    # подставит дефолтный набор); защита SSH/каскада — генерический
+    # from-rule (наш IP/Entry НЕ хост-маршрутизируем: весь трафик ноды,
+    # включая mtr до любых целей, идёт за CF — просьба владельца). При
+    # глобальном v6 на ноде — v6-сегменты (иначе утечка через провайдера).
+    r = _ssh_run(host, remote_reenable_cmd(None, gw, iface, node_ip,
+                                           v6=node_v6, v6gw=node_v6gw),
                  auth_method, ssh_password, ssh_port, timeout=90)
     if "WEX_ON_OK" not in (r.stdout or ""):
         _warn(f"{host}: команда включения не подтверждена — "
@@ -1914,12 +1935,12 @@ def _cli_selftest() -> None:
         "awg_exit_enabled": True, "awg_exit_host": "5.6.7.8",
         "awg_nodes": [{"host": "5.6.7.8"}, {"host": "9.9.9.9"}],
         "h2_exit_enabled": True,
-        "hysteria2": {"exit_nodes": [{"ip": "1.2.3.4"}, {"ip": "7.7.7.7"}]},
+        "hysteria2": {"exit_nodes": [{"ip": "1.2.3.4"}, {"ip": "5.6.8.7"}]},
     })
     # AWG активен → VLESS chain_nodes НЕ собирается; дедуп: 1.2.3.4 (h2) уже был? нет —
     # AWG ветка не добавила 1.2.3.4, h2 добавляет первым вхождением transport=h2
     hosts = [n["host"] for n in nodes]
-    assert hosts == ["5.6.7.8", "9.9.9.9", "1.2.3.4", "7.7.7.7"], hosts
+    assert hosts == ["5.6.7.8", "9.9.9.9", "1.2.3.4", "5.6.8.7"], hosts
     nodes2 = collect_exit_nodes({
         "install_mode": "B",
         "chain_exit_host": "3.3.3.3",  # legacy-формат одной ноды

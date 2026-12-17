@@ -152,6 +152,19 @@ WGCF_LOCAL_CANDIDATES = ("/usr/local/bin/wgcf", "/tmp/wgcf")
 # поднимался, хендшейк мёртв; свип нашёл рабочий 162.159.192.1:894).
 # Порядок портов — прод-свип: 2408 первый (дефолт), 894 — выживший на DE.
 WARP_ENDPOINT_RETRY_IPS = ("162.159.192.1", "162.159.193.10", "162.159.192.2")
+
+# Host-маршруты эндпоинтов CF для PostUp/PostDown (FULL v2, 17.12.2026).
+# Анти-петля: без них шифропакеты wg-warp ныряют в 0.0.0.0/1 → self-loop
+# → хендшейк умирает. 162.159.143.174 = api.cloudflareclient.com
+# (резолв engage на нодах даёт эти же адреса — динамический getent в
+# установке добавляет свежие сверх констант).
+# ВНИМАНИЕ (FULL v2): флот/Entry/SSH-клиенты БОЛЬШЕ не получают host-
+# маршрутов — весь их трафик (включая mtr до любых целей) идёт за CF,
+# а защита входящих — генерический policy-rule from <node_ip> (просьба
+# владельца 17.12.2026: «по mtr -rwzbc нигде не было никаких узлов
+# провайдера» — host-маршруты флота показывали провайдера в трейсах).
+WARP_ENDPOINT_ROUTE_IPS = ("162.159.192.1", "162.159.192.2",
+                           "162.159.193.10", "162.159.143.174")
 WARP_ENDPOINT_RETRY_PORTS = (2408, 894, 500, 1701, 4500, 943, 928, 1002, 2506, 854, 859, 864, 878, 880, 890, 891, 903, 908, 934, 939, 942, 945, 946, 955, 968, 987, 988, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279, 5956, 6106, 6107, 6335, 6461, 7914, 7942, 7963, 8974, 9001, 9008, 9059, 9436)
 
 _ARCH_MAP = {
@@ -172,6 +185,20 @@ def _is_ipv4(s: str) -> bool:
         return ":" not in (s or "")
     except ValueError:
         return False
+
+
+def parse_global_v6(addr_out: str) -> str:
+    """Глобальный IPv6-адрес из вывода `ip -6 addr show dev IF scope global`
+    (первый inet6 без fe80). Пустая строка = глобального v6 нет → FULL v2
+    работает в v4-only (v6-сегменты не генерируются)."""
+    for ln in (addr_out or "").splitlines():
+        ln = ln.strip()
+        if ln.startswith("inet6 "):
+            tok = ln.split()[1] if len(ln.split()) > 1 else ""
+            addr = tok.split("/")[0]
+            if addr and not addr.lower().startswith("fe80"):
+                return addr
+    return ""
 
 
 def sanitize_protect_ips(ips) -> list:
@@ -270,43 +297,77 @@ def cf_hosts_pin_cmd() -> str:
     return " ; ".join(segs) + " ; echo HOSTS_OK"
 
 
-def postup_cmd(protect_ips, gw, iface: str, node_ip: str = "") -> str:
-    """PostUp-хук wg-quick (персистентность FULL). КАЖДЫЙ сегмент
-    оканчивается «|| true» — КРИТИЧНО: wg-quick исполняется под set -e,
-    хуки идут через (eval "...") в сабшелле (set -e наследуется), и при
-    wg-quick down интерфейс уже удалён (del_if ДО PostDown) — без
-    «|| true» на КАЖДОЙ команде падение первой же роняло весь wg-quick
-    down → systemctl restart помечал сервис failed → WARP лежал
-    (DE-инцидент 16.12.2026; «; true» в конце цепочки НЕ спасает —
-    set -e прерывает на первой упавшей). Сегменты: host-маршруты защиты,
-    таблица 1000 (default via gw), split-default, policy-rule 30000
-    (от собственного IP ноды — SSH/борд — мимо WARP)."""
+def postup_cmd(endpoint_ips=None, gw=None, iface: str = "",
+               node_ip: str = "", v6: str = "", v6gw: str = "") -> str:
+    """PostUp-хук wg-quick (персистентность FULL v2, 17.12.2026).
+    КАЖДЫЙ сегмент оканчивается «|| true» — КРИТИЧНО: wg-quick исполняется
+    под set -e, хуки идут через (eval "...") в сабшелле (set -e
+    наследуется), и при wg-quick down интерфейс уже удалён (del_if ДО
+    PostDown) — без «|| true» на КАЖДОЙ команде падение первой же роняло
+    весь wg-quick down → systemctl restart помечал сервис failed → WARP
+    лежал (DE-инцидент 16.12.2026; «; true» в конце цепочки НЕ спасает —
+    set -e прерывает на первой упавшей).
+
+    Схема FULL v2 («весь трафик за Cloudflare», просьба владельца
+    17.12.2026 — mtr -rwzbc с нод нигде не должен показывать узлы
+    провайдера):
+      • host-маршруты ТОЛЬКО для эндпоинтов CF (анти-петля); флот/Entry/
+        SSH-клиенты host-маршрутов НЕ получают — их трафик (включая
+        mtr) идёт через туннель;
+      • защита SSH/каскада — генерический policy-rule pref 30000 «from
+        <node_ip> → table 1000»: ОТВЕТЫ на все входящие (SSH, VLESS от
+        Entry, борд) всегда напрямую через физический шлюз, а новые
+        исходящие (mtr/curl/freedom Xray) — в туннель;
+      • IPv6 зеркально (без этого v6 утекал через провайдера при
+        domainStrategy UseIPv6v4): при глобальном v6 на ноде —
+        table 1000 v6 default + rule «from <v6>» + ::/1 + 8000::/1.
+    Порядок сегментов: эндпоинты → таблицы → rules → split-дефолты
+    (rules ДО сплитов — живые SSH/каскад не ныряют в туннель на
+    мгновение применения)."""
     via = f"via {gw} " if gw else ""
+    ips = [i for i in (endpoint_ips or []) if i] or list(WARP_ENDPOINT_ROUTE_IPS)
     segs = []
-    for ip in (protect_ips or []):
+    for ip in ips:
         segs.append(f"ip route replace {ip}/32 {via}dev {iface} onlink || true")
     segs.append(f"ip route replace table 1000 default {via}dev {iface} onlink || true")
-    segs.append("ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null || true")
-    segs.append("ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null || true")
+    if v6 and v6gw:
+        segs.append(f"ip -6 route replace table 1000 default via {v6gw} "
+                    f"dev {iface} onlink || true")
     if node_ip:
         segs.append(f"ip rule add pref 30000 from {node_ip} lookup 1000 "
                     "2>/dev/null || true")
+    if v6:
+        segs.append(f"ip -6 rule add pref 30000 from {v6} lookup 1000 "
+                    "2>/dev/null || true")
+    segs.append("ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null || true")
+    segs.append("ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null || true")
+    if v6:
+        segs.append("ip -6 route add ::/1 dev wg-warp 2>/dev/null || true")
+        segs.append("ip -6 route add 8000::/1 dev wg-warp 2>/dev/null || true")
     segs.append("true")
     return "; ".join(segs)
 
 
-def postdown_cmd(node_ip: str = "") -> str:
-    """PostDown-хук wg-quick — зеркален postup_cmd (каждый сегмент с
-    «|| true»: на момент PostDown интерфейс wg-warp УЖЕ удалён —
+def postdown_cmd(node_ip: str = "", v6: str = "") -> str:
+    """PostDown-хук wg-quick — зеркален postup_cmd FULL v2 (каждый сегмент
+    с «|| true»: на момент PostDown интерфейс wg-warp УЖЕ удалён —
     «ip route del ... dev wg-warp» даёт non-zero, без «|| true» set -e
-    ронял цепочку и wg-quick down падал — DE-инцидент)."""
+    ронял цепочку и wg-quick down падал — DE-инцидент). Чистит v4+v6:
+    split-дефолты, rules 30000, таблицы 1000."""
     segs = [
         "ip route del 0.0.0.0/1 dev wg-warp 2>/dev/null || true",
         "ip route del 128.0.0.0/1 dev wg-warp 2>/dev/null || true",
     ]
+    if v6:
+        segs.append("ip -6 route del ::/1 dev wg-warp 2>/dev/null || true")
+        segs.append("ip -6 route del 8000::/1 dev wg-warp 2>/dev/null || true")
     if node_ip:
         segs.append(f"ip rule del pref 30000 from {node_ip} 2>/dev/null || true")
+    if v6:
+        segs.append(f"ip -6 rule del pref 30000 from {v6} 2>/dev/null || true")
     segs.append("ip route del table 1000 default 2>/dev/null || true")
+    if v6:
+        segs.append("ip -6 route del table 1000 default 2>/dev/null || true")
     segs.append("true")
     return "; ".join(segs)
 
@@ -470,7 +531,11 @@ def warp_remote_install(
       auth_method   — "key" (BatchMode, ~/.ssh/id_*) | "password"
       ssh_password  — пароль root (только через env SSHPASS, никогда в cmdline)
       ssh_port      — нестандартный SSH-порт
-      protect_ips   — дополнительные IP для host-маршрутной защиты (IP Entry!)
+      protect_ips   — СОВМЕСТИМОСТЬ (FULL v2, 17.12.2026): больше НЕ
+                      получают host-маршрутов — весь трафик ноды (включая
+                      mtr до любых целей) идёт за CF; защита входящих —
+                      генерический policy-rule from <node_ip> → table 1000.
+                      Аргумент сохранён для совместимости вызовов Flow/TUI.
       quiet         — без боксов (для вызовов из авто-Flow без TTY)
 
     Возвращает True при успехе (туннель поднят, FULL применён,
@@ -554,8 +619,17 @@ def warp_remote_install(
     node_ip = _tok[2] if len(_tok) >= 3 and _is_ipv4(_tok[2]) else ""
     if not node_ip and _is_ipv4(host):
         node_ip = host
+    # Глобальный v6 ноды + v6-шлюз (FULL v2: v6 тоже за CF, иначе утекал
+    # через провайдера при domainStrategy UseIPv6v4). Нет v6 — v4-only.
+    r = ssh(f"ip -6 addr show dev {iface} scope global")
+    node_v6 = parse_global_v6(r.stdout or "")
+    node_v6gw = ""
+    if node_v6:
+        r = ssh("ip -6 route show default")
+        node_v6gw, _v6iface = parse_default_route(r.stdout or "")
     banner(f"Шлюз Exit-ноды: {gw or 'on-link ' + iface}; наш IP (виден ноде): "
-           f"{our_ip or '?'}; IP самой ноды: {node_ip or '?'}")
+           f"{our_ip or '?'}; IP самой ноды: {node_ip or '?'}; "
+           f"v6: {node_v6 or 'нет'}")
 
     # ── Шаг 3: пакеты wireguard ───────────────────────────────────────────────
     banner("Установка wireguard/wireguard-tools на Exit-ноде...")
@@ -690,52 +764,55 @@ def warp_remote_install(
         return False
     _success("Туннель поднят")
 
-    # ── Шаг 8: защитные host-маршруты ДО FULL ────────────────────────────────
-    banner("Защита связности: SSH/Entry/Endpoint/:443-пиры host-маршруты...")
-    protect = sanitize_protect_ips(([our_ip] if our_ip else []) + list(protect_ips or []))
-    # Established-пиры :443 ноды (борд/панель/прочие LIVE-сессии) — их
-    # тоже выводим из WARP (прод-деплой: без этого рвались живые сессии).
-    r = ssh(
-        "ss -tn state established '( sport = :443 )' 2>/dev/null | "
-        "tail -n +2 | awk '{print $5}' | sed 's/:[0-9]*$//' | sort -u",
-        timeout=30,
-    )
-    for peer_ip in sanitize_protect_ips((r.stdout or "").splitlines()):
-        if peer_ip not in protect:
-            protect.append(peer_ip)
-    r = ssh(
-        "getent ahostsv4 engage.cloudflareclient.com 2>/dev/null | awk '{print $1}' | sort -u | head -5"
-    )
+    # ── Шаг 8: host-маршруты эндпоинтов CF ДО FULL (FULL v2) ────────────────
+    # ПОЛНОСТЬЮ ПЕРЕСМОТРЕНО 17.12.2026 (просьба владельца: «весь трафик
+    # нод — в туннель CF, по mtr -rwzbc нигде нет узлов провайдера»):
+    # host-маршруты — ТОЛЬКО эндпоинтам CF (анти-петля wg-warp). Флот /
+    # Entry / SSH-клиенты / established-пиры :443 host-маршрутов НЕ
+    # получают — их защиту несёт генерический policy-rule «from <node_ip>
+    # → table 1000» (все ОТВЕТЫ на входящие всегда напрямую, все новые
+    # исходящие — в туннель). Прежний дизайн (host-маршруты всего флота)
+    # показывал узлы провайдера в mtr до этих IP.
+    banner("Эндпоинты CF: host-маршруты (анти-петля) — FULL v2...")
+    r = ssh("getent ahostsv4 engage.cloudflareclient.com 2>/dev/null | awk '{print $1}' | sort -u | head -5")
+    protect = list(WARP_ENDPOINT_ROUTE_IPS)
     for ep_ip in sanitize_protect_ips((r.stdout or "").splitlines()):
         if ep_ip not in protect:
             protect.append(ep_ip)
-    if not protect:
-        # минимум — endpoint, иначе петля маршрута убьёт хендшейк
-        _warn("Не удалось определить ни один защищаемый IP — FULL не применяется "
-              "(связь цела, туннель поднят). Добавьте маршруты вручную.")
-        return False
     cmds = [protective_route_cmd(ip, gw, iface) for ip in protect]
     r = ssh(" && ".join(cmds) + " && echo PROTECT_OK")
     if "PROTECT_OK" not in (r.stdout or ""):
-        _warn("Не удалось применить защитные маршруты — FULL не применяется "
+        _warn("Не удалось применить маршруты эндпоинтов CF — FULL не применяется "
               "(связь цела, туннель поднят).")
         return False
-    _success(f"Защищено ({len(protect)} IP): "
+    _success(f"Эндпоинты CF защищены ({len(protect)} IP): "
              f"{', '.join(protect[:6])}{'…' if len(protect) > 6 else ''}")
 
-    # ── Шаг 9: watchdog + FULL split-default ─────────────────────────────────
-    banner("Применение FULL (split-default + таблица 1000 + rule 30000) "
-           "с watchdog-страховкой 120 сек...")
+    # ── Шаг 9: watchdog + FULL split-default (v4 + v6, FULL v2) ─────────────
+    banner("Применение FULL v2 (split-default v4+v6 + таблицы 1000 + "
+           "rules 30000) с watchdog-страховкой 120 сек...")
     ssh(f"rm -f {REMOTE_CONFIRM_MARKER}")
     ssh(watchdog_cmd())
     _gw_part = f"via {gw} " if gw else ""
     _rule_part = (f"ip rule add pref 30000 from {node_ip} lookup 1000 "
                   "2>/dev/null; ") if node_ip else ""
+    # FULL v2: v6-сегменты зеркально v4 (table 1000 v6 → rule → сплиты;
+    # правила ДО сплитов — живые v6-сессии не ныряют в туннель)
+    _v6_table = (f"ip -6 route replace table 1000 default via {node_v6gw} "
+                 f"dev {iface} onlink; " if (node_v6 and node_v6gw) else "")
+    _v6_rule = (f"ip -6 rule add pref 30000 from {node_v6} lookup 1000 "
+                "2>/dev/null; " if node_v6 else "")
+    _v6_split = ("ip -6 route add ::/1 dev wg-warp 2>/dev/null; "
+                 "ip -6 route add 8000::/1 dev wg-warp 2>/dev/null; "
+                 if node_v6 else "")
     r = ssh(
         f"ip route replace table 1000 default {_gw_part}dev {iface} onlink; "
+        f"{_v6_table}"
         "ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null; "
         "ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null; "
         f"{_rule_part}"
+        f"{_v6_rule}"
+        f"{_v6_split}"
         "ip route | grep -c wg-warp && echo FULL_OK"
     )
     if "FULL_OK" not in (r.stdout or ""):
@@ -819,11 +896,13 @@ def warp_remote_install(
         for kv in (trace or "").split():
             if kv.startswith("ip="):
                 egress_ip = kv[3:]
-        # Персистентность: PostUp/PostDown + таблица 1000 + rule 30000 +
-        # PersistentKeepalive 25 — FULL переживает рестарт ноды.
+        # Персистентность FULL v2: PostUp/PostDown (эндпоинты CF + table
+        # 1000 v4/v6 + rules + сплиты) + PersistentKeepalive 25 — FULL
+        # переживает рестарт ноды.
         r = ssh(persist_wg_conf_cmd(
-                    postup_cmd(protect, gw, iface, node_ip),
-                    postdown_cmd(node_ip)),
+                    postup_cmd(protect, gw, iface, node_ip,
+                               v6=node_v6, v6gw=node_v6gw),
+                    postdown_cmd(node_ip, v6=node_v6)),
                 timeout=60)
         persist_ok = "PERSIST_OK" in (r.stdout or "")
         restart_proven = False

@@ -200,6 +200,35 @@ class TestWarpRemotePureFunctions(unittest.TestCase):
             "2>/dev/null || true", segs)
         self.assertNotIn("  ", cmd)  # одинарные пробелы (схлопнуты)
 
+    def test_postup_cmd_full_v2_defaults_and_v6(self):
+        """FULL v2 (17.12.2026): без явных эндпоинтов — дефолтные константы
+        CF; при v6 — зеркальные v6-сегменты (table 1000 v6 + from-rule +
+        ::/1 + 8000::/1); правила ДО сплитов."""
+        cmd = self.wr.postup_cmd(None, "10.0.0.1", "ens3", "93.184.216.34",
+                                 v6="2001:db8::2", v6gw="2001:db8::1")
+        segs = [s.strip() for s in cmd.split(";")]
+        for ep in self.wr.WARP_ENDPOINT_ROUTE_IPS:
+            self.assertIn(
+                f"ip route replace {ep}/32 via 10.0.0.1 dev ens3 onlink || true",
+                segs)
+        self.assertIn(
+            "ip -6 route replace table 1000 default via 2001:db8::1 "
+            "dev ens3 onlink || true", segs)
+        self.assertIn(
+            "ip -6 rule add pref 30000 from 2001:db8::2 lookup 1000 "
+            "2>/dev/null || true", segs)
+        self.assertIn("ip -6 route add ::/1 dev wg-warp 2>/dev/null || true", segs)
+        self.assertIn("ip -6 route add 8000::/1 dev wg-warp 2>/dev/null || true",
+                      segs)
+        # порядок: правило ДО сплитов (живые сессии не ныряют в туннель)
+        self.assertLess(segs.index(
+            "ip -6 rule add pref 30000 from 2001:db8::2 lookup 1000 "
+            "2>/dev/null || true"),
+            segs.index("ip -6 route add ::/1 dev wg-warp 2>/dev/null || true"))
+        # без v6 — v6-сегментов нет вообще (v4-only ноды)
+        self.assertNotIn("ip -6 ", self.wr.postup_cmd(
+            None, "10.0.0.1", "ens3", "93.184.216.34"))
+
     def test_postup_cmd_without_gw_and_node_ip(self):
         """Без шлюза — on-link-форма; без node_ip — rule 30000 не пишем."""
         cmd = self.wr.postup_cmd(["1.2.3.4"], None, "eth0", "")
@@ -230,6 +259,33 @@ class TestWarpRemotePureFunctions(unittest.TestCase):
             "ip route del table 1000 default 2>/dev/null || true", segs)
         # без node_ip — rule-сегмента нет
         self.assertNotIn("pref 30000", self.wr.postdown_cmd(""))
+
+    def test_postdown_cmd_v6(self):
+        """FULL v2: PostDown чистит и v6 (сплиты/rule/таблица)."""
+        cmd = self.wr.postdown_cmd("93.184.216.34", v6="2001:db8::2")
+        self.assertIn("ip -6 route del ::/1 dev wg-warp 2>/dev/null || true", cmd)
+        self.assertIn("ip -6 route del 8000::/1 dev wg-warp 2>/dev/null || true",
+                      cmd)
+        self.assertIn("ip -6 rule del pref 30000 from 2001:db8::2 "
+                      "2>/dev/null || true", cmd)
+        self.assertIn("ip -6 route del table 1000 default 2>/dev/null || true",
+                      cmd)
+        self.assertNotIn("ip -6 ", self.wr.postdown_cmd("93.184.216.34"))
+
+    def test_parse_global_v6(self):
+        self.assertEqual(
+            self.wr.parse_global_v6(
+                "    inet6 2001:db8:42::2/64 scope global dynamic mngtmpaddr \n"),
+            "2001:db8:42::2")
+        # link-local пропускается, глобальный возвращается
+        self.assertEqual(
+            self.wr.parse_global_v6(
+                "    inet6 fe80::5054:ff:fe1d:347f/64 scope link\n"
+                "    inet6 2001:db8::2/64 scope global\n"),
+            "2001:db8::2")
+        self.assertEqual(self.wr.parse_global_v6(""), "")
+        self.assertEqual(
+            self.wr.parse_global_v6("    inet6 fe80::1/64 scope link\n"), "")
 
     def test_persist_wg_conf_cmd(self):
         """Персистентность: бэкап-cp с таймстампом, printf PostUp/PostDown,
@@ -342,7 +398,7 @@ class TestWarpRemoteInstallIntegration(unittest.TestCase):
         ]
 
     def test_success_full_path(self):
-        """Полный путь успеха: регистрация→сервис→защита(+ :443-пиры)→FULL
+        """Полный путь успеха: регистрация→сервис→эндпоинты CF→FULL v2
         (table 1000 + rule 30000)→warp=on→маркер→PERSIST_OK→RESTART_OK→
         повторный trace warp=on (рестарт-пруф)."""
         resp = _FakeResponses(self._base_rules())
@@ -363,11 +419,18 @@ class TestWarpRemoteInstallIntegration(unittest.TestCase):
         self.assertTrue(any("ip route replace table 1000 default "
                             "via 198.51.100.1 dev eth0 onlink" in c
                             for c in calls), calls)
-        # Защитные маршруты: наш IP (5.5.5.5 из SSH_CLIENT) + endpoint CF
+        # FULL v2 (17.12.2026): флот/наш IP/Entry НЕ хост-маршрутизируются —
+        # весь трафик ноды (включая mtr до флота) идёт за CF
         protect_calls = [c for c in calls if "ip route replace" in c]
-        self.assertTrue(any("5.5.5.5/32 via 198.51.100.1" in c
-                            for c in protect_calls), protect_calls)
-        self.assertTrue(any("162.159.193.10/32" in c for c in protect_calls),
+        self.assertFalse(any("5.5.5.5/32" in c for c in protect_calls),
+                         protect_calls)
+        # host-маршруты — только эндпоинтам CF (анти-петля)
+        for ep in ("162.159.192.1/32", "162.159.192.2/32", "162.159.193.10/32",
+                   "162.159.143.174/32"):
+            self.assertTrue(any(f"ip route replace {ep} " in c
+                                for c in protect_calls), (ep, protect_calls))
+        # dynamic getent-эндпоинт тоже защищён (162.159.193.11 из фикстуры)
+        self.assertTrue(any("162.159.193.11/32" in c for c in protect_calls),
                         protect_calls)
         # Персистентность записана (PostUp с «|| true») + рестарт-пруф
         self.assertTrue(any("PostUp = " in c and "echo PERSIST_OK" in c
@@ -653,23 +716,62 @@ class TestWarpRemoteInstallIntegration(unittest.TestCase):
         self.assertTrue(any("warp-remote-confirm.timer" in c
                             for c in resp.calls))
 
-    def test_protect_includes_443_peers(self):
-        """Established-пиры :443 (ss -tn state established) попадают в
-        protect-маршруты вместе с нашим IP и endpoint CF."""
+    def test_success_v6_node_full_v2(self):
+        """FULL v2: нода с глобальным v6 → v6-сегменты и в live-FULL, и в
+        персистентном PostUp (table 1000 v6 + from-rule v6 + ::/1 +
+        8000::/1) — иначе v6 утекал через провайдера при UseIPv6v4."""
+        rules = self._base_rules() + [
+            ("ip -6 addr show dev eth0 scope global",
+             "    inet6 2001:db8:42::2/64 scope global\n", 0),
+            ("ip -6 route show default",
+             "default via 2001:db8:42::1 dev eth0 metric 1024\n", 0),
+        ]
+        resp = _FakeResponses(rules)
+        wr = self._load(resp)
+        with patch.object(wr.time, "sleep", lambda *_: None):
+            ok = wr.warp_remote_install(_NODE_HOST, quiet=True)
+        self.assertTrue(ok)
+        # live-FULL: v6-таблица + v6-rule + v6-сплиты
+        full_cmd = next(c for c in resp.calls
+                        if "ip route add 0.0.0.0/1 dev wg-warp" in c
+                        and "FULL_OK" in c)
+        self.assertIn("ip -6 route replace table 1000 default via 2001:db8:42::1",
+                      full_cmd)
+        self.assertIn("ip -6 rule add pref 30000 from 2001:db8:42::2 lookup 1000",
+                      full_cmd)
+        self.assertIn("ip -6 route add ::/1 dev wg-warp", full_cmd)
+        self.assertIn("ip -6 route add 8000::/1 dev wg-warp", full_cmd)
+        # персистентность: PostUp с v6-сегментами записан
+        persist_cmd = next(c for c in resp.calls if "PERSIST_OK" in c)
+        self.assertIn("ip -6 route replace table 1000 default via 2001:db8:42::1",
+                      persist_cmd)
+        self.assertIn("ip -6 rule add pref 30000 from 2001:db8:42::2 lookup 1000",
+                      persist_cmd)
+        self.assertIn("ip -6 route add ::/1 dev wg-warp", persist_cmd)
+
+    def test_protect_443_peers_not_routed_full_v2(self):
+        """FULL v2 (17.12.2026): established-пиры :443 и наш IP больше НЕ
+        попадают в host-маршруты — их защиту несёт генерический from-rule
+        (from <node_ip> → table 1000), а весь новый исходящий трафик
+        (mtr/curl/freedom) идёт за CF (просьба владельца: никаких узлов
+        провайдера в mtr -rwzbc)."""
         resp = _FakeResponses(self._base_rules())
         wr = self._load(resp)
         with patch.object(wr.time, "sleep", lambda *_: None):
             ok = wr.warp_remote_install(_NODE_HOST, quiet=True)
         self.assertTrue(ok)
-        # ss-снятие пиров выполнялось
-        self.assertTrue(any("ss -tn state established" in c
-                            for c in resp.calls))
-        # оба :443-пира — в protect-маршрутах
+        # ss-снятие пиров больше не выполняется (from-rule закрывает всё)
+        self.assertFalse(any("ss -tn state established" in c
+                             for c in resp.calls), resp.calls)
+        # оба :443-пира из фикстуры — НЕ в маршрутах
         protect_calls = [c for c in resp.calls if "ip route replace" in c]
-        self.assertTrue(any("198.51.100.7/32" in c for c in protect_calls),
-                        protect_calls)
-        self.assertTrue(any("203.0.113.9/32" in c for c in protect_calls),
-                        protect_calls)
+        self.assertFalse(any("198.51.100.7/32" in c for c in protect_calls),
+                         protect_calls)
+        self.assertFalse(any("203.0.113.9/32" in c for c in protect_calls),
+                         protect_calls)
+        # но from-rule ноды — есть (генерическая защита входящих)
+        self.assertTrue(any("ip rule add pref 30000 from 93.184.216.34 "
+                            "lookup 1000" in c for c in resp.calls), resp.calls)
 
 
 if __name__ == "__main__":

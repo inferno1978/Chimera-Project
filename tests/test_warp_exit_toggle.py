@@ -202,6 +202,16 @@ class TestParseRemoteStatus(unittest.TestCase):
         self.assertEqual(st["routes"], 2)
         self.assertEqual(st["handshake_age"], 42)
         self.assertEqual(st["verdict"], wet.VERDICT_ON)
+        # FULL v2: WEX_FULL6 отсутствует в старом выводе → full6=False (инфо)
+        self.assertFalse(st["full6"])
+
+    def test_full6_marker_parsed(self):
+        out = ("WEX_CONF=1\nWEX_SVC=1\nWEX_FULL=1\nWEX_FULL6=1\n"
+               "WEX_ROUTES=4\nWEX_HS=42\n")
+        st = wet.parse_remote_status(out)
+        self.assertTrue(st["full"])
+        self.assertTrue(st["full6"])
+        self.assertEqual(st["verdict"], wet.VERDICT_ON)
 
     def test_garbage_lines_ignored(self):
         out = ("Removed symlink /etc/systemd/system/…\n"
@@ -252,6 +262,11 @@ class TestCommandBuilders(unittest.TestCase):
         self.assertIn("systemctl disable wg-quick@wg-warp", cmd)
         self.assertIn("ip route del 0.0.0.0/1 dev wg-warp", cmd)
         self.assertIn("ip route del 128.0.0.0/1 dev wg-warp", cmd)
+        # FULL v2: v6-сплиты/rules/таблица тоже чистятся
+        self.assertIn("ip -6 route del ::/1 dev wg-warp", cmd)
+        self.assertIn("ip -6 route del 8000::/1 dev wg-warp", cmd)
+        self.assertIn("ip -6 rule del pref 30000", cmd)
+        self.assertIn("ip -6 route del table 1000 default", cmd)
         self.assertIn("ip rule del pref 30000", cmd)
         self.assertIn("ip route del table 1000 default", cmd)
         self.assertIn("rm -f /etc/warp-remote-confirmed", cmd)
@@ -269,8 +284,9 @@ class TestCommandBuilders(unittest.TestCase):
                                       "eth0", "203.0.113.5")
         self.assertIn("systemctl enable wg-quick@wg-warp", cmd)
         self.assertIn("systemctl start wg-quick@wg-warp", cmd)
-        # идемпотентные postup-сегменты (warp_remote.postup_cmd): защита,
-        # таблица 1000, split-default, policy-rule — для конфигов БЕЗ PostUp
+        # идемпотентные postup-сегменты (warp_remote.postup_cmd FULL v2):
+        # эндпоинты (первый аргумент), таблица 1000, split-default,
+        # policy-rule — для конфигов БЕЗ PostUp
         self.assertIn("ip route replace 198.51.100.10/32 via 198.51.100.1 "
                       "dev eth0 onlink || true", cmd)
         self.assertIn("ip route replace table 1000 default via 198.51.100.1 "
@@ -279,12 +295,38 @@ class TestCommandBuilders(unittest.TestCase):
         self.assertIn("pref 30000 from 203.0.113.5 lookup 1000", cmd)
         self.assertTrue(cmd.endswith("echo WEX_ON_OK"))
 
+    def test_reenable_cmd_full_v2_defaults_and_v6(self):
+        """FULL v2: без явных эндпоинтов — дефолтный набор CF-констант;
+        при v6 на ноде — v6-сегменты (table 1000 v6 + from-rule v6 +
+        ::/1 + 8000::/1), иначе v6-утечка через провайдера."""
+        cmd = wet.remote_reenable_cmd(None, "10.0.0.1", "ens3",
+                                      "93.184.216.34",
+                                      v6="2001:db8::2", v6gw="2001:db8::1")
+        # дефолтные эндпоинты CF (анти-петля) — вместо host-маршрутов флота
+        for ep in ("162.159.192.1/32", "162.159.192.2/32",
+                   "162.159.193.10/32", "162.159.143.174/32"):
+            self.assertIn(f"ip route replace {ep} via 10.0.0.1 dev ens3 "
+                          "onlink || true", cmd)
+        # v6-сегменты FULL v2
+        self.assertIn("ip -6 route replace table 1000 default via 2001:db8::1 "
+                      "dev ens3 onlink || true", cmd)
+        self.assertIn("ip -6 rule add pref 30000 from 2001:db8::2 lookup 1000 "
+                      "2>/dev/null || true", cmd)
+        self.assertIn("ip -6 route add ::/1 dev wg-warp 2>/dev/null || true", cmd)
+        self.assertIn("ip -6 route add 8000::/1 dev wg-warp 2>/dev/null || true", cmd)
+        # без v6 — v6-сегментов нет
+        cmd4 = wet.remote_reenable_cmd(None, "10.0.0.1", "ens3", "93.184.216.34")
+        self.assertNotIn("ip -6 ", cmd4)
+
     def test_status_cmd_all_markers(self):
         cmd = wet.remote_status_cmd()
-        for marker in ("WEX_CONF", "WEX_SVC", "WEX_FULL", "WEX_ROUTES", "WEX_HS"):
+        for marker in ("WEX_CONF", "WEX_SVC", "WEX_FULL", "WEX_FULL6",
+                       "WEX_ROUTES", "WEX_HS"):
             self.assertIn(f"echo {marker}=", cmd)
         self.assertIn("/etc/wireguard/wg-warp.conf", cmd)
         self.assertIn("latest-handshakes", cmd)
+        self.assertIn("ip -6 route show ::/1 dev wg-warp", cmd)
+        self.assertIn("ip -6 route show 8000::/1 dev wg-warp", cmd)
 
 
 class TestHeaderLineParts(unittest.TestCase):
@@ -500,17 +542,21 @@ class TestRemoteActions(unittest.TestCase):
             ("cdn-cgi/trace", "warp=on ip=104.28.5.9\n", 0),
         ])
         fake = _install_fake_core(resp)
-        # get_server_ip для protect-списка (модуль resources — живой импорт)
-        with patch("chimera.modules.resources.get_server_ip",
-                   return_value="203.0.113.5"):
-            ok = wet.action_remote_reenable(_NODE_HOST)
+        ok = wet.action_remote_reenable(_NODE_HOST)
         self.assertTrue(ok)
         rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
         self.assertEqual(rec["last_status"], "on")
         self.assertIn("104.28.5.9", rec.get("detail", ""))
-        # защитный host-маршрут Entry (наш IP) ушёл в команду пуска
-        self.assertTrue(any("ip route replace 203.0.113.5/32" in c
-                            for c in resp.calls))
+        # FULL v2: Entry/наш IP НЕ хост-маршрутизируются — весь трафик
+        # ноды (включая mtr до флота) идёт за CF; защита — from-rule
+        self.assertFalse(any("ip route replace 203.0.113.5/32" in c
+                             for c in resp.calls), resp.calls)
+        # ...эндпоинты CF — да (анти-петля)
+        self.assertTrue(any("ip route replace 162.159.192.1/32" in c
+                            for c in resp.calls), resp.calls)
+        # ...генерический from-rule защиты ноды (SSH/каскад напрямую)
+        self.assertTrue(any("pref 30000 from 93.184.216.34 lookup 1000" in c
+                            for c in resp.calls), resp.calls)
 
     def test_remote_reenable_rolls_back_on_dead_handshake(self):
         # пуск прошёл, но trace пуст и хендшейк мёртв → откат (disable)
@@ -526,9 +572,7 @@ class TestRemoteActions(unittest.TestCase):
             ("WEX_OFF_OK", "WEX_OFF_OK\n", 0),
         ])
         _install_fake_core(resp)
-        with patch("chimera.modules.resources.get_server_ip",
-                   return_value="203.0.113.5"):
-            ok = wet.action_remote_reenable(_NODE_HOST)
+        ok = wet.action_remote_reenable(_NODE_HOST)
         self.assertFalse(ok)
         # откатная disable-команда реально ушла на ноду
         self.assertTrue(any("systemctl stop wg-quick@wg-warp" in c
