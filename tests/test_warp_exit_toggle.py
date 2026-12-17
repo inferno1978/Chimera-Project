@@ -28,18 +28,26 @@ Cloudflare WARP» на уже установленном сервере (Нас�
        • local_warp_status: сборка вердикта из фейкового warp-модуля +
          ip route-вывода (on/stalled/broken/stopped/off);
        • header_payload Режим B: On (N/N) / Частично / Off / нет записей.
+  4. Багрепорт 17.12.2026 (внешний статический анализ): редактор
+     warp_protect_ips НЕ накатывает FULL поверх SELECTIVE (переприменение —
+     только on/stalled); пункт [3] «Удалить полностью» при on — подтверждение
+     + hard=True (не дубликат мягкого [2]); --status без установленного WARP
+     не печатает сентинел «Хендшейк: 999999 сек назад» (зеркалит TUI-шапку:
+     строка только при installed).
 ───────────────────────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
@@ -741,6 +749,128 @@ class TestHeaderPayloadModeB(unittest.TestCase):
         p = wet.header_payload()
         self.assertIn("SSH ✗1", p["text"])
         self.assertIn("Частично", p["text"])
+
+
+# =============================================================================
+#  4. БАГРЕПОРТ 17.12.2026 (внешний статический анализ)
+# =============================================================================
+class TestProtectIpsMenuReapply(unittest.TestCase):
+    """bugreport №5: редактор warp_protect_ips не должен накатывать FULL
+    поверх SELECTIVE напрямую через _warp_apply_full_mode (без
+    commit-confirm и смены режима за спиной пользователя)."""
+
+    def _run_menu(self, inputs, verdict, active=True):
+        fake_warp = types.ModuleType("chimera.modules.warp")
+        fake_warp._state_set = MagicMock()
+        fake_warp._state_get = MagicMock(return_value="203.0.113.5")
+        fake_warp._warp_state_save_autonomously = MagicMock()
+        fake_warp._warp_apply_full_mode = MagicMock()
+        st = {"verdict": verdict, "active": active}
+        out = io.StringIO()
+        with patch.object(wet, "_warp_module", return_value=fake_warp), \
+             patch.object(wet, "_state_json_read",
+                          return_value={"warp_protect_ips": []}), \
+             patch.object(wet, "local_warp_status", return_value=st), \
+             patch.object(wet.os, "system", lambda *a, **k: None), \
+             patch("builtins.input", side_effect=inputs), \
+             redirect_stdout(out):
+            wet._menu_protect_ips()
+        return fake_warp, out.getvalue()
+
+    def test_selective_does_not_apply_full(self):
+        fake_warp, out = self._run_menu(
+            ["a", "198.51.100.7", "q"], wet.VERDICT_SELECTIVE)
+        fake_warp._warp_apply_full_mode.assert_not_called()
+        self.assertIn("SELECTIVE не меняется", out)
+
+    def test_on_reapplies_full_with_new_list(self):
+        fake_warp, _ = self._run_menu(
+            ["a", "198.51.100.7", "q"], wet.VERDICT_ON)
+        fake_warp._warp_apply_full_mode.assert_called_once_with(
+            "203.0.113.5", extra_protect_ips=["198.51.100.7"])
+        # список сохранён в state
+        args = fake_warp._state_set.call_args
+        self.assertEqual(args.args[0], "WARP_PROTECT_IPS")
+        self.assertEqual(args.args[1], ["198.51.100.7"])
+
+    def test_stalled_reapplies_full(self):
+        # FULL стоит, но хендшейк мёртв — это активный FULL, переприменяем
+        fake_warp, _ = self._run_menu(
+            ["a", "198.51.100.7", "q"], wet.VERDICT_STALLED)
+        fake_warp._warp_apply_full_mode.assert_called_once()
+
+    def test_inactive_selective_not_touched(self):
+        fake_warp, _ = self._run_menu(
+            ["a", "198.51.100.7", "q"], wet.VERDICT_SELECTIVE, active=False)
+        fake_warp._warp_apply_full_mode.assert_not_called()
+
+
+class TestNodeMenuHardDelete(unittest.TestCase):
+    """bugreport №6: пункт [3] «Удалить полностью» при verdict=on должен
+    спрашивать подтверждение и звать action_remote_disable(hard=True),
+    а не дублировать мягкое выключение [2] (hard=False без вопросов)."""
+
+    _ST_ON = {"verdict": wet.VERDICT_ON, "active": True, "service": "wg",
+              "detail": "", "mode": "full", "routes": 2, "handshake_age": 5}
+    _NODE = {"host": "198.51.100.10", "transport": "vless"}
+
+    def _run_menu(self, inputs, confirm=True):
+        disable = MagicMock(return_value=True)
+        out = io.StringIO()
+        with patch.object(wet, "_probe_node", return_value=self._ST_ON), \
+             patch.object(wet, "action_remote_disable", disable), \
+             patch.object(wet, "_prompt_yes_no", return_value=confirm), \
+             patch.object(wet, "_creds_for", return_value=("key", "", 22)), \
+             patch.object(wet.os, "system", lambda *a, **k: None), \
+             patch("builtins.input", side_effect=inputs), \
+             redirect_stdout(out):
+            wet._menu_node(self._NODE)
+        return disable
+
+    def test_hard_delete_on_verdict_on_confirmed(self):
+        # [3] → подтверждение y → действие → «Нажмите Enter» → q (выход)
+        disable = self._run_menu(["3", "", "q"], confirm=True)
+        disable.assert_called_once_with("198.51.100.10", "key", "", 22,
+                                        hard=True)
+
+    def test_hard_delete_on_verdict_on_declined(self):
+        disable = self._run_menu(["3", "", "q"], confirm=False)
+        disable.assert_not_called()
+
+    def test_soft_option_2_still_soft(self):
+        # пункт [2] при on — мягкое выключение (hard=False), как и прежде
+        disable = self._run_menu(["2", "", "q"])
+        disable.assert_called_once_with("198.51.100.10", "key", "", 22,
+                                        hard=False)
+
+
+class TestCliStatusHandshake(unittest.TestCase):
+    """bugreport №7: --status без установленного WARP печатал
+    «Хендшейк: 999999 сек назад» (сентинел). Строка — только при
+    installed, зеркально шапке TUI (_render_header_block)."""
+
+    def _run_cli(self, installed, handshake_age=999999):
+        payload = {"role": "A", "color": "", "text": "On", "nodes_total": 0}
+        st = {"installed": installed, "active": installed,
+              "service": "wg-quick@wg-warp" if installed else "—",
+              "mode": "full" if installed else "",
+              "handshake_age": handshake_age}
+        out = io.StringIO()
+        with patch.object(wet, "header_payload", return_value=payload), \
+             patch.object(wet, "_state_json_read", return_value={}), \
+             patch.object(wet, "local_warp_status", return_value=st), \
+             redirect_stdout(out):
+            wet._cli_status()
+        return out.getvalue()
+
+    def test_not_installed_hides_handshake_sentinel(self):
+        out = self._run_cli(installed=False)
+        self.assertNotIn("999999", out)
+        self.assertNotIn("Хендшейк", out)
+
+    def test_installed_shows_handshake_age(self):
+        out = self._run_cli(installed=True, handshake_age=42)
+        self.assertIn("42 сек назад", out)
 
 
 if __name__ == "__main__":

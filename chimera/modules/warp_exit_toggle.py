@@ -1483,10 +1483,18 @@ def _menu_node(node: dict) -> None:
                 st = _probe_node(host, node.get("transport", ""))
             elif ch == "3":
                 if st["verdict"] == VERDICT_ON:
-                    creds = _creds_for(node)
-                    if creds:
-                        auth, ssh_pass, port = creds
-                        action_remote_disable(host, auth, ssh_pass, port, hard=False)
+                    # bugreport 17.12.2026: пункт подписан «Удалить полностью»,
+                    # но уходил в soft-выключение (hard=False) БЕЗ подтверждения
+                    # — дублировал [2] и не удалял конфиг. Теперь — подтверждение
+                    # + hard=True (конфиг удалён, аккаунт wgcf сохранён).
+                    if _prompt_yes_no(f"{YELLOW}Полное удаление WARP на {host}? "
+                                      f"(конфиг будет удалён, аккаунт wgcf "
+                                      f"сохранён) [y/N]:{NC}"):
+                        creds = _creds_for(node)
+                        if creds:
+                            auth, ssh_pass, port = creds
+                            action_remote_disable(host, auth, ssh_pass, port,
+                                                   hard=True)
                 elif st["verdict"] in (VERDICT_STOPPED, VERDICT_STALLED,
                                        VERDICT_BROKEN, VERDICT_SELECTIVE):
                     if _prompt_yes_no(f"{YELLOW}Полное удаление (или Enter — "
@@ -1602,9 +1610,16 @@ def _menu_local_settings() -> None:
 
 def _menu_protect_ips() -> None:
     """Редактор warp_protect_ips: add/remove/clear + немедленное
-    переприменение FULL с новым списком (если FULL активен). Удаление IP
+    переприменение АКТИВНОГО FULL с новым списком. Удаление IP
     живой SSH-сессии безопасно: _warp_apply_full_mode пересобирает защиту
-    по live-сессиям (_refresh_ssh_protection_set) и вернёт её сам."""
+    по live-сессиям (_refresh_ssh_protection_set) и вернёт её сам.
+
+    bugreport 17.12.2026: переприменение — ТОЛЬКО когда FULL реально
+    активен (verdict on/stalled). При selective редактор раньше молча
+    накатывал FULL поверх SELECTIVE напрямую через _warp_apply_full_mode
+    (без commit-confirm и смены режима без ведома пользователя) — теперь
+    список просто сохраняется: SELECTIVE подхватит его при следующем
+    применении режима (через меню WARP с подтверждением)."""
     warp = _warp_module()
     while True:
         state = _state_json_read()
@@ -1653,16 +1668,21 @@ def _menu_protect_ips() -> None:
             _warn("Неверный выбор.")
             continue
 
-        # Сохранение + переприменение при активном FULL
+        # Сохранение + переприменение при активном FULL (bugreport 17.12.2026:
+        # SELECTIVE не трогаем — FULL поверх SELECTIVE без commit-confirm —
+        # это смена режима за спиной пользователя)
         warp._state_set("WARP_PROTECT_IPS", list(protect))
         warp._warp_state_save_autonomously()
         st = local_warp_status()
-        if st["verdict"] in (VERDICT_ON, VERDICT_STALLED, VERDICT_SELECTIVE) \
+        if st["verdict"] in (VERDICT_ON, VERDICT_STALLED) \
                 and st["active"]:
-            _info("Переприменяю активный режим с новым списком защиты...")
+            _info("Переприменяю активный FULL с новым списком защиты...")
             warp._warp_apply_full_mode(
                 warp._state_get("WARP_SSH_CLIENT_IP", ""),
                 extra_protect_ips=list(protect))
+        elif st["verdict"] == VERDICT_SELECTIVE and st["active"]:
+            _info("Список сохранён. Режим SELECTIVE не меняется — новые IP "
+                  "подхватятся при следующем применении режима (меню WARP).")
         _success(f"Защищаемые IP обновлены ({len(protect)})")
 
 
@@ -1977,7 +1997,12 @@ def _cli_status() -> None:
         st = local_warp_status()
         _box_kv("Туннель", st["service"])
         _box_kv("Режим", st["mode"] or "—")
-        _box_kv("Хендшейк", f"{st['handshake_age']} сек назад")
+        # bugreport 17.12.2026: без установленного WARP handshake_age —
+        # сентинел 999999 → «Хендшейк: 999999 сек назад». Шапка TUI
+        # (_render_header_block) уже показывает строку только при
+        # installed — CLI зеркалирует это поведение.
+        if st["installed"]:
+            _box_kv("Хендшейк", f"{st['handshake_age']} сек назад")
     else:
         sec = warp_exit_load().get("nodes") or {}
         for host, rec in sorted(sec.items()):
