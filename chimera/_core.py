@@ -4124,6 +4124,7 @@ def _warp_flow_apply() -> None:
         return
     _entry_ip = get_server_ip("4") or ""
     _ok_count = 0
+    _flow_results: list = []
     for _plan in WARP_EXIT_PLAN:
         _host = (_plan.get("host") or "").strip()
         if not _host:
@@ -4143,6 +4144,17 @@ def _warp_flow_apply() -> None:
             log_to_file("SUCCESS", f"WARP (Flow): установлен на {_host}")
         else:
             log_to_file("WARN", f"WARP (Flow): НЕ установлен на {_host} — каскад работает без WARP")
+        _flow_results.append({"host": _host,
+                              "transport": _plan.get("transport", ""),
+                              "ok": bool(_ok)})
+    # Синхронизация с тумблером фичи (Настройки сети → W): выбор пользователя
+    # из Flow немедленно отражается в шапке главного меню (warp_exit.nodes),
+    # не дожидаясь первой живой SSH-пробы. Сбой записи не роняет установку.
+    try:
+        from chimera.modules.warp_exit_toggle import record_flow_result
+        record_flow_result(_flow_results)
+    except Exception:
+        pass
     WARP_FLOW_RESULT = {"remote_ok": _ok_count, "remote_total": len(WARP_EXIT_PLAN)}
     _box_row()
     if _ok_count == len(WARP_EXIT_PLAN):
@@ -8645,6 +8657,7 @@ def _menu_network() -> None:
         _box_item("DU", f"⬆️  DNSCrypt: обновление и синк  {DIM}(версия/автообновление/пул 6ч/цепочка xray→AGH→dnscrypt){NC}")
         _box_item("A", f"🛡️ AdGuard Home  {DIM}(DNS :53 + фильтры + DoH/DoT — поверх DNSCrypt){NC}")
         _box_item("4", f"☁️  Cloudflare WARP  {DIM}(управление туннелем){NC}")
+        _box_item("W", f"☁️  Exit за Cloudflare WARP  {DIM}(тумблер фичи: вкл/выкл, статус){NC}")
         _box_item("5", f"🔄 Сменить домен / порт  {DIM}(без переустановки){NC}")
         _box_item("6", f"🌍 Стратегия исходящих  {DIM}(domainStrategy; авто — V){NC}")
         _box_item("V", f"🔄 V6-adaptive: авто по живому IPv6  {DIM}(UseIPv4 ⇄ UseIPv6v4){NC}")
@@ -8689,6 +8702,17 @@ def _menu_network() -> None:
             input(f"{BLUE}Нажмите Enter...{NC}")
         elif ch == "4":
             do_manage_warp()
+        elif ch.lower() == "w":
+            # Exit за Cloudflare WARP — тумблер фичи (17.12.2026): вкл/выкл
+            # на уже установленном сервере (Режим A — локально; Режим B —
+            # по SSH на exit-нодах) + статус в шапке. Паттерн v6_adaptive:
+            # UI живёт в модуле, монолит только диспетчеризует.
+            try:
+                from chimera.modules.warp_exit_toggle import do_manage_warp_exit
+                do_manage_warp_exit()
+            except ImportError as e:
+                warn(f"Модуль warp_exit_toggle не найден: {e}")
+                time.sleep(2)
         elif ch == "5":
             do_reconfigure()
             input(f"{BLUE}Нажмите Enter...{NC}")

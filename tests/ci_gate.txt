@@ -1,3 +1,10 @@
+# v45: +58 тестов — feat(warp-exit-toggle): тумблер фичи «Exit за Cloudflare WARP»
+# на уже установленном сервере (Настройки сети → W) + строка «Exit за CF WARP:
+# On/Off» в шапке главного меню; чистые функции (вердикт-матрица, сбор нод
+# VLESS/AWG/H2, парсер WEX_*-маркеров, команды вкл/выкл/быстрого пуска),
+# персист warp_exit-секции (чужие ключи state.json выживают), интеграция с
+# фейковым _core (SSH-действия с верификацией и автооткатом), header_payload
+# Режима B (On/Частично/Off/unreachable-флаг). Гейт: ok=377 fail=0 (17 Dec 2026)
 # v44: +23 теста — fix(bugreport-16122026): внешний багрепорт пользователя,
 # 9 позиций по итогам живого расследования на Debian 13 (1 vCPU, Mode A):
 # (R1-1, критично) cron-скрипт xray-autoban падал с FileNotFoundError
@@ -911,6 +918,7 @@ tests.test_warp_awg
 tests.test_warp_curated_lists
 tests.test_warp_endpoint_health
 tests.test_warp_exit_memory
+tests.test_warp_exit_toggle
 tests.test_warp_flow_prompts
 tests.test_warp_install
 tests.test_warp_pool

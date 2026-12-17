@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""
+tests/test_warp_exit_toggle.py
+───────────────────────────────────────────────────────────────────────────────
+Unit-тесты для chimera/modules/warp_exit_toggle.py — тумблер фичи «Exit за
+Cloudflare WARP» на уже установленном сервере (Настройки сети → W, 17.12.2026).
+
+Три слоя (паттерн tests/test_warp_remote.py):
+  1. Чистые функции: verdict_from_status (вся матрица on/selective/stalled/
+     broken/stopped/off), detect_role (A/B/B-empty), collect_exit_nodes
+     (VLESS/AWG/H2 + дедуп + legacy-формат), parse_remote_status (маркеры
+     WEX_* + мусор systemctl), full_routes_present/warp_routes_count,
+     remote_disable_cmd/remote_hard_off_cmd (маркеры, зачистка маршрутов,
+     аккаунт wgcf сохранён), remote_reenable_cmd (enable --now + идемпотентные
+     postup-сегменты), header_line_parts (On/Off/Частично + возраст кэша).
+  2. Персист warp_exit-секции state.json (tmp-файл): roundtrip,
+     node_settings_update не затирает чужие ключи (uuid/warp_*), слияние
+     дефолтов при битой записи, record_flow_result (синхронизация с Flow).
+  3. Интеграция с фейковым chimera._core + мок _run (диспетчер по подстроке,
+     паттерн _FakeResponses test_warp_remote):
+       • remote_warp_status: живой → вердикт по фактам; SSH мёртв →
+         unreachable с деталью ошибки;
+       • action_remote_disable: успех (WEX_OFF_OK + верификация без FULL) и
+         верификационный провал (FULL выжил → False, запись broken);
+       • action_remote_reenable: успех (маршруты + trace warp=on → on),
+         trace пуст + хендшейк мёртв → откат в выключенное (disable-команда
+         уходит на ноду);
+       • local_warp_status: сборка вердикта из фейкового warp-модуля +
+         ip route-вывода (on/stalled/broken/stopped/off);
+       • header_payload Режим B: On (N/N) / Частично / Off / нет записей.
+───────────────────────────────────────────────────────────────────────────────
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
+from chimera.modules import warp_exit_toggle as wet
+
+# Фикстуры (TEST-NET-2/3 — документированные подсети, leak_guard allowlist)
+_NODE_HOST = "93.184.216.34"
+_ENTRY_STATE_B = {
+    "install_mode": "B",
+    "chain_nodes": [{"host": "198.51.100.10"}, {"host": "198.51.100.11"}],
+    "h2_exit_enabled": True,
+    "hysteria2": {"exit_nodes": [{"ip": "198.51.100.12"}]},
+}
+_STATUS_ON = ("WEX_CONF=1\nWEX_SVC=1\nWEX_FULL=1\nWEX_ROUTES=2\nWEX_HS=42\n")
+_STATUS_OFF_STOPPED = ("WEX_CONF=1\nWEX_SVC=0\nWEX_FULL=0\nWEX_ROUTES=0\n"
+                       "WEX_HS=999999\n")
+_STATUS_UNINSTALLED = ("WEX_CONF=0\nWEX_SVC=0\nWEX_FULL=0\nWEX_ROUTES=0\n"
+                       "WEX_HS=999999\n")
+
+
+class _FakeResponses:
+    """Диспетчер SSH-ответов по подстроке команды (паттерн test_warp_remote)."""
+
+    def __init__(self, rules):
+        # rules: list[(подстрока, stdout | list[stdout], returncode)]
+        self.rules = rules
+        self.calls = []
+
+    def respond(self, cmd: str):
+        self.calls.append(cmd)
+        for sub, out, rc in self.rules:
+            if sub in cmd:
+                if isinstance(out, list):
+                    if len(out) > 1:
+                        val = out.pop(0)
+                    else:
+                        val = out[0]
+                    return subprocess.CompletedProcess(
+                        [], rc, stdout=val, stderr="")
+                return subprocess.CompletedProcess([], rc, stdout=out, stderr="")
+        return subprocess.CompletedProcess([], 1, stdout="", stderr="no-rule")
+
+
+def _install_fake_core(resp: _FakeResponses):
+    """Подменяет chimera._core фейком (ленивая привязка warp_exit_toggle)."""
+    fake = types.ModuleType("chimera._core")
+    fake.log_to_file = lambda *a, **kw: None
+    fake.command_exists = lambda cmd: True
+
+    def _fake_run(cmd, capture=False, check=False, env=None, timeout=None, **kw):
+        return resp.respond(cmd[-1] if cmd else "")
+
+    fake._run = _fake_run
+    sys.modules["chimera._core"] = fake
+    return fake
+
+
+# =============================================================================
+#  1. ЧИСТЫЕ ФУНКЦИИ
+# =============================================================================
+class TestVerdictFromStatus(unittest.TestCase):
+    """Матрица вердиктов по объективным фактам."""
+
+    def test_off_when_not_installed(self):
+        self.assertEqual(wet.verdict_from_status(False, False, False, 0, 0),
+                         wet.VERDICT_OFF)
+
+    def test_stopped_when_installed_inactive(self):
+        self.assertEqual(wet.verdict_from_status(True, False, False, 0, 999999),
+                         wet.VERDICT_STOPPED)
+
+    def test_on_when_full_and_fresh_handshake(self):
+        self.assertEqual(wet.verdict_from_status(True, True, True, 2, 42),
+                         wet.VERDICT_ON)
+        # граница свежести (180 сек — ещё свежий)
+        self.assertEqual(wet.verdict_from_status(True, True, True, 2, 180),
+                         wet.VERDICT_ON)
+
+    def test_stalled_when_full_but_dead_handshake(self):
+        # FULL-маршруты + мёртвый хендшейк = egress чёрная дыра (хуже Off)
+        self.assertEqual(wet.verdict_from_status(True, True, True, 2, 181),
+                         wet.VERDICT_STALLED)
+        self.assertEqual(wet.verdict_from_status(True, True, True, 2, 999999),
+                         wet.VERDICT_STALLED)
+
+    def test_selective_when_routes_without_full(self):
+        self.assertEqual(wet.verdict_from_status(True, True, False, 5, 42),
+                         wet.VERDICT_SELECTIVE)
+
+    def test_broken_when_active_without_routes(self):
+        self.assertEqual(wet.verdict_from_status(True, True, False, 0, 42),
+                         wet.VERDICT_BROKEN)
+
+
+class TestDetectRole(unittest.TestCase):
+
+    def test_mode_a(self):
+        self.assertEqual(wet.detect_role({"install_mode": "A"}), "A")
+
+    def test_missing_mode_defaults_a(self):
+        self.assertEqual(wet.detect_role({}), "A")
+
+    def test_mode_b_with_nodes(self):
+        self.assertEqual(wet.detect_role(_ENTRY_STATE_B), "B")
+
+    def test_mode_b_without_nodes(self):
+        self.assertEqual(wet.detect_role({"install_mode": "B"}), "B-empty")
+
+
+class TestCollectExitNodes(unittest.TestCase):
+    """Сбор нод — ЗЕРКАЛО install_prompts.prompt_warp_choice Режима B."""
+
+    def test_vless_chain_nodes(self):
+        nodes = wet.collect_exit_nodes({
+            "install_mode": "B",
+            "chain_nodes": [{"host": "198.51.100.10"}, {"host": "198.51.100.11"}],
+        })
+        self.assertEqual([n["host"] for n in nodes],
+                         ["198.51.100.10", "198.51.100.11"])
+        self.assertTrue(all(n["transport"] == "vless" for n in nodes))
+
+    def test_vless_legacy_single_node(self):
+        nodes = wet.collect_exit_nodes({"chain_exit_host": "198.51.100.99"})
+        self.assertEqual([n["host"] for n in nodes], ["198.51.100.99"])
+
+    def test_awg_replaces_vless(self):
+        # AWG активен → VLESS chain_nodes не собирается (как во Flow)
+        nodes = wet.collect_exit_nodes({
+            "awg_exit_enabled": True, "awg_exit_host": "198.51.100.20",
+            "awg_nodes": [{"host": "198.51.100.20"}, {"host": "198.51.100.21"}],
+            "chain_nodes": [{"host": "198.51.100.10"}],
+        })
+        self.assertEqual([n["host"] for n in nodes],
+                         ["198.51.100.20", "198.51.100.21"])
+        self.assertTrue(all(n["transport"] == "awg" for n in nodes))
+
+    def test_h2_parallel_transport_with_dedup(self):
+        nodes = wet.collect_exit_nodes({
+            "install_mode": "B",
+            "chain_nodes": [{"host": "198.51.100.10"}, {"host": "198.51.100.10"}],
+            "h2_exit_enabled": True,
+            "hysteria2": {"exit_nodes": [{"ip": "198.51.100.10"},
+                                         {"ip": "198.51.100.12"}]},
+        })
+        self.assertEqual([n["host"] for n in nodes],
+                         ["198.51.100.10", "198.51.100.12"])
+
+    def test_empty_state(self):
+        self.assertEqual(wet.collect_exit_nodes({}), [])
+
+
+class TestParseRemoteStatus(unittest.TestCase):
+
+    def test_all_markers_parsed(self):
+        st = wet.parse_remote_status(_STATUS_ON)
+        self.assertTrue(st["installed"])
+        self.assertTrue(st["active"])
+        self.assertTrue(st["full"])
+        self.assertEqual(st["routes"], 2)
+        self.assertEqual(st["handshake_age"], 42)
+        self.assertEqual(st["verdict"], wet.VERDICT_ON)
+
+    def test_garbage_lines_ignored(self):
+        out = ("Removed symlink /etc/systemd/system/…\n"
+               "WEX_CONF=1\nWEX_SVC=1\nWEX_FULL=0\nWEX_ROUTES=3\nWEX_HS=5\n"
+               "some systemd noise\n")
+        st = wet.parse_remote_status(out)
+        self.assertEqual(st["verdict"], wet.VERDICT_SELECTIVE)
+
+    def test_empty_output_is_off(self):
+        self.assertEqual(wet.parse_remote_status("")["verdict"], wet.VERDICT_OFF)
+
+    def test_bad_values_keep_defaults(self):
+        st = wet.parse_remote_status("WEX_CONF=x\nWEX_HS=abc\n")
+        self.assertFalse(st["installed"])
+        self.assertEqual(st["handshake_age"], 999999)
+
+
+class TestRouteParsing(unittest.TestCase):
+
+    def setUp(self):
+        self.lines = [
+            "0.0.0.0/1 dev wg-warp scope link",
+            "128.0.0.0/1 dev wg-warp scope link",
+            "default via 198.51.100.1 dev eth0 onlink",
+            "198.51.100.10 dev eth0 scope link src 203.0.113.5",
+        ]
+
+    def test_full_routes_present(self):
+        self.assertTrue(wet.full_routes_present(self.lines))
+
+    def test_half_routes_not_full(self):
+        self.assertFalse(wet.full_routes_present(self.lines[:1] + self.lines[2:]))
+
+    def test_no_warp_routes(self):
+        self.assertFalse(wet.full_routes_present(self.lines[2:]))
+        self.assertEqual(wet.warp_routes_count(self.lines[2:]), 0)
+
+    def test_count(self):
+        self.assertEqual(wet.warp_routes_count(self.lines), 2)
+
+
+class TestCommandBuilders(unittest.TestCase):
+    """Команды нодам: маркеры, полнота зачистки, идемпотентность."""
+
+    def test_disable_cmd_stops_and_disables_and_cleans(self):
+        cmd = wet.remote_disable_cmd()
+        self.assertIn("systemctl stop wg-quick@wg-warp", cmd)
+        self.assertIn("systemctl disable wg-quick@wg-warp", cmd)
+        self.assertIn("ip route del 0.0.0.0/1 dev wg-warp", cmd)
+        self.assertIn("ip route del 128.0.0.0/1 dev wg-warp", cmd)
+        self.assertIn("ip rule del pref 30000", cmd)
+        self.assertIn("ip route del table 1000 default", cmd)
+        self.assertIn("rm -f /etc/warp-remote-confirmed", cmd)
+        self.assertTrue(cmd.endswith("echo WEX_OFF_OK"))
+
+    def test_hard_off_removes_conf_keeps_account(self):
+        cmd = wet.remote_hard_off_cmd()
+        self.assertIn("rm -f /etc/wireguard/wg-warp.conf", cmd)
+        self.assertTrue(cmd.endswith("echo WEX_HARD_OK"))
+        # аккаунт wgcf СОХРАНЯЕТСЯ (анти-429 — переустановка без регистрации)
+        self.assertNotIn("wgcf-account.toml", cmd)
+
+    def test_reenable_cmd_enable_start_and_postup(self):
+        cmd = wet.remote_reenable_cmd(["198.51.100.10"], "198.51.100.1",
+                                      "eth0", "203.0.113.5")
+        self.assertIn("systemctl enable wg-quick@wg-warp", cmd)
+        self.assertIn("systemctl start wg-quick@wg-warp", cmd)
+        # идемпотентные postup-сегменты (warp_remote.postup_cmd): защита,
+        # таблица 1000, split-default, policy-rule — для конфигов БЕЗ PostUp
+        self.assertIn("ip route replace 198.51.100.10/32 via 198.51.100.1 "
+                      "dev eth0 onlink || true", cmd)
+        self.assertIn("ip route replace table 1000 default via 198.51.100.1 "
+                      "dev eth0 onlink || true", cmd)
+        self.assertIn("ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null || true", cmd)
+        self.assertIn("pref 30000 from 203.0.113.5 lookup 1000", cmd)
+        self.assertTrue(cmd.endswith("echo WEX_ON_OK"))
+
+    def test_status_cmd_all_markers(self):
+        cmd = wet.remote_status_cmd()
+        for marker in ("WEX_CONF", "WEX_SVC", "WEX_FULL", "WEX_ROUTES", "WEX_HS"):
+            self.assertIn(f"echo {marker}=", cmd)
+        self.assertIn("/etc/wireguard/wg-warp.conf", cmd)
+        self.assertIn("latest-handshakes", cmd)
+
+
+class TestHeaderLineParts(unittest.TestCase):
+
+    def test_on_with_mode(self):
+        text, color = wet.header_line_parts(wet.VERDICT_ON, mode="full")
+        self.assertEqual(text, "On (full)")
+        self.assertEqual(color, wet.GREEN)
+
+    def test_off_dim(self):
+        text, color = wet.header_line_parts(wet.VERDICT_OFF)
+        self.assertEqual(text, "Off")
+        self.assertEqual(color, wet.DIM)
+
+    def test_problem_red(self):
+        _, color = wet.header_line_parts(wet.VERDICT_BROKEN)
+        self.assertEqual(color, wet.RED)
+        _, color = wet.header_line_parts(wet.VERDICT_STALLED)
+        self.assertEqual(color, wet.RED)
+
+    def test_nodes_all_on(self):
+        text, _ = wet.header_line_parts(wet.VERDICT_ON, nodes_on=3, nodes_total=3)
+        self.assertEqual(text, "On (3/3)")
+
+    def test_nodes_partial(self):
+        text, color = wet.header_line_parts("partial", nodes_on=1, nodes_total=3)
+        self.assertEqual(text, "Частично (1/3)")
+        self.assertEqual(color, wet.YELLOW)
+
+    def test_age_suffix(self):
+        text, _ = wet.header_line_parts(wet.VERDICT_OFF, age_sec=300)
+        self.assertIn("5 мин назад", text)
+        text, _ = wet.header_line_parts(wet.VERDICT_OFF, age_sec=10)
+        self.assertIn("только что", text)
+
+
+# =============================================================================
+#  2. ПЕРСИСТ warp_exit-СЕКЦИИ (tmp state.json)
+# =============================================================================
+class TestWarpExitState(unittest.TestCase):
+    """fcntl-персист секции warp_exit: только свой ключ, чужие не трогаем."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self._tmp.name) / "state.json"
+        # Реалистичный state: чужие ключи обязаны выжить
+        self.state_path.write_text(json.dumps({
+            "uuid": "a8010369-521b-40e2-8900-a5548a4c4f54",
+            "warp_installed": True, "warp_mode": "full",
+            "install_mode": "B",
+            "chain_nodes": [{"host": "198.51.100.10"}],
+        }, ensure_ascii=False))
+        self._patcher = patch.object(wet, "STATE_FILE", self.state_path)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _read(self) -> dict:
+        return json.loads(self.state_path.read_text())
+
+    def test_roundtrip(self):
+        wet.node_settings_update("198.51.100.10", ssh_port=2222,
+                                 auth_method="password")
+        sec = wet.warp_exit_load()
+        self.assertEqual(sec["nodes"]["198.51.100.10"]["ssh_port"], 2222)
+
+    def test_other_keys_survive(self):
+        wet.node_settings_update("198.51.100.10", ssh_port=2222)
+        st = self._read()
+        self.assertEqual(st["uuid"], "a8010369-521b-40e2-8900-a5548a4c4f54")
+        self.assertEqual(st["warp_mode"], "full")
+        self.assertEqual(st["warp_exit"]["nodes"]["198.51.100.10"]["ssh_port"],
+                         2222)
+
+    def test_update_merges_not_replaces(self):
+        wet.node_settings_update("198.51.100.10", ssh_port=2222)
+        wet.node_settings_update("198.51.100.10", auth_method="password")
+        rec = wet.warp_exit_load()["nodes"]["198.51.100.10"]
+        self.assertEqual(rec["ssh_port"], 2222)
+        self.assertEqual(rec["auth_method"], "password")
+
+    def test_node_settings_defaults_and_merge(self):
+        # записи нет → дефолты
+        self.assertEqual(wet.node_settings("203.0.113.9"),
+                         {"ssh_port": 22, "auth_method": "key"})
+        # битая запись → дефолты + выжившие поля
+        wet.node_settings_update("203.0.113.9", ssh_port="not-int",
+                                 auth_method="password")
+        got = wet.node_settings("203.0.113.9")
+        self.assertEqual(got["auth_method"], "password")
+
+    def test_record_node_status(self):
+        wet.record_node_status("198.51.100.10", wet.VERDICT_ON,
+                               transport="vless", detail="egress 104.28.1.2")
+        rec = wet.warp_exit_load()["nodes"]["198.51.100.10"]
+        self.assertEqual(rec["last_status"], "on")
+        self.assertEqual(rec["transport"], "vless")
+        self.assertEqual(rec["detail"], "egress 104.28.1.2")
+        self.assertIsInstance(rec["last_check_ts"], int)
+
+    def test_record_flow_result_sync(self):
+        # Точка синхронизации с _warp_flow_apply: успех → on, сбой → off
+        wet.record_flow_result([
+            {"host": "198.51.100.10", "transport": "vless", "ok": True},
+            {"host": "198.51.100.11", "transport": "awg", "ok": False},
+        ])
+        nodes = wet.warp_exit_load()["nodes"]
+        self.assertEqual(nodes["198.51.100.10"]["last_status"], "on")
+        self.assertEqual(nodes["198.51.100.11"]["last_status"], "off")
+
+    def test_missing_state_file(self):
+        self.state_path.unlink()
+        # Чтение отсутствующего — пустая секция, не исключение
+        self.assertEqual(wet.warp_exit_load(), {"nodes": {}})
+
+
+# =============================================================================
+#  3. ИНТЕГРАЦИЯ: SSH-действия с фейковым _core (паттерн test_warp_remote)
+# =============================================================================
+class TestRemoteActions(unittest.TestCase):
+    """Действия над нодой через мок SSH."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self._tmp.name) / "state.json"
+        self.state_path.write_text("{}")
+        self._p_state = patch.object(wet, "STATE_FILE", self.state_path)
+        self._p_state.start()
+        self._saved_core = sys.modules.get("chimera._core")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self._p_state.stop()
+        self._tmp.cleanup()
+        if self._saved_core is not None:
+            sys.modules["chimera._core"] = self._saved_core
+        else:
+            sys.modules.pop("chimera._core", None)
+
+    def test_remote_status_on(self):
+        resp = _FakeResponses([("WEX_CONF", _STATUS_ON, 0)])
+        _install_fake_core(resp)
+        st = wet.remote_warp_status(_NODE_HOST)
+        self.assertTrue(st["reachable"])
+        self.assertEqual(st["verdict"], wet.VERDICT_ON)
+
+    def test_remote_status_ssh_dead(self):
+        resp = _FakeResponses([("WEX_CONF", "", 255)])
+        # rc=255 → в stderr последняя строка = причина
+        resp.rules = [("WEX_CONF", subprocess.CompletedProcess(
+            [], 255, stdout="", stderr="ssh: connect to host timed out"), 255)]
+        _install_fake_core(resp)
+
+        # Перепишем respond: правило с CompletedProcess-объектом вернёт его
+        def _respond(cmd):
+            return subprocess.CompletedProcess(
+                [], 255, stdout="", stderr="ssh: connect to host timed out")
+        resp.respond = _respond
+        st = wet.remote_warp_status(_NODE_HOST)
+        self.assertFalse(st["reachable"])
+        self.assertEqual(st["verdict"], wet.VERDICT_UNREACHABLE)
+        self.assertIn("timed out", st["error"])
+
+    def test_remote_disable_success(self):
+        # disable → WEX_OFF_OK; верификация: stopped (маршрутов нет)
+        resp = _FakeResponses([
+            ("WEX_OFF_OK", "WEX_OFF_OK\n", 0),
+            ("WEX_CONF", _STATUS_OFF_STOPPED, 0),
+        ])
+        _install_fake_core(resp)
+        ok = wet.action_remote_disable(_NODE_HOST)
+        self.assertTrue(ok)
+        # ssh-вызовы: disable-команда + статус-верификация
+        self.assertTrue(any("WEX_OFF_OK" in c for c in resp.calls))
+        self.assertTrue(any("WEX_CONF" in c for c in resp.calls))
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "stopped")
+
+    def test_remote_disable_verification_fail_full_alive(self):
+        # disable → маркер OK, но FULL-маршруты выжили → False + честный статус
+        resp = _FakeResponses([
+            ("WEX_OFF_OK", "WEX_OFF_OK\n", 0),
+            ("WEX_CONF", _STATUS_ON, 0),
+        ])
+        _install_fake_core(resp)
+        ok = wet.action_remote_disable(_NODE_HOST)
+        self.assertFalse(ok)
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "on")
+        self.assertIn("FULL жив", rec.get("detail", ""))
+
+    def test_remote_disable_hard_removes_conf(self):
+        resp = _FakeResponses([
+            ("WEX_HARD_OK", "WEX_HARD_OK\n", 0),
+            ("WEX_CONF", _STATUS_UNINSTALLED, 0),
+        ])
+        _install_fake_core(resp)
+        ok = wet.action_remote_disable(_NODE_HOST, hard=True)
+        self.assertTrue(ok)
+        self.assertTrue(any("rm -f /etc/wireguard/wg-warp.conf" in c
+                            for c in resp.calls))
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "off")
+
+    def test_remote_reenable_success(self):
+        # статус: stopped → gw/iface → пуск → FULL + trace warp=on
+        resp = _FakeResponses([
+            ("WEX_CONF", [_STATUS_OFF_STOPPED, _STATUS_ON, _STATUS_ON], 0),
+            ("ip route show default",
+             "default via 198.51.100.1 dev eth0\n", 0),
+            ("SSH_CONNECTION", "203.0.113.5 51234 93.184.216.34 22\n", 0),
+            ("WEX_ON_OK", "WEX_ON_OK\n", 0),
+            ("cdn-cgi/trace", "warp=on ip=104.28.5.9\n", 0),
+        ])
+        fake = _install_fake_core(resp)
+        # get_server_ip для protect-списка (модуль resources — живой импорт)
+        with patch("chimera.modules.resources.get_server_ip",
+                   return_value="203.0.113.5"):
+            ok = wet.action_remote_reenable(_NODE_HOST)
+        self.assertTrue(ok)
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "on")
+        self.assertIn("104.28.5.9", rec.get("detail", ""))
+        # защитный host-маршрут Entry (наш IP) ушёл в команду пуска
+        self.assertTrue(any("ip route replace 203.0.113.5/32" in c
+                            for c in resp.calls))
+
+    def test_remote_reenable_rolls_back_on_dead_handshake(self):
+        # пуск прошёл, но trace пуст и хендшейк мёртв → откат (disable)
+        resp = _FakeResponses([
+            ("WEX_CONF", [_STATUS_OFF_STOPPED,
+                          "WEX_CONF=1\nWEX_SVC=1\nWEX_FULL=1\nWEX_ROUTES=2\n"
+                          "WEX_HS=999999\n"], 0),
+            ("ip route show default",
+             "default via 198.51.100.1 dev eth0\n", 0),
+            ("SSH_CONNECTION", "203.0.113.5 51234 93.184.216.34 22\n", 0),
+            ("WEX_ON_OK", "WEX_ON_OK\n", 0),
+            ("cdn-cgi/trace", "", 0),
+            ("WEX_OFF_OK", "WEX_OFF_OK\n", 0),
+        ])
+        _install_fake_core(resp)
+        with patch("chimera.modules.resources.get_server_ip",
+                   return_value="203.0.113.5"):
+            ok = wet.action_remote_reenable(_NODE_HOST)
+        self.assertFalse(ok)
+        # откатная disable-команда реально ушла на ноду
+        self.assertTrue(any("systemctl stop wg-quick@wg-warp" in c
+                            for c in resp.calls))
+
+    def test_remote_reenable_no_conf(self):
+        # конфига нет → быстрый пуск невозможен (нужна установка)
+        resp = _FakeResponses([("WEX_CONF", _STATUS_UNINSTALLED, 0)])
+        _install_fake_core(resp)
+        ok = wet.action_remote_reenable(_NODE_HOST)
+        self.assertFalse(ok)
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "off")
+
+
+class TestLocalWarpStatus(unittest.TestCase):
+    """Сборка локального вердикта: фейковый warp-модуль + ip route."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self._tmp.name) / "state.json"
+        self._p_state = patch.object(wet, "STATE_FILE", self.state_path)
+        self._p_state.start()
+        self._saved = {
+            "core": sys.modules.get("chimera._core"),
+            "warp": sys.modules.get("chimera.modules.warp"),
+        }
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self._p_state.stop()
+        self._tmp.cleanup()
+        for name, mod in self._saved.items():
+            key = ("chimera._core" if name == "core"
+                   else "chimera.modules.warp")
+            if mod is not None:
+                sys.modules[key] = mod
+            else:
+                sys.modules.pop(key, None)
+
+    def _install(self, *, installed=True, active=True, hs_epoch=1,
+                 mode="full", routes_out=None):
+        self.state_path.write_text(json.dumps({
+            "install_mode": "A", "warp_mode": mode,
+            "warp_protect_ips": ["198.51.100.10"],
+            "warp_ssh_ip": "203.0.113.5",
+        }))
+        fake_warp = types.ModuleType("chimera.modules.warp")
+        fake_warp._warp_is_installed = lambda: installed
+        fake_warp._warp_service_active = lambda: active
+        fake_warp._warp_service_name = lambda: "wg-quick@wg-warp"
+        fake_warp._transport_label = lambda: "WARP (kernel WG)"
+        fake_warp._wg_runtime_endpoint = lambda: "engage.cloudflareclient.com:2408"
+        fake_warp._wg_latest_handshake = lambda: hs_epoch
+        sys.modules["chimera.modules.warp"] = fake_warp
+
+        fake_core = types.ModuleType("chimera._core")
+        fake_core._run = lambda cmd, **kw: subprocess.CompletedProcess(
+            [], 0, stdout=routes_out or "", stderr="")
+        sys.modules["chimera._core"] = fake_core
+
+    _FULL_ROUTES = ("0.0.0.0/1 dev wg-warp scope link\n"
+                    "128.0.0.0/1 dev wg-warp scope link\n"
+                    "default via 198.51.100.1 dev eth0\n")
+
+    def test_verdict_on(self):
+        import time as _t
+        self._install(hs_epoch=int(_t.time()) - 10,
+                      routes_out=self._FULL_ROUTES)
+        st = wet.local_warp_status()
+        self.assertEqual(st["verdict"], wet.VERDICT_ON)
+        self.assertEqual(st["mode"], "full")
+        self.assertEqual(st["protect_ips"], ["198.51.100.10"])
+
+    def test_verdict_stalled(self):
+        # FULL-маршруты стоят, хендшейк протух (epoch=1 → возраст огромный)
+        self._install(hs_epoch=1, routes_out=self._FULL_ROUTES)
+        st = wet.local_warp_status()
+        self.assertEqual(st["verdict"], wet.VERDICT_STALLED)
+
+    def test_verdict_stopped(self):
+        self._install(active=False, routes_out="")
+        st = wet.local_warp_status()
+        self.assertEqual(st["verdict"], wet.VERDICT_STOPPED)
+
+    def test_verdict_off(self):
+        self._install(installed=False, active=False, routes_out="")
+        st = wet.local_warp_status()
+        self.assertEqual(st["verdict"], wet.VERDICT_OFF)
+
+    def test_warp_module_failure_degrades(self):
+        # старая установка без модуля warp → не исключение, verdict off
+        self.state_path.write_text(json.dumps({"install_mode": "A"}))
+        sys.modules.pop("chimera.modules.warp", None)
+        real_import = __builtins__["__import__"] if isinstance(
+            __builtins__, dict) else __builtins__.__import__
+
+        def _blocked(name, *a, **kw):
+            if name == "chimera.modules.warp":
+                raise ImportError("no warp module")
+            return real_import(name, *a, **kw)
+
+        import builtins
+        with patch.object(builtins, "__import__", side_effect=_blocked):
+            st = wet.local_warp_status()
+        self.assertEqual(st["verdict"], wet.VERDICT_OFF)
+
+
+class TestHeaderPayloadModeB(unittest.TestCase):
+    """Шапка главного меню (Режим B): кэш state.json без SSH."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self._tmp.name) / "state.json"
+        self._p = patch.object(wet, "STATE_FILE", self.state_path)
+        self._p.start()
+        self.addCleanup(self._p.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _write_state(self, nodes: dict):
+        self.state_path.write_text(json.dumps({
+            "install_mode": "B",
+            "chain_nodes": [{"host": h} for h in ("198.51.100.10",
+                                                  "198.51.100.11")],
+            "warp_exit": {"nodes": nodes},
+        }))
+
+    def test_all_on(self):
+        self._write_state({
+            "198.51.100.10": {"last_status": "on", "last_check_ts": 1},
+            "198.51.100.11": {"last_status": "on", "last_check_ts": 1},
+        })
+        p = wet.header_payload()
+        self.assertEqual(p["role"], "B")
+        self.assertEqual(p["verdict"], wet.VERDICT_ON)
+        self.assertIn("On (2/2)", p["text"])
+
+    def test_partial(self):
+        self._write_state({
+            "198.51.100.10": {"last_status": "on", "last_check_ts": 1},
+            "198.51.100.11": {"last_status": "off", "last_check_ts": 1},
+        })
+        p = wet.header_payload()
+        self.assertIn("Частично (1/2)", p["text"])
+
+    def test_all_off(self):
+        self._write_state({
+            "198.51.100.10": {"last_status": "off", "last_check_ts": 1},
+            "198.51.100.11": {"last_status": "stopped", "last_check_ts": 1},
+        })
+        p = wet.header_payload()
+        self.assertIn("Off", p["text"])
+
+    def test_no_records_hint(self):
+        self._write_state({})
+        p = wet.header_payload()
+        self.assertIn("Сеть → W", p["text"])
+
+    def test_unreachable_flagged_but_not_off(self):
+        # unreachable ≠ знание «выключено»: честный флаг SSH ✗
+        self._write_state({
+            "198.51.100.10": {"last_status": "on", "last_check_ts": 1},
+            "198.51.100.11": {"last_status": "unreachable",
+                              "last_check_ts": 1},
+        })
+        p = wet.header_payload()
+        self.assertIn("SSH ✗1", p["text"])
+        self.assertIn("Частично", p["text"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -175,6 +175,23 @@ def _check_dnscrypt(state: dict) -> bool:
         return False
     return _run_ok(["systemctl", "is-active", "--quiet", "dnscrypt-proxy"])
 
+
+def _exit_warp_payload() -> Optional[dict]:
+    """Строка «Exit за Cloudflare WARP: On/Off» — тумблер фичи
+    (Настройки сети → W, модуль warp_exit_toggle). Режим A — живой
+    локальный чек (быстрые subprocess-пробы, попадают в 20-сек кэш
+    снапшота); Режим B — кэш state.json (SSH-пробы в панели были бы
+    недопустимо медленными; возраст кэша честно показывается в тексте).
+    None — модуля нет/сбой: строка не рисуется, панель не ломается."""
+    try:
+        from chimera.modules.warp_exit_toggle import header_payload
+        p = header_payload()
+        if p and p.get("text"):
+            return p
+    except Exception:
+        pass
+    return None
+
 def _network_checks(state: dict) -> list[tuple[str, bool]]:
     checks: list[tuple[str, Callable[[], bool]]] = [
         ("WARP",     lambda: _check_warp()),
@@ -350,6 +367,9 @@ def _build_snapshot() -> dict:
         "metrics":    _system_metrics(),
         "ip_country": _ip_and_country(),
         "dns":        _dnscrypt_providers(state),
+        # Exit за Cloudflare WARP — строка-статус фичи (может отсутствовать
+        # на старых установках без модуля — тогда не рисуем)
+        "exit_warp":  _exit_warp_payload(),
     }
 
 def _load_cache() -> Optional[dict]:
@@ -399,6 +419,12 @@ def render() -> None:
     _box_row(f"  {DIM}Ядро (Xray-core):{NC}  {GREEN}✓{NC}  {snap['core_version']}")
     _box_row(f"  {DIM}Протоколы:{NC}         {snap['protocols_active']}/{snap['protocols_total']} активны")
     _box_row(f"  {DIM}Сетевые службы:{NC}    {snap['network_active']}/{snap['network_total']} активны")
+    # Exit за CF WARP — статус фичи (тумблер: Настройки сети → W). Отдельная
+    # строка (не счётчик «сетевых служб»): это фича egress, а не сервис.
+    # Колонка метки — как у соседних строк (16 символов + 3 = 19).
+    _ew = snap.get("exit_warp")
+    if isinstance(_ew, dict) and _ew.get("text"):
+        _box_row(f"  {DIM}Exit за CF WARP:{NC}   {_ew.get('color', '')}{_ew['text']}{NC}")
     _box_row(f"  {DIM}Безопасность:{NC}      {snap['security_active']}/{snap['security_total']} активны")
     _box_row(f"  {DIM}Пользователи:{NC}      {snap['users_active']} из {snap['users_total']}")
     _box_row(f"  {DIM}Load Avg:{NC}          {m['load']}")
