@@ -299,6 +299,21 @@ class TestCollectRawState(unittest.TestCase):
         self.assertEqual(node["vless"]["uuid"],
                          "88888888-0000-0000-0000-000000000000")
 
+    def test_uuid_fallback_from_state(self):
+        # Живые ноды флота: users.json отсутствует, uuid — в state.json
+        # верхним уровнем (single-user). Фолбэк обязан включить VLESS.
+        st = self._state(uuid="77777777-0000-0000-0000-000000000000")
+        node = eb.collect_raw_state(st, None, None, None)
+        self.assertTrue(node["vless"]["enabled"])
+        self.assertEqual(node["vless"]["uuid"],
+                         "77777777-0000-0000-0000-000000000000")
+        # users.json (если найден) приоритетнее state.uuid — мультиюзер
+        node = eb.collect_raw_state(
+            self._state(uuid="77777777-0000-0000-0000-000000000000"),
+            [{"uuid": "99999999-0000-0000-0000-000000000000"}], None, None)
+        self.assertEqual(node["vless"]["uuid"],
+                         "99999999-0000-0000-0000-000000000000")
+
     def test_mieru_port_range(self):
         mita = {"portBindings": [{"portRange": "2012-2020",
                                  "protocol": "TCP"}],

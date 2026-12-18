@@ -963,6 +963,12 @@ def collect_raw_state(state: dict, users: Optional[dict], mita: Optional[dict],
             ul = users.get("users", [])
             if isinstance(ul, list) and ul:
                 uuid = ul[0].get("uuid", "")
+        # Фолбэк state.uuid: на живых нодах флота users.json отсутствует
+        # (проверено на всех 8 — single-user setup, uuid живёт в state.json
+        # верхним уровнем). Без фолбэка авто-сбор глушит VLESS →
+        # «Нет готовых VLESS-нод — xray-экспорт невозможен» на ровном месте.
+        if not uuid:
+            uuid = s.get("uuid", "")
         node["vless"] = {
             "enabled": bool(uuid and s.get("public_key")),
             "port": int(s.get("server_port", 443) or 443),

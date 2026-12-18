@@ -1,3 +1,13 @@
+# v49: +1 тест — fix(entry_balancer): фолбэк uuid из state.json.
+# Живой E2E на entry-ноде флота (138.124.255.238) вскрыл: collect_raw_state
+# ищет uuid только в users.json (список / {users:[]}), но на ВСЁМ флоте
+# (8/8 нод) users.json отсутствует — single-user setup, uuid живёт в
+# state.json верхним уровнем. Авто-сбор «этой ноды» возвращал vless.
+# enabled=False → «Нет готовых VLESS-нод — xray-экспорт невозможен»
+# (sing-box/mihomo/base64 экспортились, Xray — нет) на единственной
+# REALITY-ноде. Фолбэк: users.json приоритетнее (мультиюзер), при
+# пустом uuid → state["uuid"]. Тест test_uuid_fallback_from_state:
+# включение VLESS по state.uuid + приоритет users.json при обоих.
 # v48: +64 теста — feat(entry_balancer): Балансир входов — мульти-нодовые
 # клиентские конфиги с автовыбором (запрос владельца 18.12.2026): реестр
 # входов × протоколы (VLESS REALITY / Mieru / AWG / Hysteria2), группы
