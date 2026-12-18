@@ -1,3 +1,11 @@
+# v48: +64 теста — feat(entry_balancer): Балансир входов — мульти-нодовые
+# клиентские конфиги с автовыбором (запрос владельца 18.12.2026): реестр
+# входов × протоколы (VLESS REALITY / Mieru / AWG / Hysteria2), группы
+# select/urltest/fallback/loadbalance, генераторы sing-box JSON / mihomo
+# YAML / Xray JSON (routing.balancers leastPing/leastLoad/random) /
+# base64-подписка (vless:// + mierus:// + hysteria2://), SSH-сбор с
+# удалённой entry (sshpass -e, пароль только через env), пробы TCP,
+# TUI в стиле проекта (box_renderer). Настройки сети → EB.
 # v47: +16 тестов — fix(bugreport-17122026, внешний статический
 # анализ): geoip_block.py — 7 дефектов. (1) невалидный ключ "geoip" в
 # routing.rules (синтаксис sing-box, Xray его игнорирует → правило без
@@ -713,6 +721,7 @@ tests.test_dpi_gate
 tests.test_dpi_response
 tests.test_emergency_repair_socket_wait
 tests.test_enable_dns_ipv6_script
+tests.test_entry_balancer
 tests.test_entry_mirrors
 tests.test_entry_mirrors_ui_smoke
 tests.test_env_isolation

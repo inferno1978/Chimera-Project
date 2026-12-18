@@ -8663,6 +8663,7 @@ def _menu_network() -> None:
         _box_item("V", f"🔄 V6-adaptive: авто по живому IPv6  {DIM}(UseIPv4 ⇄ UseIPv6v4){NC}")
         _box_item("7", f"📡 Exit-ноды каскада  {DIM}(Режим B, до 10 нод){NC}")
         _box_item("8", f"🔗 Сводка каскадного прокси  {DIM}(Режим B){NC}")
+        _box_item("EB", f"⚖️  Балансир входов  {DIM}(мульти-нодовый автовыбор: клиентские конфиги sing-box / mihomo / xray){NC}")
         _box_item("9", "🌐 Внешняя проверка домена / порта")
         _box_item("0", "🌐 Геопроверка выходного IP")
         _box_sep()
@@ -8712,6 +8713,18 @@ def _menu_network() -> None:
                 do_manage_warp_exit()
             except ImportError as e:
                 warn(f"Модуль warp_exit_toggle не найден: {e}")
+                time.sleep(2)
+        elif ch.lower() == "eb":
+            # Балансир входов (18.12.2026): реестр входов (эта нода / SSH-сбор /
+            # вручную) × протоколы (VLESS/Mieru/AWG/H2) → генерация клиентских
+            # конфигов с группами автовыбора (urltest/fallback/load-balance) —
+            # импорт в Tachyon/Karing/mihomo/v2rayNG работает из коробки.
+            # Паттерн v6_adaptive/warp_exit_toggle: UI в модуле, ядро диспетчеризует.
+            try:
+                from chimera.modules.entry_balancer import do_manage_entry_balancer
+                do_manage_entry_balancer()
+            except ImportError as e:
+                warn(f"Модуль entry_balancer не найден: {e}")
                 time.sleep(2)
         elif ch == "5":
             do_reconfigure()
