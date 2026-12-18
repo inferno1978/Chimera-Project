@@ -165,6 +165,17 @@ WARP_ENDPOINT_RETRY_IPS = ("162.159.192.1", "162.159.193.10", "162.159.192.2")
 # провайдера» — host-маршруты флота показывали провайдера в трейсах).
 WARP_ENDPOINT_ROUTE_IPS = ("162.159.192.1", "162.159.192.2",
                            "162.159.193.10", "162.159.143.174")
+# AWG-каскад транзит (инцидент 18.12.2026, «хендшейки ходят — данные
+# нет»): FULL уводит эгресс ноды в wg-warp (0.0.0.0/1+128.0.0.0/1,
+# ::/1+8000::/1), а транзит AWG-каскада на exit-нодах был привязан к
+# физическому WAN (FORWARD -i awg0 -o $WAN + MASQUERADE -o $WAN от
+# awg_standalone/каскада): пакеты каскада выходят в wg-warp, старые
+# правила не матчатся → FORWARD policy DROP при живых хендшейках
+# (прод-деградация AWG-групп на 4 exit-нодах, 17-18.12.2026). Лечение:
+# зеркальные правила транзита в wg-warp по ПОДСЕТЯМ, ОБНАРУЖЕННЫМ на awg0
+# (детект, не хардкод), вставкой ДО ufw-цепочек (-I FORWARD 1/2) — иначе
+# ufw «deny (routed)» роняет/логирует каскад раньше append-правил.
+WARP_AWG_CASCADE_IFACE = "awg0"
 WARP_ENDPOINT_RETRY_PORTS = (2408, 894, 500, 1701, 4500, 943, 928, 1002, 2506, 854, 859, 864, 878, 880, 890, 891, 903, 908, 934, 939, 942, 945, 946, 955, 968, 987, 988, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279, 5956, 6106, 6107, 6335, 6461, 7914, 7942, 7963, 8974, 9001, 9008, 9059, 9436)
 
 _ARCH_MAP = {
@@ -297,8 +308,160 @@ def cf_hosts_pin_cmd() -> str:
     return " ; ".join(segs) + " ; echo HOSTS_OK"
 
 
+def awg_cascade_probe_cmd() -> str:
+    """Одна SSH-команда: детект AWG-каскад-exit на ноде (инцидент
+    18.12.2026). awg0 отсутствует/без каскадных подсетей → AWGC_NONE;
+    иначе AWGC_V4=<subnet|-> AWGC_V6=<subnet|-> (первая подключённая
+    подсеть семейства — транзит каскада живёт /24+/64). 172.16/12 —
+    chimera-диапазон v4 (awg_standalone: «широкая MASQUERADE
+    172.16.0.0/12 — каскад-exit получает транзит с любой
+    chimera-подсети»), fd66:/8 — ULA AWG. На каскадных головах awg0
+    тоже существует, но подсети клиентов (172.16.8x/fd66:66:8x)
+    отличаются от exit-диапазона — probe матчит и их: транзит-правила
+    на голове безвредны (wg-warp на голове не поднимается Flow —
+    Entry WARP не ставится, см. WARP_FAQ)."""
+    ifc = WARP_AWG_CASCADE_IFACE
+    return (
+        "if ! ip link show " + ifc + " >/dev/null 2>&1; "
+        "then echo AWGC_NONE; exit 0; fi; "
+        "V4=$(ip -4 route show dev " + ifc + " 2>/dev/null | "
+        "awk '$1 ~ /^172[.]16[.]/ {print $1; exit}'); "
+        "V6=$(ip -6 route show dev " + ifc + " 2>/dev/null | "
+        "awk '$1 ~ /^fd66:/ {print $1; exit}'); "
+        'if [ -z "$V4" ] && [ -z "$V6" ]; then echo AWGC_NONE; exit 0; fi; '
+        'echo "AWGC_V4=${V4:--}"; echo "AWGC_V6=${V6:--}"'
+    )
+
+
+def parse_awg_cascade_probe(out: str) -> tuple:
+    """(v4_subnet, v6_subnet) из вывода awg_cascade_probe_cmd —
+    ('172.16.91.0/24', 'fd66:66:91::/64'). AWGC_NONE/мусор/невалидные
+    подсети/чужое семейство → ('', ''). ip_network(strict=False)
+    нормализует host-биты; валидация обязательна: строка уходит в
+    iptables-команды (инъекция через подсеть исключена по белому списку
+    синтаксиса)."""
+    import ipaddress
+    v4 = v6 = ""
+    for ln in (out or "").splitlines():
+        ln = ln.strip()
+        if "=" not in ln:
+            continue
+        key, _, val = ln.partition("=")
+        val = val.strip()
+        if not val or val == "-":
+            continue
+        if key in ("AWGC_V4", "AWGC_V6"):
+            try:
+                net = ipaddress.ip_network(val, strict=False)
+            except ValueError:
+                continue
+            if key == "AWGC_V4" and net.version == 4:
+                v4 = str(net)
+            elif key == "AWGC_V6" and net.version == 6:
+                v6 = str(net)
+    return (v4, v6)
+
+
+def awg_cascade_transit_segments(v4nets=None, v6nets=None) -> list:
+    """Идемпотентные сегменты транзита AWG-каскада в wg-warp (v4+v6).
+
+    Инцидент 18.12.2026: FULL уводит эгресс в wg-warp, транзит каскада
+    был привязан к физическому WAN → чёрная дыра при живых хендшейках.
+    Вставка -I FORWARD 1/2 — ДО ufw-цепочек (default ufw «deny (routed)»
+    роняет/логирует каскад раньше append-правил: прод-шум [UFW BLOCK]
+    IN=awg0 + drop-счётчики). MASQUERADE — по подсети: каскадный транзит
+    после SNAT головы лежит в подсети awg0 самой ноды. Дисциплина
+    «|| true» на каждом сегменте — PostUp wg-quick под set -e (DE-инцидент)."""
+    segs = []
+    v4 = [n for n in (v4nets or []) if n]
+    v6 = [n for n in (v6nets or []) if n]
+    ifc = WARP_AWG_CASCADE_IFACE
+    if v4:
+        segs.append(
+            "iptables -C FORWARD -i " + ifc + " -o wg-warp -j ACCEPT "
+            "2>/dev/null || iptables -I FORWARD 1 -i " + ifc +
+            " -o wg-warp -j ACCEPT || true")
+        segs.append(
+            "iptables -C FORWARD -i wg-warp -o " + ifc + " -m conntrack "
+            "--ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || "
+            "iptables -I FORWARD 2 -i wg-warp -o " + ifc + " -m conntrack "
+            "--ctstate RELATED,ESTABLISHED -j ACCEPT || true")
+        for net in v4:
+            segs.append(
+                "iptables -t nat -C POSTROUTING -s " + net +
+                " -o wg-warp -j MASQUERADE 2>/dev/null || "
+                "iptables -t nat -A POSTROUTING -s " + net +
+                " -o wg-warp -j MASQUERADE || true")
+    if v6:
+        segs.append(
+            "ip6tables -C FORWARD -i " + ifc + " -o wg-warp -j ACCEPT "
+            "2>/dev/null || ip6tables -I FORWARD 1 -i " + ifc +
+            " -o wg-warp -j ACCEPT || true")
+        segs.append(
+            "ip6tables -C FORWARD -i wg-warp -o " + ifc + " -m conntrack "
+            "--ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || "
+            "ip6tables -I FORWARD 2 -i wg-warp -o " + ifc + " -m conntrack "
+            "--ctstate RELATED,ESTABLISHED -j ACCEPT || true")
+        for net in v6:
+            segs.append(
+                "ip6tables -t nat -C POSTROUTING -s " + net +
+                " -o wg-warp -j MASQUERADE 2>/dev/null || "
+                "ip6tables -t nat -A POSTROUTING -s " + net +
+                " -o wg-warp -j MASQUERADE || true")
+    return segs
+
+
+def awg_cascade_transit_cleanup_segments(v4nets=None, v6nets=None) -> list:
+    """Сегменты снятия транзита awg0↔wg-warp (PostDown/выключение WARP):
+    правила мертвы без интерфейса wg-warp. Каждое удаление «|| true» —
+    PostDown исполняется уже после удаления интерфейса (DE-инцидент:
+    без || true падал весь wg-quick down → restart помечал failed)."""
+    segs = []
+    v4 = [n for n in (v4nets or []) if n]
+    v6 = [n for n in (v6nets or []) if n]
+    ifc = WARP_AWG_CASCADE_IFACE
+    if v4:
+        segs.append("iptables -D FORWARD -i " + ifc +
+                    " -o wg-warp -j ACCEPT 2>/dev/null || true")
+        segs.append("iptables -D FORWARD -i wg-warp -o " + ifc +
+                    " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT "
+                    "2>/dev/null || true")
+        for net in v4:
+            segs.append("iptables -t nat -D POSTROUTING -s " + net +
+                        " -o wg-warp -j MASQUERADE 2>/dev/null || true")
+    if v6:
+        segs.append("ip6tables -D FORWARD -i " + ifc +
+                    " -o wg-warp -j ACCEPT 2>/dev/null || true")
+        segs.append("ip6tables -D FORWARD -i wg-warp -o " + ifc +
+                    " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT "
+                    "2>/dev/null || true")
+        for net in v6:
+            segs.append("ip6tables -t nat -D POSTROUTING -s " + net +
+                        " -o wg-warp -j MASQUERADE 2>/dev/null || true")
+    return segs
+
+
+def awg_cascade_transit_check_cmd(v4nets=None, v6nets=None) -> str:
+    """Проверка «транзит стоит»: iptables -C по каждому семейству с
+    подсетями → echo AWGC_TR_OK | AWGC_TR_NO (решение принимает вызывающий:
+    для каскадной ноды отсутствие транзита при FULL = чёрная дыра —
+    останавливаем установку/откатываемся, связь дороже фичи)."""
+    checks = []
+    if [n for n in (v4nets or []) if n]:
+        checks.append("iptables -C FORWARD -i " + WARP_AWG_CASCADE_IFACE +
+                      " -o wg-warp -j ACCEPT")
+    if [n for n in (v6nets or []) if n]:
+        checks.append("ip6tables -C FORWARD -i " + WARP_AWG_CASCADE_IFACE +
+                      " -o wg-warp -j ACCEPT")
+    if not checks:
+        return "echo AWGC_TR_OK"
+    return ("( " + " && ".join(checks) + " ) 2>/dev/null "
+            "&& echo AWGC_TR_OK || echo AWGC_TR_NO")
+
+
 def postup_cmd(endpoint_ips=None, gw=None, iface: str = "",
-               node_ip: str = "", v6: str = "", v6gw: str = "") -> str:
+               node_ip: str = "", v6: str = "", v6gw: str = "",
+               awg_v4nets=None, awg_v6nets=None) -> str:
     """PostUp-хук wg-quick (персистентность FULL v2, 17.12.2026).
     КАЖДЫЙ сегмент оканчивается «|| true» — КРИТИЧНО: wg-quick исполняется
     под set -e, хуки идут через (eval "...") в сабшелле (set -e
@@ -321,9 +484,13 @@ def postup_cmd(endpoint_ips=None, gw=None, iface: str = "",
       • IPv6 зеркально (без этого v6 утекал через провайдера при
         domainStrategy UseIPv6v4): при глобальном v6 на ноде —
         table 1000 v6 default + rule «from <v6>» + ::/1 + 8000::/1.
-    Порядок сегментов: эндпоинты → таблицы → rules → split-дефолты
-    (rules ДО сплитов — живые SSH/каскад не ныряют в туннель на
-    мгновение применения)."""
+      • AWG-каскад транзит (awg_v4nets/awg_v6nets, инцидент 18.12.2026):
+        идемпотентные awg0↔wg-warp правила ДО split-дефолтов — окно
+        нулевое: пока сплиты не встали, каскад продолжает идти старыми
+        (WAN) правилами; после сплитов сразу матчится новый транзит.
+    Порядок сегментов: эндпоинты → таблицы → rules → каскад-транзит →
+    split-дефолты (rules ДО сплитов — живые SSH/каскад не ныряют в
+    туннель на мгновение применения)."""
     via = f"via {gw} " if gw else ""
     ips = [i for i in (endpoint_ips or []) if i] or list(WARP_ENDPOINT_ROUTE_IPS)
     segs = []
@@ -339,6 +506,7 @@ def postup_cmd(endpoint_ips=None, gw=None, iface: str = "",
     if v6:
         segs.append(f"ip -6 rule add pref 30000 from {v6} lookup 1000 "
                     "2>/dev/null || true")
+    segs.extend(awg_cascade_transit_segments(awg_v4nets, awg_v6nets))
     segs.append("ip route add 0.0.0.0/1 dev wg-warp 2>/dev/null || true")
     segs.append("ip route add 128.0.0.0/1 dev wg-warp 2>/dev/null || true")
     if v6:
@@ -348,13 +516,16 @@ def postup_cmd(endpoint_ips=None, gw=None, iface: str = "",
     return "; ".join(segs)
 
 
-def postdown_cmd(node_ip: str = "", v6: str = "") -> str:
+def postdown_cmd(node_ip: str = "", v6: str = "",
+                 awg_v4nets=None, awg_v6nets=None) -> str:
     """PostDown-хук wg-quick — зеркален postup_cmd FULL v2 (каждый сегмент
     с «|| true»: на момент PostDown интерфейс wg-warp УЖЕ удалён —
     «ip route del ... dev wg-warp» даёт non-zero, без «|| true» set -e
     ронял цепочку и wg-quick down падал — DE-инцидент). Чистит v4+v6:
-    split-дефолты, rules 30000, таблицы 1000."""
-    segs = [
+    split-дефолты, rules 30000, таблицы 1000 + транзит AWG-каскада
+    (awg_v4nets/awg_v6nets — правила к несуществующему wg-warp мертвы)."""
+    segs = list(awg_cascade_transit_cleanup_segments(awg_v4nets, awg_v6nets))
+    segs += [
         "ip route del 0.0.0.0/1 dev wg-warp 2>/dev/null || true",
         "ip route del 128.0.0.0/1 dev wg-warp 2>/dev/null || true",
     ]
@@ -788,6 +959,35 @@ def warp_remote_install(
     _success(f"Эндпоинты CF защищены ({len(protect)} IP): "
              f"{', '.join(protect[:6])}{'…' if len(protect) > 6 else ''}")
 
+    # ── Шаг 8a: AWG-каскад транзит awg0 → wg-warp (ДО FULL) ──────────────
+    # Инцидент 18.12.2026 («хендшейки ходят — данные нет»): FULL уводит
+    # эгресс в wg-warp, а транзит каскада на exit-ноде привязан к
+    # физическому WAN → FORWARD policy DROP. Если нода — каскад-exit,
+    # зеркалим транзит в wg-warp ДО применения сплитов (окно чёрной дыры
+    # нулевое: до сплитов каскад продолжает ходить старыми WAN-правилами).
+    # Провал транзита на каскадной ноде — STOP установки ДО FULL: FULL
+    # ослепил бы каскад (связь не тронута — только эндпоинт-маршруты,
+    # которые безвредны и живут в PostUp персистентности).
+    banner("AWG-каскад: детект транзита awg0 → wg-warp...")
+    r = ssh(awg_cascade_probe_cmd(), timeout=30)
+    cascade_v4, cascade_v6 = parse_awg_cascade_probe(r.stdout or "")
+    _cv4 = [cascade_v4] if cascade_v4 else None
+    _cv6 = [cascade_v6] if cascade_v6 else None
+    if cascade_v4 or cascade_v6:
+        ssh("; ".join(awg_cascade_transit_segments(_cv4, _cv6)), timeout=60)
+        r = ssh(awg_cascade_transit_check_cmd(_cv4, _cv6), timeout=30)
+        if "AWGC_TR_OK" not in (r.stdout or ""):
+            _warn("Каскад-exit обнаружен, но транзит awg0→wg-warp не "
+                  "подтверждён (AWGC_TR_OK нет) — установка прервана ДО "
+                  "FULL: каскад не тронут, egress остался прежним. "
+                  "Диагностика на ноде: iptables -S FORWARD | grep wg-warp")
+            return False
+        _success(f"AWG-каскад-exit: транзит в wg-warp применён "
+                 f"(v4: {cascade_v4 or '—'}, v6: {cascade_v6 or '—'})")
+    else:
+        _info("AWG-каскад не обнаружен (awg0 нет или без подсетей) — "
+              "транзит не требуется")
+
     # ── Шаг 9: watchdog + FULL split-default (v4 + v6, FULL v2) ─────────────
     banner("Применение FULL v2 (split-default v4+v6 + таблицы 1000 + "
            "rules 30000) с watchdog-страховкой 120 сек...")
@@ -897,12 +1097,14 @@ def warp_remote_install(
             if kv.startswith("ip="):
                 egress_ip = kv[3:]
         # Персистентность FULL v2: PostUp/PostDown (эндпоинты CF + table
-        # 1000 v4/v6 + rules + сплиты) + PersistentKeepalive 25 — FULL
-        # переживает рестарт ноды.
+        # 1000 v4/v6 + rules + сплиты + транзит AWG-каскада при наличии)
+        # + PersistentKeepalive 25 — FULL переживает рестарт ноды.
         r = ssh(persist_wg_conf_cmd(
                     postup_cmd(protect, gw, iface, node_ip,
-                               v6=node_v6, v6gw=node_v6gw),
-                    postdown_cmd(node_ip, v6=node_v6)),
+                               v6=node_v6, v6gw=node_v6gw,
+                               awg_v4nets=_cv4, awg_v6nets=_cv6),
+                    postdown_cmd(node_ip, v6=node_v6,
+                                 awg_v4nets=_cv4, awg_v6nets=_cv6)),
                 timeout=60)
         persist_ok = "PERSIST_OK" in (r.stdout or "")
         restart_proven = False
@@ -924,7 +1126,16 @@ def warp_remote_install(
                 except ValueError:
                     routes_n = 0
                 trace2 = _trace() if alive2 else ""
-                if alive2 and "warp=on" in trace2 and routes_n >= 2:
+                transit_ok = True
+                if cascade_v4 or cascade_v6:
+                    # Рестарт-пруф транзита: PostUp обязан вернуть правила
+                    # каскада (FULL без транзита на каскад-exit = чёрная дыра)
+                    r = ssh(awg_cascade_transit_check_cmd(_cv4, _cv6), timeout=30)
+                    transit_ok = "AWGC_TR_OK" in (r.stdout or "")
+                    if not transit_ok:
+                        _warn("Рестарт-пруф: транзит awg0→wg-warp не встал "
+                              "после рестарта (PostUp-персистентность?)")
+                if alive2 and "warp=on" in trace2 and routes_n >= 2 and transit_ok:
                     restart_proven = True
                 else:
                     _warn("Рестарт-пруф: после рестарта SSH/маршруты/trace "
@@ -963,6 +1174,9 @@ def warp_remote_install(
             _box_row(f"  Egress IP: {CYAN}{egress_ip or 'см. trace на ноде'}{NC} (Cloudflare)")
             _box_row(f"  Защищено IP: {', '.join(protect[:6])}{'…' if len(protect) > 6 else ''}")
             _box_row(f"  Endpoint: {DIM}{active_endpoint}{NC}")
+            if cascade_v4 or cascade_v6:
+                _box_row(f"  AWG-каскад-exit: транзит awg0 → wg-warp "
+                         f"(v4 {cascade_v4 or '—'} / v6 {cascade_v6 or '—'})")
             _box_row(f"  Персистентность: "
                      f"{'доказана рестартом' if restart_proven else 'НЕ записана — не переживёт рестарт'}")
             _box_sep()
@@ -1007,4 +1221,31 @@ if __name__ == "__main__":
     assert "PERSIST_OK" in persist_wg_conf_cmd("A", "B")
     assert "999999" in handshake_age_cmd()
     assert "2408 894 500" in endpoint_sweep_cmd("162.159.192.1")
+    assert "ip link show awg0" in awg_cascade_probe_cmd()
+    assert "AWGC_NONE" in awg_cascade_probe_cmd()
+    assert "fd66:" in awg_cascade_probe_cmd()
+    assert parse_awg_cascade_probe(
+        "AWGC_V4=172.16.91.0/24\nAWGC_V6=fd66:66:91::/64\n") == (
+        "172.16.91.0/24", "fd66:66:91::/64")
+    assert parse_awg_cascade_probe("AWGC_NONE") == ("", "")
+    assert parse_awg_cascade_probe(
+        "AWGC_V4=fd66:66:91::/64\nAWGC_V6=172.16.91.0/24\n") == ("", "")
+    _segs = awg_cascade_transit_segments(["172.16.91.0/24"], ["fd66:66:91::/64"])
+    assert len(_segs) == 6
+    assert all(s.strip().endswith("|| true") for s in _segs)
+    assert any("-I FORWARD 1 -i awg0 -o wg-warp -j ACCEPT" in s for s in _segs)
+    assert any("ip6tables -t nat -A POSTROUTING -s fd66:66:91::/64 -o wg-warp"
+               in s for s in _segs)
+    assert awg_cascade_transit_segments() == []
+    _cln = awg_cascade_transit_cleanup_segments(["172.16.91.0/24"], ["fd66:66:91::/64"])
+    assert len(_cln) == 6 and all(s.strip().endswith("|| true") for s in _cln)
+    assert awg_cascade_transit_cleanup_segments() == []
+    assert "AWGC_TR_OK" in awg_cascade_transit_check_cmd(["172.16.91.0/24"], None)
+    assert awg_cascade_transit_check_cmd() == "echo AWGC_TR_OK"
+    _pu = postup_cmd(["1.2.3.4"], "10.0.0.1", "ens3", "5.6.7.8",
+                     awg_v4nets=["172.16.91.0/24"], awg_v6nets=["fd66:66:91::/64"])
+    assert _pu.index("-I FORWARD 1 -i awg0 -o wg-warp") < _pu.index(
+        "ip route add 0.0.0.0/1 dev wg-warp")
+    assert "-D FORWARD -i awg0 -o wg-warp -j ACCEPT" in postdown_cmd(
+        "5.6.7.8", awg_v4nets=["172.16.91.0/24"])
     print("warp_remote: pure-function smoke OK")

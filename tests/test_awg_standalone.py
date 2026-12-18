@@ -528,6 +528,49 @@ class TestAwgsNatHelperV545(unittest.TestCase):
         self.assertIn("up)", body)
         self.assertIn("down)", body)
 
+    def test_nat_helper_warp_transit_v4(self):
+        """fix 18.12 (каскад-exit + WARP FULL, инцидент «хендшейки ходят —
+        данные нет»): up зеркалит MASQUERADE в wg-warp (специфичную по
+        подсети + широкую 172.16/12), down снимает зеркально. Правила НЕ
+        gated на существование интерфейса (boot-order-proof: iptables
+        матчит -o по имени — правила спят до подъёма wg-warp)."""
+        from chimera.modules.awg_standalone import awgs_build_nat_helper_body
+        body = awgs_build_nat_helper_body("10.66.66.0/24", "awg0")
+        # WARP-зеркало: специфичная MASQ в wg-warp (идемпотентно)
+        self.assertIn("-C POSTROUTING -s 10.66.66.0/24 -o wg-warp "
+                      "-j MASQUERADE", body)
+        self.assertIn("-t nat -A POSTROUTING -s 10.66.66.0/24 -o wg-warp "
+                      "-j MASQUERADE", body)
+        # широкая 172.16/12 — тоже в wg-warp (транзит с любой chimera-подсети)
+        self.assertIn("-C POSTROUTING -s 172.16.0.0/12 -o wg-warp "
+                      "-j MASQUERADE", body)
+        # down снимает зеркально (-D c -o wg-warp)
+        self.assertIn("-D POSTROUTING -s 10.66.66.0/24 -o wg-warp "
+                      "-j MASQUERADE", body)
+        self.assertIn("-D POSTROUTING -s 172.16.0.0/12 -o wg-warp "
+                      "-j MASQUERADE", body)
+        # БЕЗ гейта на существование интерфейса (boot-order-proof)
+        self.assertNotIn("ip link show wg-warp", body)
+
+    def test_nat_helper_warp_transit_v6(self):
+        """fix 18.12, v6-часть: при subnet_v6 NAT66 зеркалится в wg-warp
+        (прод-деградация была именно v6: ::/1+8000::/1 уводили v6-каскад
+        в wg-warp при правилах -o $WAN); без subnet_v6 — v6-зеркала нет."""
+        from chimera.modules.awg_standalone import awgs_build_nat_helper_body
+        body = awgs_build_nat_helper_body("172.16.91.0/24", "awg0",
+                                          subnet_v6="fd66:66:91::/64")
+        self.assertIn("ip6tables -t nat -C POSTROUTING -s fd66:66:91::/64 "
+                      "-o $WAN -j MASQUERADE", body)
+        self.assertIn("ip6tables -t nat -C POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE", body)
+        self.assertIn("ip6tables -t nat -A POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE", body)
+        self.assertIn("ip6tables -t nat -D POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE", body)
+        # v6-зеркало только при subnet_v6
+        body4 = awgs_build_nat_helper_body("10.66.66.0/24", "awg0")
+        self.assertNotIn("ip6tables", body4)
+
     def test_nat_helper_enforces_ip_forward(self):
         """fix 26.10 (cascade-exit «чёрная дыра»): up сам ставит ip_forward=1.
 

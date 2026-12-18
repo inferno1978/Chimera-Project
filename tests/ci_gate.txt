@@ -1,5 +1,18 @@
+# v50: +15 тестов — fix(awg-cascade-transit): транзит awg0→wg-warp при
+# WARP FULL на exit-нодах (инцидент 18.12.2026 «хендшейки ходят — данные
+# нет»: FULL v2 уводит эгресс в wg-warp, транзит каскада был привязан к
+# физическому WAN → FORWARD policy DROP, деградация AWG-групп каскада).
+# warp_remote: probe awg0 (подсети 172.16/12 + fd66::/8, детект не хардкод)
+# + идемпотентный транзит -I FORWARD 1/2 ДО ufw-цепочек ДО FULL (окно
+# чёрной дыры нулевое; провал на каскадной ноде — STOP до FULL) + подсети
+# в PostUp/PostDown персистентности + транзит в рестарт-пруфе;
+# warp_exit_toggle: reenable probe+транзит+проверка с откатом, disable
+# probe ДО остановки + явная зачистка; awg_standalone: awg-nat-rules.sh
+# зеркалит MASQUERADE в wg-warp (boot-order-proof, правила спят до
+# подъёма интерфейса). test_warp_remote 31→41, test_warp_exit_toggle
+# 69→72, test_awg_standalone 40→42.
 # v49: +1 тест — fix(entry_balancer): фолбэк uuid из state.json.
-# Живой E2E на entry-ноде флота (138.124.255.238) вскрыл: collect_raw_state
+# Живой E2E на entry-ноде флота вскрыл: collect_raw_state
 # ищет uuid только в users.json (список / {users:[]}), но на ВСЁМ флоте
 # (8/8 нод) users.json отсутствует — single-user setup, uuid живёт в
 # state.json верхним уровнем. Авто-сбор «этой ноды» возвращал vless.

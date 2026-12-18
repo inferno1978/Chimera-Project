@@ -1893,6 +1893,15 @@ def awgs_build_nat_helper_body(awg_subnet: str,
     каскад-exit получает транзит с любой chimera-подсети (вход снатит
     на свой туннельный IP, но страховка от прямых подсетей/вторых
     входов не мешает и в standalone).
+
+    fix 18.12 (каскад-exit + WARP FULL, инцидент «хендшейки ходят —
+    данные нет»): FULL уводит эгресс ноды в wg-warp, транзит был
+    привязан к $WAN → чёрная дыра при живых хендшейках. up зеркалит
+    MASQUERADE в wg-warp (специфичную по подсети + широкую 172.16/12);
+    правила не требуют существования интерфейса — спят до подъёма
+    wg-warp (boot-order-proof: iptables матчит -o по имени, а не по
+    наличию), down снимает зеркально. FORWARD -i awg0 уже безусловный
+    (не привязан к -o) — его строит тот же build_nat_idempotent_shell.
     """
     fwd_v4 = "sysctl -q -w net.ipv4.ip_forward=1; "
     broad_masq = (
@@ -1901,6 +1910,17 @@ def awgs_build_nat_helper_body(awg_subnet: str,
     )
     broad_del = (
         "iptables -t nat -D POSTROUTING -s 172.16.0.0/12 -o $WAN -j MASQUERADE 2>/dev/null || true"
+    )
+    # WARP-зеркало (инцидент 18.12.2026): транзит каскада при FULL
+    # эгрессе wg-warp; интерфейса может не быть — правила спят до подъёма
+    warp_masq = build_nat_idempotent_shell(awg_subnet, awg_iface, "wg-warp")
+    warp_del = build_nat_cleanup_shell(awg_subnet, awg_iface, "wg-warp")
+    warp_broad_masq = (
+        "iptables -t nat -C POSTROUTING -s 172.16.0.0/12 -o wg-warp -j MASQUERADE 2>/dev/null || "
+        "iptables -t nat -A POSTROUTING -s 172.16.0.0/12 -o wg-warp -j MASQUERADE"
+    )
+    warp_broad_del = (
+        "iptables -t nat -D POSTROUTING -s 172.16.0.0/12 -o wg-warp -j MASQUERADE 2>/dev/null || true"
     )
     body = (
         "#!/bin/bash\n"
@@ -1913,18 +1933,23 @@ def awgs_build_nat_helper_body(awg_subnet: str,
         "WAN=$(ip route show default | awk '{print $5; exit}')\n"
         "if [ -z \"$WAN\" ]; then echo \"awg-nat-rules: WAN interface not found\" >&2; exit 1; fi\n"
         "case \"$CMD\" in\n"
-        "  up)   " + fwd_v4 + build_nat_idempotent_shell(awg_subnet, awg_iface, "$WAN") + "; " + broad_masq + " ;;\n"
-        "  down) " + build_nat_cleanup_shell(awg_subnet, awg_iface, "$WAN") + "; " + broad_del + " ;;\n"
+        "  up)   " + fwd_v4 + build_nat_idempotent_shell(awg_subnet, awg_iface, "$WAN") + "; " + broad_masq + "; " + warp_masq + "; " + warp_broad_masq + " ;;\n"
+        "  down) " + build_nat_cleanup_shell(awg_subnet, awg_iface, "$WAN") + "; " + broad_del + "; " + warp_del + "; " + warp_broad_del + " ;;\n"
         "  *) echo \"usage: $0 up|down\" >&2; exit 1 ;;\n"
         "esac\n"
     )
     if subnet_v6:
         body += (
             "# IPv6 (NAT66) — идемпотентно, тот же up/down\n"
+            "# WARP-зеркало (инцидент 18.12.2026): v6-транзит каскада при FULL\n"
+            "# эгрессе wg-warp (::/1 + 8000::/1 уводят v6 в туннель — старые\n"
+            "# правила -o $WAN перестают матчиться, прод: деградация AWG-групп)\n"
             "case \"$CMD\" in\n"
             "  up)   sysctl -q -w net.ipv6.conf.all.forwarding=1; "
-            + build_nat6_idempotent_shell(subnet_v6, awg_iface, "$WAN") + " ;;\n"
-            "  down) " + build_nat6_cleanup_shell(subnet_v6, awg_iface, "$WAN") + " ;;\n"
+            + build_nat6_idempotent_shell(subnet_v6, awg_iface, "$WAN") + "; "
+            + build_nat6_idempotent_shell(subnet_v6, awg_iface, "wg-warp") + " ;;\n"
+            "  down) " + build_nat6_cleanup_shell(subnet_v6, awg_iface, "$WAN") + "; "
+            + build_nat6_cleanup_shell(subnet_v6, awg_iface, "wg-warp") + " ;;\n"
             "esac\n"
         )
     return body

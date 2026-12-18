@@ -279,6 +279,17 @@ class TestCommandBuilders(unittest.TestCase):
         self.assertIn("ip route del table 1000 default", cmd)
         self.assertIn("rm -f /etc/warp-remote-confirmed", cmd)
         self.assertTrue(cmd.endswith("echo WEX_OFF_OK"))
+        # транзит AWG-каскада (инцидент 18.12.2026): без подсетей — байт-в-байт
+        # как раньше (обратная совместимость), с подсетями — явная зачистка
+        self.assertNotIn("awg0", cmd)
+        cmd_tr = wet.remote_disable_cmd(["172.16.91.0/24"], ["fd66:66:91::/64"])
+        self.assertIn("iptables -D FORWARD -i awg0 -o wg-warp -j ACCEPT", cmd_tr)
+        self.assertIn("ip6tables -D FORWARD -i awg0 -o wg-warp -j ACCEPT", cmd_tr)
+        self.assertIn("iptables -t nat -D POSTROUTING -s 172.16.91.0/24 -o wg-warp", cmd_tr)
+        self.assertIn("ip6tables -t nat -D POSTROUTING -s fd66:66:91::/64 -o wg-warp", cmd_tr)
+        self.assertTrue(cmd_tr.endswith("echo WEX_OFF_OK"))
+        self.assertIn("iptables -D FORWARD -i awg0", wet.remote_hard_off_cmd(
+            ["172.16.91.0/24"], None))
 
     def test_hard_off_removes_conf_keeps_account(self):
         cmd = wet.remote_hard_off_cmd()
@@ -451,6 +462,21 @@ class TestWarpExitState(unittest.TestCase):
         self.assertEqual(wet.warp_exit_load(), {"nodes": {}})
 
 
+    def test_reenable_cmd_awg_transit_in_postup(self):
+        """Reenable с подсетями каскада: postup несёт транзит awg0↔wg-warp
+        (старые конфиги без персистентности тоже получают правила —
+        инцидент 18.12.2026); без подсетей — не касается awg0."""
+        cmd = wet.remote_reenable_cmd(None, "10.0.0.1", "ens3", "5.6.7.8",
+                                      awg_v4nets=["172.16.91.0/24"],
+                                      awg_v6nets=["fd66:66:91::/64"])
+        self.assertIn("iptables -I FORWARD 1 -i awg0 -o wg-warp -j ACCEPT", cmd)
+        self.assertIn("ip6tables -I FORWARD 1 -i awg0 -o wg-warp -j ACCEPT", cmd)
+        self.assertIn("iptables -t nat -A POSTROUTING -s 172.16.91.0/24 -o wg-warp", cmd)
+        self.assertTrue(cmd.endswith("echo WEX_ON_OK"))
+        plain = wet.remote_reenable_cmd(None, "10.0.0.1", "ens3", "5.6.7.8")
+        self.assertNotIn("awg0", plain)
+
+
 # =============================================================================
 #  3. ИНТЕГРАЦИЯ: SSH-действия с фейковым _core (паттерн test_warp_remote)
 # =============================================================================
@@ -585,6 +611,65 @@ class TestRemoteActions(unittest.TestCase):
         # откатная disable-команда реально ушла на ноду
         self.assertTrue(any("systemctl stop wg-quick@wg-warp" in c
                             for c in resp.calls))
+
+    def test_remote_reenable_cascade_transit_applied_and_verified(self):
+        """Каскад-exit (инцидент 18.12.2026): probe подсетей awg0 ДО пуска →
+        postup с транзитом awg0↔wg-warp → транзит проверен после пуска
+        (AWGC_TR_OK) → успех (egress за CF)."""
+        resp = _FakeResponses([
+            ("WEX_CONF", [_STATUS_OFF_STOPPED, _STATUS_ON, _STATUS_ON], 0),
+            ("ip route show default",
+             "default via 198.51.100.1 dev eth0\n", 0),
+            ("SSH_CONNECTION", "203.0.113.5 51234 93.184.216.34 22\n", 0),
+            ("ip link show awg0",
+             "AWGC_V4=172.16.91.0/24\nAWGC_V6=fd66:66:91::/64\n", 0),
+            ("WEX_ON_OK", "WEX_ON_OK\n", 0),
+            ("echo AWGC_TR_OK", "AWGC_TR_OK\n", 0),
+            ("cdn-cgi/trace", "warp=on ip=104.28.5.9\n", 0),
+        ])
+        _install_fake_core(resp)
+        ok = wet.action_remote_reenable(_NODE_HOST)
+        self.assertTrue(ok)
+        # probe выполнен, postup ушёл с транзитом каскада
+        self.assertTrue(any("ip link show awg0" in c for c in resp.calls))
+        on_calls = [c for c in resp.calls if "WEX_ON_OK" in c]
+        self.assertTrue(on_calls)
+        self.assertIn("iptables -I FORWARD 1 -i awg0 -o wg-warp -j ACCEPT",
+                      on_calls[0])
+        self.assertIn("ip6tables -t nat -A POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE", on_calls[0])
+        # транзит проверен после пуска (до trace-вердикта)
+        self.assertTrue(any("echo AWGC_TR_OK" in c for c in resp.calls))
+
+    def test_remote_reenable_cascade_transit_fail_rolls_back(self):
+        """Каскад-exit, транзит не встал после пуска (AWGC_TR_NO) →
+        откат в выключенное (FULL без транзита = чёрная дыра каскада,
+        инцидент 18.12.2026) + disable-команда с зачисткой транзита
+        (probe в disable тоже видит подсети)."""
+        resp = _FakeResponses([
+            ("WEX_CONF", [_STATUS_OFF_STOPPED, _STATUS_ON,
+                          _STATUS_OFF_STOPPED, _STATUS_OFF_STOPPED], 0),
+            ("ip route show default",
+             "default via 198.51.100.1 dev eth0\n", 0),
+            ("SSH_CONNECTION", "203.0.113.5 51234 93.184.216.34 22\n", 0),
+            ("ip link show awg0",
+             "AWGC_V4=172.16.91.0/24\nAWGC_V6=fd66:66:91::/64\n", 0),
+            ("WEX_ON_OK", "WEX_ON_OK\n", 0),
+            ("echo AWGC_TR_OK", "AWGC_TR_NO\n", 0),
+            ("WEX_OFF_OK", "WEX_OFF_OK\n", 0),
+        ])
+        _install_fake_core(resp)
+        ok = wet.action_remote_reenable(_NODE_HOST)
+        self.assertFalse(ok)
+        # откат выполнен и унёс зачистку транзита (probe в disable сработал)
+        off_calls = [c for c in resp.calls if "WEX_OFF_OK" in c]
+        self.assertTrue(off_calls)
+        self.assertIn("iptables -D FORWARD -i awg0 -o wg-warp -j ACCEPT",
+                      off_calls[0])
+        # итоговый статус — выключено (rollback успешен; broken-запись
+        # перезаписана финальным stopped от disable)
+        rec = wet.warp_exit_load()["nodes"][_NODE_HOST]
+        self.assertEqual(rec["last_status"], "stopped")
 
     def test_remote_reenable_no_conf(self):
         # конфига нет → быстрый пуск невозможен (нужна установка)

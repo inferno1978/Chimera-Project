@@ -330,7 +330,7 @@ def warp_routes_count(route_lines: list) -> int:
     return sum(1 for l in route_lines if "wg-warp" in l)
 
 
-def remote_disable_cmd() -> str:
+def remote_disable_cmd(awg_v4nets=None, awg_v6nets=None) -> str:
     """Мягкое выключение WARP на ноде (конфиг и аккаунт wgcf СОХРАНЯЮТСЯ —
     повторное включение мгновенно, без регистрации и 429).
 
@@ -340,11 +340,19 @@ def remote_disable_cmd() -> str:
     v4+v6 (конфиги БЕЗ персистентных хуков — wg-quick с Table=off
     маршрутов не знает) → снятие watchdog-таймера установки → маркер
     успеха. Каждая команда глушится от ошибок: цель — выключить, а не
-    упасть на «маршрута нет»."""
+    упасть на «маршрута нет».
+
+    Транзит AWG-каскада (awg_v4nets/awg_v6nets, инцидент 18.12.2026):
+    правила awg0↔wg-warp мертвы без интерфейса — PostDown чистит только
+    ЗАПИСАННЫЕ хуки, явная зачистка страхует старые конфиги; подсети
+    снимаются probe ДО остановки (после stop подсети awg0 недоступны)."""
+    tr = "; ".join(_warp_remote_module().awg_cascade_transit_cleanup_segments(
+        awg_v4nets, awg_v6nets))
     return (
         "systemctl stop wg-quick@wg-warp 2>/dev/null; "
         "systemctl disable wg-quick@wg-warp 2>/dev/null; "
-        "rm -f /etc/warp-remote-confirmed; "
+        + ((tr + "; ") if tr else "")
+        + "rm -f /etc/warp-remote-confirmed; "
         "ip route del 0.0.0.0/1 dev wg-warp 2>/dev/null; "
         "ip route del 128.0.0.0/1 dev wg-warp 2>/dev/null; "
         "ip -6 route del ::/1 dev wg-warp 2>/dev/null; "
@@ -359,17 +367,19 @@ def remote_disable_cmd() -> str:
     )
 
 
-def remote_hard_off_cmd() -> str:
+def remote_hard_off_cmd(awg_v4nets=None, awg_v6nets=None) -> str:
     """Полное отключение на ноде: мягкое выключение + удаление конфига
     wg-warp.conf. Аккаунт /etc/wireguard/wgcf-account.toml СОЗНАТЕЛЬНО
     сохраняется (Cloudflare лимитирует регистрации с IP — 429; повторная
     установка с готовым account.toml идёт без регистрации, как
     warp.uninstall_warp() локально)."""
-    return remote_disable_cmd() + f"; rm -f {WG_CONF_REMOTE}; echo WEX_HARD_OK"
+    return (remote_disable_cmd(awg_v4nets, awg_v6nets)
+            + f"; rm -f {WG_CONF_REMOTE}; echo WEX_HARD_OK")
 
 
 def remote_reenable_cmd(endpoint_ips=None, gw=None, iface: str = "",
-                        node_ip: str = "", v6: str = "", v6gw: str = "") -> str:
+                        node_ip: str = "", v6: str = "", v6gw: str = "",
+                        awg_v4nets=None, awg_v6nets=None) -> str:
     """Повторное включение остановленной ноды (конфиг существует).
 
     systemctl enable --now поднимет туннель; записанная при установке
@@ -380,9 +390,13 @@ def remote_reenable_cmd(endpoint_ips=None, gw=None, iface: str = "",
     применение с записанной персистентностью безопасно. FULL v2
     (17.12.2026): host-маршруты — только эндпоинты CF; защита
     входящих — генерический from-rule; при v6 на ноде — v6-сегменты
-    (иначе v6 утекал бы через провайдера)."""
+    (иначе v6 утекал бы через провайдера). AWG-каскад транзит
+    (awg_v4nets/awg_v6nets, инцидент 18.12.2026): старые конфиги без
+    персистентности тоже получают правила awg0↔wg-warp — транзит
+    каскада не должен зависеть от возраста конфига."""
     postup = _warp_remote_module().postup_cmd(
-        endpoint_ips, gw, iface, node_ip, v6=v6, v6gw=v6gw)
+        endpoint_ips, gw, iface, node_ip, v6=v6, v6gw=v6gw,
+        awg_v4nets=awg_v4nets, awg_v6nets=awg_v6nets)
     return (
         "systemctl enable wg-quick@wg-warp >/dev/null 2>&1; "
         "systemctl start wg-quick@wg-warp; "
@@ -691,8 +705,19 @@ def action_remote_disable(host: str, auth_method: str = "key",
     """Выключение WARP на ноде: soft (stop+disable+зачистка маршрутов,
     конфиг сохранён — повторный пуск мгновенный) или hard (+удаление
     конфига; аккаунт wgcf сохранён — анти-429). Верификация после: SSH
-    жив и FULL-маршрутов нет — связь ноды важнее фичи."""
-    cmd = remote_hard_off_cmd() if hard else remote_disable_cmd()
+    жив и FULL-маршрутов нет — связь ноды важнее фичи. ДО остановки —
+    probe AWG-каскада (инцидент 18.12.2026): подсети awg0 нужны для
+    явной зачистки транзита awg0↔wg-warp (после stop они недоступны);
+    probe недоступен → транзит не чистим (правила к мёртвому wg-warp
+    безвредны, почистятся следующим циклом вкл/выкл)."""
+    wr = _warp_remote_module()
+    r = _ssh_run(host, wr.awg_cascade_probe_cmd(),
+                 auth_method, ssh_password, ssh_port, timeout=30)
+    cv4, cv6 = wr.parse_awg_cascade_probe(r.stdout or "")
+    _cv4 = [cv4] if cv4 else None
+    _cv6 = [cv6] if cv6 else None
+    cmd = (remote_hard_off_cmd(_cv4, _cv6) if hard
+           else remote_disable_cmd(_cv4, _cv6))
     r = _ssh_run(host, cmd, auth_method, ssh_password, ssh_port, timeout=90)
     marker = "WEX_HARD_OK" if hard else "WEX_OFF_OK"
     if marker not in (r.stdout or ""):
@@ -749,8 +774,17 @@ def action_remote_reenable(host: str, auth_method: str = "key",
     # from-rule (наш IP/Entry НЕ хост-маршрутизируем: весь трафик ноды,
     # включая mtr до любых целей, идёт за CF — просьба владельца). При
     # глобальном v6 на ноде — v6-сегменты (иначе утечка через провайдера).
+    # AWG-каскад (инцидент 18.12.2026): probe подсетей awg0 → транзит
+    # awg0↔wg-warp в postup — старые конфиги без персистентности тоже.
+    wr = _warp_remote_module()
+    r = _ssh_run(host, wr.awg_cascade_probe_cmd(),
+                 auth_method, ssh_password, ssh_port, timeout=30)
+    cv4, cv6 = wr.parse_awg_cascade_probe(r.stdout or "")
+    _cv4 = [cv4] if cv4 else None
+    _cv6 = [cv6] if cv6 else None
     r = _ssh_run(host, remote_reenable_cmd(None, gw, iface, node_ip,
-                                           v6=node_v6, v6gw=node_v6gw),
+                                           v6=node_v6, v6gw=node_v6gw,
+                                           awg_v4nets=_cv4, awg_v6nets=_cv6),
                  auth_method, ssh_password, ssh_port, timeout=90)
     if "WEX_ON_OK" not in (r.stdout or ""):
         _warn(f"{host}: команда включения не подтверждена — "
@@ -769,6 +803,19 @@ def action_remote_reenable(host: str, auth_method: str = "key",
               f"(диагностика: WARP-менеджер на ноде)")
         action_remote_disable(host, auth_method, ssh_password, ssh_port)
         return False
+    if cv4 or cv6:
+        # Транзит каскада обязан стоять при FULL (иначе чёрная дыра —
+        # инцидент 18.12.2026): проверяем и при провале откатываем
+        # (каскад важнее фичи)
+        r = _ssh_run(host, wr.awg_cascade_transit_check_cmd(_cv4, _cv6),
+                     auth_method, ssh_password, ssh_port, timeout=30)
+        if "AWGC_TR_OK" not in (r.stdout or ""):
+            _warn(f"{host}: транзит awg0→wg-warp не подтверждён после "
+                  f"пуска — откат в выключенное (каскад важнее фичи)")
+            record_node_status(host, VERDICT_BROKEN,
+                               detail="транзит каскада не встал")
+            action_remote_disable(host, auth_method, ssh_password, ssh_port)
+            return False
     # trace: egress реально за Cloudflare?
     r = _ssh_run(host, trace_warp_cmd(), auth_method, ssh_password,
                  ssh_port, timeout=45)
@@ -1941,6 +1988,14 @@ def _cli_selftest() -> None:
     assert remote_disable_cmd().endswith("echo WEX_OFF_OK")
     assert "systemctl disable wg-quick@wg-warp" in remote_disable_cmd()
     assert "0.0.0.0/1 dev wg-warp" in remote_disable_cmd()
+    # транзит AWG-каскада (инцидент 18.12.2026): без подсетей команды
+    # байт-в-байт как раньше (старые вызовы/тесты), с подсетями — зачистка
+    assert "awg0" not in remote_disable_cmd()
+    _dis = remote_disable_cmd(["172.16.91.0/24"], ["fd66:66:91::/64"])
+    assert "-D FORWARD -i awg0 -o wg-warp -j ACCEPT" in _dis
+    assert "iptables -t nat -D POSTROUTING -s 172.16.91.0/24 -o wg-warp" in _dis
+    assert "ip6tables -t nat -D POSTROUTING -s fd66:66:91::/64 -o wg-warp" in _dis
+    assert "-D FORWARD" in remote_hard_off_cmd(["172.16.91.0/24"], None)
     assert remote_hard_off_cmd().endswith("echo WEX_HARD_OK")
     assert "rm -f /etc/wireguard/wg-warp.conf" in remote_hard_off_cmd()
     assert "wgcf-account.toml" not in remote_hard_off_cmd()  # аккаунт жив

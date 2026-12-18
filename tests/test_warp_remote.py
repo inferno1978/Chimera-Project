@@ -333,6 +333,139 @@ class TestWarpRemotePureFunctions(unittest.TestCase):
         self.assertIn("echo SWEEP_EXHAUSTED ; exit 1", cmd)
         self.assertIn("echo SWEEP_NO_PEER ; exit 1", cmd)
 
+    # ── AWG-каскад транзит (инцидент 18.12.2026) ────────────────────────────
+
+    def test_awg_cascade_probe_cmd_shape(self):
+        """Probe: детект awg0 + подсети 172.16/fd66, маркеры AWGC_*,
+        дефолт «-» для пустого семейства, awk без regex-конфликтов."""
+        cmd = self.wr.awg_cascade_probe_cmd()
+        self.assertIn("ip link show awg0", cmd)
+        self.assertIn("AWGC_NONE", cmd)
+        self.assertIn("ip -4 route show dev awg0", cmd)
+        self.assertIn("ip -6 route show dev awg0", cmd)
+        # chimera-диапазоны: v4 172.16/12 (awg_standalone), v6 ULA fd66:/8
+        self.assertIn("172[.]16[.]", cmd)
+        self.assertIn("fd66:", cmd)
+        self.assertIn('echo "AWGC_V4=${V4:--}"', cmd)
+        self.assertIn('echo "AWGC_V6=${V6:--}"', cmd)
+
+    def test_parse_awg_cascade_probe(self):
+        """Парсер: полный ответ / NONE / v4-only / v6-only / мусор /
+        чужое семейство игнорируется / host-биты нормализуются."""
+        p = self.wr.parse_awg_cascade_probe
+        self.assertEqual(p("AWGC_V4=172.16.91.0/24\nAWGC_V6=fd66:66:91::/64\n"),
+                         ("172.16.91.0/24", "fd66:66:91::/64"))
+        self.assertEqual(p("AWGC_NONE"), ("", ""))
+        self.assertEqual(p(""), ("", ""))
+        self.assertEqual(p("AWGC_V4=172.16.91.0/24\nAWGC_V6=-\n"),
+                         ("172.16.91.0/24", ""))
+        self.assertEqual(p("AWGC_V4=-\nAWGC_V6=fd66:66:91::/64\n"),
+                         ("", "fd66:66:91::/64"))
+        # мусор и чужое семейство не проходят
+        self.assertEqual(p("AWGC_V4=not-a-subnet\n"), ("", ""))
+        self.assertEqual(p("AWGC_V4=fd66:66:91::/64\n"), ("", ""))
+        self.assertEqual(p("AWGC_V6=172.16.91.0/24\n"), ("", ""))
+        # host-биты нормализуются (strict=False)
+        self.assertEqual(p("AWGC_V4=172.16.91.5/24\n")[0], "172.16.91.0/24")
+        self.assertEqual(p("garbage line\nWEX_CONF=1\n"), ("", ""))
+
+    def test_awg_cascade_transit_segments(self):
+        """Транзит: идемпотентные -C||-I/-A правила, вставка -I FORWARD 1/2
+        (до ufw-цепочек), MASQUERADE по подсети, v6 через ip6tables,
+        дисциплина «|| true» на каждом сегменте (wg-quick под set -e)."""
+        segs = self.wr.awg_cascade_transit_segments(["172.16.91.0/24"],
+                                                    ["fd66:66:91::/64"])
+        # 2 FORWARD + 1 MASQ на семейство
+        self.assertEqual(len(segs), 6)
+        self.assertTrue(all(s.strip().endswith("|| true") for s in segs),
+                        segs)
+        self.assertIn("iptables -C FORWARD -i awg0 -o wg-warp -j ACCEPT "
+                      "2>/dev/null || iptables -I FORWARD 1 -i awg0 "
+                      "-o wg-warp -j ACCEPT || true", segs)
+        self.assertIn("ip6tables -C FORWARD -i awg0 -o wg-warp -j ACCEPT "
+                      "2>/dev/null || ip6tables -I FORWARD 1 -i awg0 "
+                      "-o wg-warp -j ACCEPT || true", segs)
+        # обратный established-трафик (позиция 2)
+        self.assertTrue(any("-I FORWARD 2 -i wg-warp -o awg0 -m conntrack "
+                            "--ctstate RELATED,ESTABLISHED -j ACCEPT" in s
+                            and s.startswith("ip6tables") for s in segs),
+                        segs)
+        self.assertIn("iptables -t nat -C POSTROUTING -s 172.16.91.0/24 "
+                      "-o wg-warp -j MASQUERADE 2>/dev/null || iptables "
+                      "-t nat -A POSTROUTING -s 172.16.91.0/24 -o wg-warp "
+                      "-j MASQUERADE || true", segs)
+        self.assertIn("ip6tables -t nat -C POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE 2>/dev/null || ip6tables "
+                      "-t nat -A POSTROUTING -s fd66:66:91::/64 -o wg-warp "
+                      "-j MASQUERADE || true", segs)
+        # без подсетей — пусто (не каскадная нода ничего не получает)
+        self.assertEqual(self.wr.awg_cascade_transit_segments(), [])
+        self.assertEqual(self.wr.awg_cascade_transit_segments([], []), [])
+        # одно семейство — только оно
+        only4 = self.wr.awg_cascade_transit_segments(["172.16.91.0/24"], [])
+        self.assertEqual(len(only4), 3)
+        self.assertTrue(all("ip6tables" not in s for s in only4))
+
+    def test_awg_cascade_transit_cleanup_segments(self):
+        """Зачистка: -D по каждому правилу, «|| true» на всём (PostDown
+        исполняется после удаления интерфейса — DE-инцидент)."""
+        cln = self.wr.awg_cascade_transit_cleanup_segments(
+            ["172.16.91.0/24"], ["fd66:66:91::/64"])
+        self.assertEqual(len(cln), 6)
+        self.assertTrue(all(s.strip().endswith("|| true") for s in cln), cln)
+        self.assertIn("iptables -D FORWARD -i awg0 -o wg-warp -j ACCEPT "
+                      "2>/dev/null || true", cln)
+        self.assertIn("ip6tables -D FORWARD -i awg0 -o wg-warp -j ACCEPT "
+                      "2>/dev/null || true", cln)
+        self.assertIn("iptables -t nat -D POSTROUTING -s 172.16.91.0/24 "
+                      "-o wg-warp -j MASQUERADE 2>/dev/null || true", cln)
+        self.assertEqual(self.wr.awg_cascade_transit_cleanup_segments(), [])
+
+    def test_awg_cascade_transit_check_cmd(self):
+        """Чек: -C по семействам с подсетями + маркеры AWGC_TR_OK/NO;
+        без подсетей — безусловный OK (не каскадная нода)."""
+        both = self.wr.awg_cascade_transit_check_cmd(["172.16.91.0/24"],
+                                                     ["fd66:66:91::/64"])
+        self.assertIn("iptables -C FORWARD -i awg0 -o wg-warp -j ACCEPT",
+                      both)
+        self.assertIn("ip6tables -C FORWARD -i awg0 -o wg-warp -j ACCEPT",
+                      both)
+        self.assertIn("&& echo AWGC_TR_OK || echo AWGC_TR_NO", both)
+        self.assertEqual(self.wr.awg_cascade_transit_check_cmd(),
+                         "echo AWGC_TR_OK")
+
+    def test_postup_cmd_awg_transit_before_splits(self):
+        """PostUp с подсетями каскада: транзит ДО split-дефолтов (окно
+        нулевое — до сплитов каскад ходит старыми WAN-правилами), каждый
+        сегмент «|| true» (проверка всего PostUp, не только новых)."""
+        pu = self.wr.postup_cmd(["162.159.192.1"], "10.0.0.1", "ens3",
+                                "5.6.7.8", awg_v4nets=["172.16.91.0/24"],
+                                awg_v6nets=["fd66:66:91::/64"])
+        self.assertLess(pu.index("-I FORWARD 1 -i awg0 -o wg-warp"),
+                        pu.index("ip route add 0.0.0.0/1 dev wg-warp"))
+        self.assertLess(pu.index("ip rule add pref 30000"),
+                        pu.index("-I FORWARD 1 -i awg0 -o wg-warp"))
+        for seg in pu.split(";"):
+            self.assertTrue(seg.strip() == "true"
+                            or seg.strip().endswith("|| true"), seg)
+        # без подсетей PostUp не касается awg0 (обычная нода)
+        pu_plain = self.wr.postup_cmd(["162.159.192.1"], "10.0.0.1", "ens3",
+                                      "5.6.7.8")
+        self.assertNotIn("awg0", pu_plain)
+
+    def test_postdown_cmd_awg_cleanup(self):
+        """PostDown с подсетями: зачистка транзита, «|| true» на всём."""
+        pd = self.wr.postdown_cmd("5.6.7.8", awg_v4nets=["172.16.91.0/24"],
+                                  awg_v6nets=["fd66:66:91::/64"])
+        self.assertIn("iptables -D FORWARD -i awg0 -o wg-warp -j ACCEPT",
+                      pd)
+        self.assertIn("ip6tables -t nat -D POSTROUTING -s fd66:66:91::/64 "
+                      "-o wg-warp -j MASQUERADE", pd)
+        for seg in pd.split(";"):
+            self.assertTrue(seg.strip() == "true"
+                            or seg.strip().endswith("|| true"), seg)
+        self.assertNotIn("awg0", self.wr.postdown_cmd("5.6.7.8"))
+
 
 class TestWarpRemoteInstallIntegration(unittest.TestCase):
     """warp_remote_install с фейковым SSH-каналом (через подмену _core._run)."""
@@ -772,6 +905,80 @@ class TestWarpRemoteInstallIntegration(unittest.TestCase):
         # но from-rule ноды — есть (генерическая защита входящих)
         self.assertTrue(any("ip rule add pref 30000 from 93.184.216.34 "
                             "lookup 1000" in c for c in resp.calls), resp.calls)
+
+    def _cascade_rules(self, transit_ok=True):
+        """База + каскадный exit: probe видит awg0 с подсетями, транзит
+        применяется и подтверждается (AWGC_TR_OK) — до и после рестарта."""
+        rules = self._base_rules()
+        rules.append(("ip link show awg0",
+                      "AWGC_V4=172.16.91.0/24\nAWGC_V6=fd66:66:91::/64\n", 0))
+        rules.append(("echo AWGC_TR_OK",
+                      ("AWGC_TR_OK\n" if transit_ok else "AWGC_TR_NO\n"), 0))
+        return rules
+
+    def test_awg_cascade_exit_transit_applied_persisted_restartproof(self):
+        """Каскад-exit (инцидент 18.12.2026): probe → транзит awg0→wg-warp
+        ДО FULL (порядок в потоке команд) → подсети в персистентности
+        (PostUp c -I FORWARD 1 / PostDown c -D) → транзит в рестарт-пруфе
+        (AWGC_TR_OK после systemctl restart)."""
+        resp = _FakeResponses(self._cascade_rules())
+        wr = self._load(resp)
+        with patch.object(wr.time, "sleep", lambda *_: None):
+            ok = wr.warp_remote_install(_NODE_HOST, quiet=True)
+        self.assertTrue(ok)
+        calls = resp.calls
+        # probe выполнен, транзит применён ДО FULL-сплитов
+        self.assertGreaterEqual(self._first_idx(resp, "ip link show awg0"), 0)
+        tr_idx = self._first_idx(resp, "iptables -I FORWARD 1 -i awg0")
+        full_idx = self._first_idx(resp, "ip route add 0.0.0.0/1")
+        self.assertGreaterEqual(tr_idx, 0)
+        self.assertLess(tr_idx, full_idx,
+                        "транзит обязан вставать ДО FULL (окно чёрной дыры)")
+        # подсети каскада в живом apply и в персистентности
+        self.assertTrue(any("-s 172.16.91.0/24 -o wg-warp -j MASQUERADE" in c
+                            for c in calls), calls)
+        persist_calls = [c for c in calls if "PERSIST_OK" in c]
+        self.assertTrue(persist_calls)
+        self.assertIn("-I FORWARD 1 -i awg0 -o wg-warp", persist_calls[0])
+        self.assertIn("-s fd66:66:91::/64 -o wg-warp -j MASQUERADE",
+                      persist_calls[0])
+        # PostDown в персистентности чистит транзит
+        self.assertIn("-D FORWARD -i awg0 -o wg-warp -j ACCEPT",
+                      persist_calls[0])
+        # рестарт-пруф проверил транзит ПОСЛЕ рестарта
+        restart_idx = self._first_idx(resp, "systemctl restart wg-quick@wg-warp")
+        tr_check_after = [i for i, c in enumerate(calls)
+                          if "echo AWGC_TR_OK" in c and i > restart_idx]
+        self.assertTrue(tr_check_after,
+                        "транзит обязан перепроверяться после рестарта")
+
+    def test_awg_cascade_transit_fail_aborts_before_full(self):
+        """Каскад-exit, транзит не подтверждён (AWGC_TR_NO) → STOP ДО FULL:
+        ни сплитов, ни персистентности — каскад не тронут (FULL ослепил бы
+        его), связь ноды цела."""
+        resp = _FakeResponses(self._cascade_rules(transit_ok=False))
+        wr = self._load(resp)
+        with patch.object(wr.time, "sleep", lambda *_: None):
+            ok = wr.warp_remote_install(_NODE_HOST, quiet=True)
+        self.assertFalse(ok)
+        calls = resp.calls
+        self.assertFalse(any("ip route add 0.0.0.0/1" in c for c in calls),
+                         calls)
+        self.assertFalse(any("PERSIST_OK" in c for c in calls), calls)
+        self.assertFalse(any("systemctl restart" in c for c in calls), calls)
+
+    def test_plain_node_probe_none_no_transit(self):
+        """Обычная нода (probe → AWGC_NONE): транзит не применяется,
+        установка идёт классическим путём (регресс-гард безкаскадного пути)."""
+        resp = _FakeResponses(self._base_rules())
+        wr = self._load(resp)
+        with patch.object(wr.time, "sleep", lambda *_: None):
+            ok = wr.warp_remote_install(_NODE_HOST, quiet=True)
+        self.assertTrue(ok)
+        self.assertFalse(any("iptables -I FORWARD 1 -i awg0" in c
+                             for c in resp.calls), resp.calls)
+        # probe всё же выполнен (детект обязателен на каждом install)
+        self.assertGreaterEqual(self._first_idx(resp, "ip link show awg0"), 0)
 
 
 if __name__ == "__main__":

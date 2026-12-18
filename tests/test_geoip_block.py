@@ -62,7 +62,7 @@ _CATCHALL_RULE = {"type": "field", "network": "tcp,udp", "outboundTag": "direct"
 _CUSTOM_RULE = {"type": "field", "domain": ["geosite:category-ads-all"],
                 "outboundTag": "block", "comment": "custom:block-ads"}
 # Правило модуля РФ-подсетей (маркер ru_subnets_ripe)
-_RIPE_RULE = {"type": "field", "ip": ["85.140.0.0/16"], "outboundTag": "direct",
+_RIPE_RULE = {"type": "field", "ip": ["203.0.113.0/24"], "outboundTag": "direct",
               "comment": "ru_subnets_ripe"}
 
 _ALLOW_RULE = {"type": "field", "source": ["geoip:ru"], "outboundTag": "direct",
