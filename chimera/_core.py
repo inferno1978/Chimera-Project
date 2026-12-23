@@ -8658,6 +8658,7 @@ def _menu_network() -> None:
         _box_item("A", f"🛡️ AdGuard Home  {DIM}(DNS :53 + фильтры + DoH/DoT — поверх DNSCrypt){NC}")
         _box_item("4", f"☁️  Cloudflare WARP  {DIM}(управление туннелем){NC}")
         _box_item("W", f"☁️  Exit за Cloudflare WARP  {DIM}(тумблер фичи: вкл/выкл, статус){NC}")
+        _box_item("G", f"🛡️  Exit-WARP Guard  {DIM}(автопилот: чёрная дыра → direct, туннель ожил → FULL){NC}")
         _box_item("5", f"🔄 Сменить домен / порт  {DIM}(без переустановки){NC}")
         _box_item("6", f"🌍 Стратегия исходящих  {DIM}(domainStrategy; авто — V){NC}")
         _box_item("V", f"🔄 V6-adaptive: авто по живому IPv6  {DIM}(UseIPv4 ⇄ UseIPv6v4){NC}")
@@ -8713,6 +8714,19 @@ def _menu_network() -> None:
                 do_manage_warp_exit()
             except ImportError as e:
                 warn(f"Модуль warp_exit_toggle не найден: {e}")
+                time.sleep(2)
+        elif ch.lower() == "g":
+            # Exit-WARP Guard — автопилот туннеля (23.12.2026, инцидент
+            # 2.26.х: чёрная дыра 2ч14м при мёртвом хендшейке под FULL).
+            # Сторож на exit-нодах: смерть туннеля → мгновенный direct-
+            # fallback (транзит AWG-каскада → WAN), оживание → FULL назад
+            # с commit-confirm. Паттерн v6_adaptive/warp_exit_toggle:
+            # UI в модуле, монолит только диспетчеризует.
+            try:
+                from chimera.modules.warp_exit_guard import do_manage_warp_guard
+                do_manage_warp_guard()
+            except ImportError as e:
+                warn(f"Модуль warp_exit_guard не найден: {e}")
                 time.sleep(2)
         elif ch.lower() == "eb":
             # Балансир входов (18.12.2026): реестр входов (эта нода / SSH-сбор /

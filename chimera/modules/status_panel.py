@@ -192,6 +192,21 @@ def _exit_warp_payload() -> Optional[dict]:
         pass
     return None
 
+def _warp_guard_payload() -> Optional[dict]:
+    """Строка «Guard: Armed · N мин назад» — автопилот туннеля Exit за
+    WARP (Настройки сети → G, модуль warp_exit_guard, 23.12.2026).
+    Читает ТОЛЬКО конфиг-файл guard (без subprocess — кэш панели не
+    должен блокироваться). None — guard не установлен: строка не
+    рисуется (старые установки/ноды без guard)."""
+    try:
+        from chimera.modules.warp_exit_guard import header_payload as _wgh
+        p = _wgh()
+        if p and p.get("text"):
+            return p
+    except Exception:
+        pass
+    return None
+
 def _network_checks(state: dict) -> list[tuple[str, bool]]:
     checks: list[tuple[str, Callable[[], bool]]] = [
         ("WARP",     lambda: _check_warp()),
@@ -370,6 +385,8 @@ def _build_snapshot() -> dict:
         # Exit за Cloudflare WARP — строка-статус фичи (может отсутствовать
         # на старых установках без модуля — тогда не рисуем)
         "exit_warp":  _exit_warp_payload(),
+        # Exit-WARP Guard — автопилот туннеля (может отсутствовать — не рисуем)
+        "warp_guard": _warp_guard_payload(),
     }
 
 def _load_cache() -> Optional[dict]:
@@ -425,6 +442,11 @@ def render() -> None:
     _ew = snap.get("exit_warp")
     if isinstance(_ew, dict) and _ew.get("text"):
         _box_row(f"  {DIM}Exit за CF WARP:{NC}   {_ew.get('color', '')}{_ew['text']}{NC}")
+    # Exit-WARP Guard — автопилот туннеля (Сеть → G). Отдельная строка:
+    # это сторож, а не фича/сервис. Не установлен → не рисуем.
+    _wg = snap.get("warp_guard")
+    if isinstance(_wg, dict) and _wg.get("text"):
+        _box_row(f"  {DIM}Guard:{NC}              {_wg.get('color', '')}{_wg['text']}{NC}")
     _box_row(f"  {DIM}Безопасность:{NC}      {snap['security_active']}/{snap['security_total']} активны")
     _box_row(f"  {DIM}Пользователи:{NC}      {snap['users_active']} из {snap['users_total']}")
     _box_row(f"  {DIM}Load Avg:{NC}          {m['load']}")

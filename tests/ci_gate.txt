@@ -1,3 +1,33 @@
+# v52: +51 тест — feat(warp-exit-guard): Exit-WARP Guard — автопилот
+# туннеля «Exit за Cloudflare WARP» на Exit-нодах (Настройки сети → G,
+# 23.12.2026). Инцидент-мотиватор: нода 2.26.х — ребут → wg-quick
+# поднялся (enabled), PostUp поставил split-default, handshake до CF не
+# состоялся (бут-гонка DNS / хостинг резал UDP) → 2ч14м «чёрной дыры»
+# (входящие живы через from-rule 30000, исходящие гибнут в туннеле),
+# dial-ошибки xray 10-17к/час; снято вручную. НОВЫЙ модуль
+# warp_exit_guard.py: cron-цикл (flock, разнос минут с :00) собирает
+# факты WGF_* одной командой (конфиг/сервис транспорт-aware/FULL
+# v4+v6/хендшейк/awg0/rule-30000), решатель decide_cycle (чистая
+# функция): armed (FULL+живой) → покой; чёрная дыра (FULL+мёртвый ×
+# fail_threshold, cooldown анти-флаппер) → fallback: снятие сплитов
+# v4+v6 + транзит AWG-каскада wg-warp→WAN ДО снятия (окно чёрной дыры
+# каскада = 0; таблица 1000/rule 30000 НЕ трогаем — защита SSH жива) +
+# верификация с эскалацией systemctl stop («связь дороже фичи»);
+# degraded → ждём хендшейка × recover_threshold → restore: идемпотентные
+# postup-сегменты FULL v2 warp_remote + commit-confirm trace warp=on
+# (провал → мгновенный повторный fallback); stop/stop_disable-режимы —
+# scout-проба wg-guard-probe (конфиг в /etc/wireguard — AppArmor-профиль
+# wg, Table=off, без PostUp/PostDown); resync при внешнем FULL; ремайндеры
+# TG. Персист /var/lib/xray-installer/warp-guard.json (config+runtime,
+# sanitize с клампами); dry-run; кастомизация в TUI (пороги/интервал/
+# действия/верификация/транзит/уведомления/журнал). Интеграции: Сеть → G
+# (_core диспетчеризация, паттерн v6_adaptive), status_panel строка
+# «Guard: …», шапка W (warp_exit_toggle, guarded lazy import).
+# test_warp_exit_guard: решатель (матрица состояний/гистерезис/cooldown/
+# scout/ремайндер), санитайзеры, парсеры WGF/WGS/WGP/WGR/WGN,
+# команды-строители (fallback/transit-WAN/scout/restore-node_ip),
+# персист, цикл с мок-_run (fallback/restore/verify-fail/эскалация/
+# dry-run/disabled), install/uninstall/header_payload, интеграции.
 # v51: +9 ассертов формата — fix(xray-flat-26.12.22): релиз Xray-core
 # v26.12.22 УДАЛИЛ vnext/servers-обёртки outbound-ов (vless/vmess
 # settings.vnext, trojan/ss/socks/http settings.servers мигрированы в flat
@@ -1009,6 +1039,7 @@ tests.test_warp
 tests.test_warp_awg
 tests.test_warp_curated_lists
 tests.test_warp_endpoint_health
+tests.test_warp_exit_guard
 tests.test_warp_exit_memory
 tests.test_warp_exit_toggle
 tests.test_warp_flow_prompts

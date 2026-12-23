@@ -1760,6 +1760,17 @@ def _render_header_block(role: str, st: Optional[dict], nodes: list,
             hs_str = (f"{GREEN}{hs} сек назад{NC}" if hs <= HS_FRESH_SEC
                       else f"{RED}> {HS_FRESH_SEC} сек — мёртв!{NC}")
             _box_row(f"  {DIM}Хендшейк:{NC}          {hs_str}")
+        # Guard-строка (23.12.2026): автопилот этого туннеля (Сеть → G).
+        # Аддитивно и guarded: старые установки без модуля строку не видят.
+        try:
+            from chimera.modules.warp_exit_guard import header_payload as _wgh
+            _gp = _wgh()
+            if _gp and _gp.get("text"):
+                _box_row(f"  {DIM}Guard:{NC}              "
+                         f"{_gp.get('color', '')}{_gp['text']}{NC}  "
+                         f"{DIM}(Сеть → G){NC}")
+        except Exception:
+            pass
         protect = st.get("protect_ips") or []
         _box_row(f"  {DIM}Защита SSH/Entry:{NC}  "
                  + (", ".join(protect) if protect else f"{DIM}live-SSH всегда{NC}"))
