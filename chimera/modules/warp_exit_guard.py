@@ -1269,13 +1269,13 @@ def header_payload() -> dict:
     if not is_guard_installed():
         return {"text": "", "color": DIM, "state": ""}
     if not cfg.get("enabled"):
-        return {"text": "Guard: выкл", "color": DIM, "state": "off"}
+        return {"text": "выкл", "color": DIM, "state": "off"}
     label, color = state_label(rt.get("state", ST_IDLE))
     short = {"armed": "Armed", "degraded": "Degraded (direct)",
              "idle": "Idle"}.get(rt.get("state"), "?")
     age = int(time.time()) - int(rt.get("last_check_ts") or 0)
     ago = "только что" if age < 90 else f"{age // 60} мин назад"
-    return {"text": f"Guard: {short} · {ago}", "color": color,
+    return {"text": f"{short} · {ago}", "color": color,
             "state": rt.get("state", "")}
 
 
