@@ -203,13 +203,13 @@ class TestParseVless(unittest.TestCase):
     def test_reality_full(self):
         parts = co._parse_vless(VLESS_REALITY)
         self.assertEqual(parts["protocol"], "vless")
-        v = parts["settings"]["vnext"][0]
+        # flat (xray ≥ v26.12.22): поля на уровне settings
+        v = parts["settings"]
         self.assertEqual(v["address"], "node-nl.example.com")
         self.assertEqual(v["port"], 443)
-        u = v["users"][0]
-        self.assertEqual(u["id"], "3b7c1f44-8f66-4b45-9d5a-1e2f3a4b5c6d")
-        self.assertEqual(u["encryption"], "none")
-        self.assertEqual(u["flow"], "xtls-rprx-vision")
+        self.assertEqual(v["id"], "3b7c1f44-8f66-4b45-9d5a-1e2f3a4b5c6d")
+        self.assertEqual(v["encryption"], "none")
+        self.assertEqual(v["flow"], "xtls-rprx-vision")
         ss = parts["streamSettings"]
         self.assertEqual(ss["security"], "reality")
         self.assertEqual(ss["realitySettings"]["publicKey"],
@@ -239,7 +239,7 @@ class TestParseVless(unittest.TestCase):
     def test_ipv6_brackets(self):
         parts = co._parse_vless(
             "vless://3b7c1f44-8f66-4b45-9d5a-1e2f3a4b5c6d@[2001:db8:ab80::5]:443?type=tcp")
-        self.assertEqual(parts["settings"]["vnext"][0]["address"],
+        self.assertEqual(parts["settings"]["address"],
                          "2001:db8:ab80::5")
 
 
@@ -263,12 +263,12 @@ class TestParseVmess(unittest.TestCase):
             "host": "front.example.com", "path": "/vm", "tls": "tls",
             "sni": "vm.example.com"}))
         self.assertEqual(parts["protocol"], "vmess")
-        v = parts["settings"]["vnext"][0]
+        # flat (xray ≥ v26.12.22)
+        v = parts["settings"]
         self.assertEqual(v["address"], "vm.example.com")
         self.assertEqual(v["port"], 443)
-        u = v["users"][0]
-        self.assertEqual(u["alterId"], 0)
-        self.assertEqual(u["security"], "auto")
+        self.assertEqual(v["alterId"], 0)
+        self.assertEqual(v["security"], "auto")
         ss = parts["streamSettings"]
         self.assertEqual(ss["network"], "ws")
         self.assertEqual(ss["security"], "tls")
@@ -305,7 +305,8 @@ class TestParseTrojan(unittest.TestCase):
         parts = co._parse_trojan(
             "trojan://secretpw@t.example.com:443?sni=t.example.com#tr")
         self.assertEqual(parts["protocol"], "trojan")
-        srv = parts["settings"]["servers"][0]
+        # flat (xray ≥ v26.12.22)
+        srv = parts["settings"]
         self.assertEqual(srv["address"], "t.example.com")
         self.assertEqual(srv["password"], "secretpw")
         ss = parts["streamSettings"]
@@ -330,7 +331,8 @@ class TestParseSs(unittest.TestCase):
             b"chacha20-ietf-poly1305:test-pw").decode().rstrip("=")
         parts = co._parse_ss(f"ss://{ui}@1.2.3.4:8388#MySS")
         self.assertEqual(parts["protocol"], "shadowsocks")
-        srv = parts["settings"]["servers"][0]
+        # flat (xray ≥ v26.12.22)
+        srv = parts["settings"]
         self.assertEqual(srv["method"], "chacha20-ietf-poly1305")
         self.assertEqual(srv["password"], "test-pw")
         self.assertEqual(srv["port"], 8388)
@@ -339,7 +341,7 @@ class TestParseSs(unittest.TestCase):
     def test_sip002_plain_userinfo(self):
         parts = co._parse_ss(
             "ss://aes-256-gcm:plainpw@5.6.7.8:9000/?plugin=obfs-local#p")
-        srv = parts["settings"]["servers"][0]
+        srv = parts["settings"]
         self.assertEqual(srv["method"], "aes-256-gcm")
         self.assertEqual(srv["password"], "plainpw")
         self.assertTrue(any("плагин" in x for x in parts["warnings"]))
@@ -349,7 +351,7 @@ class TestParseSs(unittest.TestCase):
         body = base64.b64encode(
             b"chacha20-ietf-poly1305:pw@9.9.9.9:1234").decode()
         parts = co._parse_ss("ss://" + body)
-        srv = parts["settings"]["servers"][0]
+        srv = parts["settings"]
         self.assertEqual(srv["address"], "9.9.9.9")
         self.assertEqual(srv["port"], 1234)
         self.assertEqual(srv["method"], "chacha20-ietf-poly1305")
@@ -357,7 +359,7 @@ class TestParseSs(unittest.TestCase):
     def test_ipv6_host(self):
         parts = co._parse_ss(
             "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwdw==@[2001:db8::5]:8388")
-        srv = parts["settings"]["servers"][0]
+        srv = parts["settings"]
         self.assertEqual(srv["address"], "2001:db8::5")
 
     def test_no_method_raises(self):

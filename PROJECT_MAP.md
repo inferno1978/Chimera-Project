@@ -34,6 +34,7 @@
 | Файл | За что отвечает |
 |---|---|
 | `xray_install.py` | Скачивание/установка Xray, генерация config.json (REALITY/xHTTP), `generate_reality_keys`, обновление, geo-файлы, автообновление — апгрейд только «вверх» (сравнение «старше») (27 функций) |
+| `xray_flat.py` | **Flat-формат outbound-ов Xray ≥ v26.12.22** (релиз удалил vnext/servers-обёртки; инцидент 23.12.2026 «ТЕСТ КОНФИГА НЕ ПРОШЁЛ» при обновлении ядра): FLAT_MIN_VERSION/version_needs_flat, идемпотентная outbound_to_flat/is_flat, чтение peer в ЛЮБОМ формате (outbound_peer/set_outbound_peer_address/set_outbound_peer_host_port — парсеры живых конфигов при поочерёдной миграции нод флота), migrate_config_file с бэкапом .bak-flatmig-TS + restore_config_file (шаг 3.5 updater-а xray_install: миграция ДО теста, откат конфига ПЕРЕД откатом бинарника); генераторы серверных конфигов (chain_nodes/chain_relay/custom_outbounds) — сразу flat, клиентские экспорты (fragment_*, entry_balancer) НЕ тронуты |
 | `xray_downgrade.py` | Даунгрейд ядра Xray под эпоху совместимости (пункт 5c): эпохи/матрица клиентов, цели 26.7.28/26.6.27/26.3.27, авто-подгонка minClientVer (state.json + живые конфиги), гард автапдейта |
 | `install_prompts.py` | Интерактивные запросы параметров установки — `prompt_parameters/prompt_install_mode/prompt_protocol_mode/prompt_awg_exit_mode` |
 | `nginx_setup.py` | Настройка Nginx: `create_website` (6 шаблонов), `setup_nginx_temp/final` (xHTTP TLS / AWG / REALITY+Unix-сокет), `setup_nginx_systemd_override` |

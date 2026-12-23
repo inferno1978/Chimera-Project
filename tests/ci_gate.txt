@@ -1,3 +1,28 @@
+# v51: +9 ассертов формата — fix(xray-flat-26.12.22): релиз Xray-core
+# v26.12.22 УДАЛИЛ vnext/servers-обёртки outbound-ов (vless/vmess
+# settings.vnext, trojan/ss/socks/http settings.servers мигрированы в flat
+# "settings"; инбаунды/freedom/blackhole релизом не тронуты; спецификация
+# проверена бинарником v26.12.22 матрицей xray run -test). Инцидент
+# 23.12.2026 (эталон vds13195, скрин владельца): обновление 26.11.9 →
+# v26.12.22 падало на «ТЕСТ КОНФИГА НЕ ПРОШЁЛ» («The feature VLESS
+# outbound "settings.vnext" has been removed and migrated to flat
+# "settings"») и откатывало бинарник — ноды с chain-exit застряли на
+# 26.11.9 (exit-ноды обновились: в их конфигах нет прокси-outbound-ов).
+# НОВЫЙ модуль xray_flat.py: идемпотентная миграция outbound_to_flat,
+# чтение peer в ЛЮБОМ формате (outbound_peer/set_outbound_peer_address/
+# set_outbound_peer_host_port), migrate_config_file с бэкапом
+# .bak-flatmig-TS + restore_config_file. xray_install._xray_do_upgrade:
+# Шаг 3.5 flat-миграция ДО теста, откат конфига ПЕРЕД откатом бинарника
+# (иначе окно «старый бинарь + flat-конфиг»). Генераторы серверных
+# конфигов — сразу flat: chain_nodes (chain-exit RU-entry + xhttp/
+# xhttp_reality/reality), chain_relay (build_hop_outbound, _pin_exit_v4),
+# custom_outbounds (парсеры vless/vmess/trojan/ss-ссылок + мастер форм);
+# парсеры dual-формата: diagnostics (chain-exit диагностика), set_lb_nodes
+# (ре-синх адресов), _co_target/_co_extract_spec. Клиентские генераторы
+# (fragment_*, entry_balancer) осознанно НЕ тронуты: клиентские ядра
+# разнородны, формат клиентов раньше времени = ломать старые ядра.
+# test_chain_nodes 1, test_chain_relay 4, test_custom_outbounds 8,
+# test_chain_dns_pin 2 — ассерты под flat; тесты не добавлялись.
 # v50: +15 тестов — fix(awg-cascade-transit): транзит awg0→wg-warp при
 # WARP FULL на exit-нодах (инцидент 18.12.2026 «хендшейки ходят — данные
 # нет»: FULL v2 уводит эгресс в wg-warp, транзит каскада был привязан к

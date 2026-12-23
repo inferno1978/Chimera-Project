@@ -1089,9 +1089,10 @@ class TestChainEntryMultiXhttpRealityEntry(unittest.TestCase):
         self.assertEqual(ss["realitySettings"]["publicKey"], "DE_PUB")
         self.assertEqual(ss["realitySettings"]["serverName"],
                          "fleet-a.example")
-        # пользователи outbound без flow
-        for u in ob["settings"]["vnext"][0]["users"]:
-            self.assertNotIn("flow", u)
+        # пользователи outbound без flow (flat xray ≥ v26.12.22:
+        # user-поля на уровне settings)
+        self.assertNotIn("flow", ob["settings"])
+        self.assertEqual(ob["settings"]["encryption"], "none")
 
     def test_routing_single_exit_no_balancer(self):
         """1 exit-нода → без balancer, TCP catch-all → chain-exit-1."""

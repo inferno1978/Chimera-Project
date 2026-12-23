@@ -560,7 +560,12 @@ def _parse_vless(link: str) -> dict:
     flow = (q.get("flow") or "").strip()
     if flow:
         user["flow"] = flow
-    settings = {"vnext": [{"address": host, "port": int(port), "users": [user]}]}
+    # flat-формат (xray ≥ v26.12.22): без vnext-обёртки; user-поля на
+    # уровне settings (custom outbounds идут в серверный конфиг ноды).
+    settings = {"address": host, "port": int(port), "id": user["id"],
+                "encryption": user["encryption"]}
+    if user.get("flow"):
+        settings["flow"] = user["flow"]
     stream, w = _stream_settings(q)
     if stream.get("security") == "reality":
         rs = stream["realitySettings"]
@@ -597,8 +602,10 @@ def _parse_vmess(link: str) -> dict:
     user = {"id": str(obj.get("id") or ""),
             "alterId": int(obj.get("aid") or obj.get("alterId") or 0),
             "security": str(obj.get("scy") or "auto")}
-    settings = {"vnext": [{"address": str(obj["add"]), "port": port,
-                           "users": [user]}]}
+    # flat-формат (xray ≥ v26.12.22)
+    settings = {"address": str(obj["add"]), "port": port,
+                "id": user["id"], "alterId": user["alterId"],
+                "security": user["security"]}
     p = {"type": obj.get("net"), "headerType": obj.get("type"),
          "host": obj.get("host"), "path": obj.get("path"),
          "security": obj.get("tls"), "sni": obj.get("sni"),
@@ -630,8 +637,9 @@ def _parse_trojan(link: str) -> dict:
     q = {k: (v[0] if v else "") for k, v in parse_qs(pr.query).items()}
     if not q.get("security"):
         q["security"] = "tls"           # trojan без явного security = TLS
-    settings = {"servers": [{"address": host, "port": int(port),
-                             "password": unquote(pr.username)}]}
+    # flat-формат (xray ≥ v26.12.22)
+    settings = {"address": host, "port": int(port),
+                "password": unquote(pr.username)}
     stream, w = _stream_settings(q)
     if stream.get("security") == "tls":
         ts = stream["tlsSettings"]
@@ -684,8 +692,9 @@ def _parse_ss(link: str) -> dict:
     host, port = _split_hostport(hostport)
     if not method:
         raise ValueError("ss:// — не удалось разобрать метод шифрования")
-    settings = {"servers": [{"address": host, "port": port,
-                             "method": method, "password": pw}]}
+    # flat-формат (xray ≥ v26.12.22)
+    settings = {"address": host, "port": port,
+                "method": method, "password": pw}
     w = []
     if q.get("plugin"):
         w.append(f"SIP003-плагин '{q['plugin']}' не поддерживается Xray — "
@@ -815,7 +824,8 @@ def _co_v_required(label: str):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _co_target(ob_or_parts: dict) -> "tuple":
-    """(address, port) из settings-структуры (полный outbound или parts)."""
+    """(address, port) из settings-структуры (полный outbound или parts).
+    Понимает оба формата: легаси vnext/servers и flat (xray ≥ v26.12.22)."""
     s = (ob_or_parts or {}).get("settings") or {}
     if isinstance(s.get("vnext"), list) and s["vnext"]:
         v = s["vnext"][0] or {}
@@ -823,6 +833,9 @@ def _co_target(ob_or_parts: dict) -> "tuple":
     if isinstance(s.get("servers"), list) and s["servers"]:
         v = s["servers"][0] or {}
         return v.get("address", "?"), v.get("port", "?")
+    # flat: address/port на уровне settings
+    if s.get("address") is not None:
+        return s.get("address", "?"), s.get("port", "?")
     return "?", "?"
 
 
@@ -868,6 +881,17 @@ def _co_extract_spec(ob: dict) -> dict:
         spec.update(address=v.get("address", ""), port=str(v.get("port", "")),
                     password=v.get("password", "") or u.get("pass", ""),
                     method=v.get("method", ""), user=u.get("user", ""))
+    elif s.get("address") is not None:
+        # flat (xray >= v26.12.22): все поля на уровне settings
+        users = s.get("users") or []
+        u = (users[0] or {}) if users and isinstance(users[0], dict) else {}
+        spec.update(address=s.get("address", ""), port=str(s.get("port", "")),
+                    uuid=s.get("id", "") or u.get("id", ""),
+                    flow=s.get("flow", ""),
+                    alterId=str(s.get("alterId", 0)),
+                    vmsec=s.get("security", "auto"),
+                    password=s.get("password", "") or u.get("pass", ""),
+                    method=s.get("method", ""), user=u.get("user", ""))
     if proto == "freedom":
         # локальный egress: для префилла мастера важны только стратегия и
         # привязка источника; vnext/servers/транспорт у freedom нет
@@ -955,27 +979,28 @@ def _co_settings_from_form(protocol: str, f: dict, flow: str = "",
                             method: str = "", vmsec: str = "auto") -> dict:
     addr = f["address"].strip()
     port = int(f["port"])
+    # flat-формат (xray >= v26.12.22): без vnext/servers-обёрток —
+    # пользовательские outbound-ы грузятся ядром на ноде.
     if protocol == "vless":
-        user = {"id": f["uuid"].strip(), "encryption": "none"}
+        st = {"address": addr, "port": port, "id": f["uuid"].strip(),
+              "encryption": "none"}
         if flow:
-            user["flow"] = flow
-        return {"vnext": [{"address": addr, "port": port, "users": [user]}]}
+            st["flow"] = flow
+        return st
     if protocol == "vmess":
-        user = {"id": f["uuid"].strip(),
+        return {"address": addr, "port": port, "id": f["uuid"].strip(),
                 "alterId": int(f.get("alterId") or 0),
                 "security": vmsec or "auto"}
-        return {"vnext": [{"address": addr, "port": port, "users": [user]}]}
     if protocol == "trojan":
-        return {"servers": [{"address": addr, "port": port,
-                             "password": f["password"]}]}
+        return {"address": addr, "port": port, "password": f["password"]}
     if protocol == "shadowsocks":
-        return {"servers": [{"address": addr, "port": port,
-                             "method": method, "password": f["password"]}]}
+        return {"address": addr, "port": port,
+                "method": method, "password": f["password"]}
     # socks / http
     srv: dict = {"address": addr, "port": port}
     if (f.get("user") or "").strip():
         srv["users"] = [{"user": f["user"].strip(), "pass": f.get("pass", "")}]
-    return {"servers": [srv]}
+    return srv
 
 
 def _co_wizard_freedom(spec: "dict | None" = None) -> "tuple | None":
@@ -1251,7 +1276,12 @@ def _co_preview(tag: str, parts: dict, warnings: list,
     else:
         _box_kv("Адрес", f"{addr}:{port}")
     if proto in ("vless", "vmess"):
-        u = ((settings.get("vnext") or [{}])[0].get("users") or [{}])[0]
+        # Оба формата: легаси vnext и flat (xray >= v26.12.22)
+        vnext = settings.get("vnext") or []
+        if vnext:
+            u = ((vnext[0] or {}).get("users") or [{}])[0] or {}
+        else:
+            u = {k: settings.get(k) for k in ("id", "flow", "alterId", "security")}
         _box_kv("UUID", _co_mask(u.get("id", ""), 6))
         if u.get("flow"):
             _box_kv("Flow", u["flow"])
@@ -1259,12 +1289,15 @@ def _co_preview(tag: str, parts: dict, warnings: list,
             _box_kv("alterId/security",
                     f"{u.get('alterId', 0)} / {u.get('security', 'auto')}")
     elif proto in ("trojan", "shadowsocks"):
-        srv = (settings.get("servers") or [{}])[0]
+        servers = settings.get("servers") or []
+        srv = (servers[0] or {}) if servers else {
+            "method": settings.get("method"), "password": settings.get("password")}
         if proto == "shadowsocks":
             _box_kv("Метод", srv.get("method", "?"))
         _box_kv("Пароль", _co_mask(srv.get("password", ""), 3))
     elif proto in ("socks", "http"):
-        srv = (settings.get("servers") or [{}])[0]
+        servers = settings.get("servers") or []
+        srv = (servers[0] or {}) if servers else settings
         if srv.get("users"):
             _box_kv("Авторизация", f"{srv['users'][0].get('user', '')} / •••")
     if stream and proto != "freedom":

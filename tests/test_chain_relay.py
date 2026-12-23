@@ -221,9 +221,9 @@ class TestBuildHopOutbound(unittest.TestCase):
         rs = ss["realitySettings"]
         self.assertEqual(rs["publicKey"], "RkFLRS1yZWFsaXR5LXB1YmxpYy1rZXktMTIzNDU2Nzg")
         self.assertEqual(rs["shortId"], "0f1e2d3c4b5a6978")
-        user = out["settings"]["vnext"][0]["users"][0]
-        self.assertEqual(user["id"], _UUID)
-        self.assertEqual(user["flow"], "xtls-rprx-vision")
+        # flat (xray ≥ v26.12.22): user-поля на уровне settings
+        self.assertEqual(out["settings"]["id"], _UUID)
+        self.assertEqual(out["settings"]["flow"], "xtls-rprx-vision")
         self.assertNotIn("dialerProxy", ss.get("sockopt", {}))
 
     def test_reality_flow_default_filled(self):
@@ -232,7 +232,7 @@ class TestBuildHopOutbound(unittest.TestCase):
         h["flow"] = ""
         out = build_hop_outbound(h)
         self.assertEqual(
-            out["settings"]["vnext"][0]["users"][0]["flow"],
+            out["settings"]["flow"],
             "xtls-rprx-vision")
 
     def test_via_sets_dialer_proxy(self):
@@ -248,7 +248,7 @@ class TestBuildHopOutbound(unittest.TestCase):
         self.assertEqual(ss["network"], "xhttp")
         self.assertEqual(ss["security"], "tls")
         self.assertIn("tlsSettings", ss)
-        self.assertNotIn("flow", out["settings"]["vnext"][0]["users"][0])
+        self.assertNotIn("flow", out["settings"])
 
     def test_xhttp_reality_shape(self):
         from chimera.modules.chain_relay import build_hop_outbound
@@ -1421,7 +1421,8 @@ class TestViaProbeInfraAndViaStrip(unittest.TestCase):
         # пин диала на свежий v4-IP (кейс №10: домен в vnext →
         # AAAA-first → v6-WARP-егресс банится на выходах);
         # SNI остаётся доменом — REALITY матчит serverName
-        self.assertEqual(ob["settings"]["vnext"][0]["address"],
+        # (flat xray ≥ v26.12.22: address на уровне settings)
+        self.assertEqual(ob["settings"]["address"],
                          "192.0.2.10")
         self.assertEqual(
             (ob.get("streamSettings", {}).get("realitySettings")

@@ -206,10 +206,10 @@ class TestChainDnsPinMulti(_DnsPinTestBase):
         # Базовые hosts не затёрты пином
         self.assertEqual(hosts["dns.google"], "8.8.8.8")
         self.assertEqual(hosts["localhost"], "127.0.0.1")
-        # vnext.address — по-прежнему домен (пин не подменяет адрес диала)
-        vnext = cfg["outbounds"][0]["settings"]["vnext"]
-        self.assertEqual(vnext[0]["address"], _EXIT_DOMAIN)
-        self.assertEqual(vnext[0]["port"], _EXIT_PORT)
+        # vnext → flat (xray ≥ v26.12.22): address на уровне settings
+        # (пин не подменяет адрес диала)
+        self.assertEqual(cfg["outbounds"][0]["settings"]["address"], _EXIT_DOMAIN)
+        self.assertEqual(cfg["outbounds"][0]["settings"]["port"], _EXIT_PORT)
 
     def test_pin_ip_false_opts_out(self):
         """pin_ip: false у ноды → пина НЕТ и резолвер НЕ зовётся
@@ -279,9 +279,9 @@ class TestChainDnsPinSingleEntry(_DnsPinTestBase):
             chain_nodes.generate_xray_config_chain_entry()
         cfg = json.loads((self._config_dir / "config.json").read_text())
         self.assertEqual(cfg["dns"]["hosts"].get(_EXIT_DOMAIN), _EXIT_PIN_IP)
-        # адрес диала — домен (не подменён пином)
+        # адрес диала — домен (не подменён пином); flat (xray ≥ v26.12.22)
         self.assertEqual(
-            cfg["outbounds"][0]["settings"]["vnext"][0]["address"],
+            cfg["outbounds"][0]["settings"]["address"],
             _EXIT_DOMAIN)
 
 

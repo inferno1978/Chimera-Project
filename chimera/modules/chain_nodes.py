@@ -1109,16 +1109,14 @@ def generate_xray_config_chain_entry() -> None:
             {
                 "tag":      "chain-exit",
                 "protocol": "vless",
+                # flat-формат (xray ≥ v26.12.22): user-поля на уровне
+                # settings; vnext-обёртка удалена релизом 26.12.22.
                 "settings": {
-                    "vnext": [{
-                        "address": CHAIN_EXIT_HOST,
-                        "port":    CHAIN_EXIT_PORT,
-                        "users":   [{
-                            "id":         CHAIN_EXIT_UUID,
-                            "encryption": "none",
-                            **( {"flow": XTLS_FLOW} if XTLS_FLOW else {} ),
-                        }],
-                    }],
+                    "address":    CHAIN_EXIT_HOST,
+                    "port":       CHAIN_EXIT_PORT,
+                    "id":         CHAIN_EXIT_UUID,
+                    "encryption": "none",
+                    **( {"flow": XTLS_FLOW} if XTLS_FLOW else {} ),
                 },
                 "streamSettings": {
                     "network":  "tcp",
@@ -2616,16 +2614,13 @@ def generate_xray_config_chain_entry_multi() -> None:
             out = {
                 "tag":      tag,
                 "protocol": "vless",
+                # flat-формат (xray ≥ v26.12.22)
                 "settings": {
-                    "vnext": [{
-                        "address": nd["host"],
-                        "port":    nd["port"],
-                        "users":   [{
-                            "id":         nd["uuid"],
-                            "encryption": "none",
-                            # xHTTP не использует flow xtls-rprx-vision
-                        }],
-                    }],
+                    "address":    nd["host"],
+                    "port":       nd["port"],
+                    "id":         nd["uuid"],
+                    "encryption": "none",
+                    # xHTTP не использует flow xtls-rprx-vision
                 },
                 "streamSettings": {
                     "network":  "xhttp",
@@ -2654,17 +2649,14 @@ def generate_xray_config_chain_entry_multi() -> None:
             out = {
                 "tag":      tag,
                 "protocol": "vless",
+                # flat-формат (xray ≥ v26.12.22)
                 "settings": {
-                    "vnext": [{
-                        "address": nd["host"],
-                        "port":    nd["port"],
-                        "users":   [{
-                            "id":         nd["uuid"],
-                            "encryption": "none",
-                            # xHTTP не использует flow xtls-rprx-vision
-                            # REALITY: тоже без flow (xHTTP-транспорт)
-                        }],
-                    }],
+                    "address":    nd["host"],
+                    "port":       nd["port"],
+                    "id":         nd["uuid"],
+                    "encryption": "none",
+                    # xHTTP не использует flow xtls-rprx-vision
+                    # REALITY: тоже без flow (xHTTP-транспорт)
                 },
                 "streamSettings": {
                     "network":  "xhttp",
@@ -2697,16 +2689,13 @@ def generate_xray_config_chain_entry_multi() -> None:
             out = {
                 "tag":      tag,
                 "protocol": "vless",
+                # flat-формат (xray ≥ v26.12.22)
                 "settings": {
-                    "vnext": [{
-                        "address": nd["host"],
-                        "port":    nd["port"],
-                        "users":   [{
-                            "id":         nd["uuid"],
-                            "encryption": "none",
-                            "flow":       nd.get("flow", "xtls-rprx-vision") or "xtls-rprx-vision",
-                        }],
-                    }],
+                    "address":    nd["host"],
+                    "port":       nd["port"],
+                    "id":         nd["uuid"],
+                    "encryption": "none",
+                    "flow":       nd.get("flow", "xtls-rprx-vision") or "xtls-rprx-vision",
                 },
                 "streamSettings": {
                     "network":  "tcp",
@@ -4991,6 +4980,10 @@ def set_lb_nodes(hosts: Optional[list], restart: bool = True) -> bool:
         # smart_balancer'а (иначе «лучшая» нода остаётся в чужом слоте
         # и ротация состава схлопывается в одну ноду).
         _resynced: list = []
+        from chimera.modules.xray_flat import (
+            outbound_peer as _flat_peer,
+            set_outbound_peer_host_port as _flat_set,
+        )
         for ob in cfg.get("outbounds", []):
             t = str(ob.get("tag", ""))
             m = re.fullmatch(r"chain-exit-(\d+)", t)
@@ -4999,15 +4992,16 @@ def set_lb_nodes(hosts: Optional[list], restart: bool = True) -> bool:
             idx = int(m.group(1)) - 1
             if not (0 <= idx < len(nodes)):
                 continue
-            vn = (ob.get("settings") or {}).get("vnext") or []
-            if not vn:
+            # Оба формата: flat (xray ≥ v26.12.22) и vnext (легаси-конфиги
+            # до flat-миграции) — ре-синк адресов работает на любом.
+            _cur = _flat_peer(ob)
+            if not _cur or _cur.get("address") is None:
                 continue
             want_h = nodes[idx].get("host")
             want_p = int(nodes[idx].get("port", 443))
-            if vn[0].get("address") != want_h or vn[0].get("port") != want_p:
-                vn[0]["address"] = want_h
-                vn[0]["port"] = want_p
-                _resynced.append(t)
+            if _cur.get("address") != want_h or int(_cur.get("port") or 0) != want_p:
+                if _flat_set(ob, want_h, want_p):
+                    _resynced.append(t)
         if _resynced:
             print("ре-синх адресов (снят патч smart_balancer): "
                   + ", ".join(_resynced))

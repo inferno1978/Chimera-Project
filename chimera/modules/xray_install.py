@@ -2375,8 +2375,13 @@ def _xray_do_upgrade(tag: str, is_prerelease: bool = False) -> bool:
       3. fetch_package(XRAY_ZIP_SPEC, tag, arch) — скачать zip + SHA256 verify +
          распаковка + copy xray → /usr/local/bin/xray + .dat preservation.
          10 зеркал (вместо одного прямого URL в старом коде).
+      3.5. Flat-миграция конфига (xray ≥ v26.12.22): vnext/servers-обёртки
+          outbound-ов удалены релизом — мигрируются в flat "settings"
+          (xray_flat.migrate_config_file, бэкап .bak-flatmig-TS). При провале
+          теста откатываются и конфиг, и бинарник.
       4. Тест конфига новым бинарником.
-      5. При ошибке теста — восстановление старого бинарника из бэкапа.
+      5. При ошибке теста — восстановление старого бинарника из бэкапа
+         (+ откат flat-миграции конфига, если делалась).
       6. Cleanup старых бэкапов (оставляем 5 последних).
 
     Раньше (до миграции):
@@ -2508,6 +2513,39 @@ def _xray_do_upgrade(tag: str, is_prerelease: bool = False) -> bool:
             cfg_path = cp
             break
 
+    # ── Шаг 3.5: flat-миграция конфига (xray ≥ v26.12.22) ─────────────────
+    # Релиз v26.12.22 удалил vnext/servers-обёртки outbound-ов (vless/vmess/
+    # trojan/ss/socks/http) — мигрированы в flat "settings". Инбаунды и
+    # freedom/blackhole релизом не тронуты. Инцидент 23.12.2026 (эталон
+    # vds13195): обновление 26.11.9 → 26.12.22 падало на «ТЕСТ КОНФИГА
+    # НЕ ПРОШЁЛ» («The feature VLESS outbound "settings.vnext" has been
+    # removed and migrated to flat "settings"») и откатывало бинарник.
+    # Мигрируем ДО теста; при провале теста (любой причине) откатывается
+    # и конфиг (иначе старый бинарник + flat-конфиг = тоже сломано).
+    _flat_backup = None
+    if cfg_path:
+        try:
+            from chimera.modules.xray_flat import (
+                version_needs_flat as _needs_flat,
+                migrate_config_file,
+            )
+        except Exception:
+            _needs_flat = None  # type: ignore[assignment]
+            migrate_config_file = None  # type: ignore[assignment]
+        if _needs_flat and migrate_config_file and _needs_flat(str(tag or "")):
+            info("Flat-миграция конфига (vnext/servers → flat settings, ядро ≥ v26.12.22)...")
+            _mig = migrate_config_file(cfg_path, backup_suffix="flatmig")
+            if not _mig.get("ok"):
+                warn(f"Flat-миграция не удалась: {_mig.get('error')}")
+                warn("Тест конфига продолжит со старым форматом (ожидаемо FAIL)")
+            else:
+                if _mig.get("changed"):
+                    success(f"Flat-миграция: {_mig['changed']} outbound(ов) → flat "
+                            f"(бэкап: {_mig.get('backup')})")
+                    _flat_backup = _mig.get("backup")
+                else:
+                    info("Flat-миграция: изменений не требуется (уже flat)")
+
     if cfg_path:
         info("Тест конфига новым бинарником...")
         rt = _run(
@@ -2522,6 +2560,18 @@ def _xray_do_upgrade(tag: str, is_prerelease: bool = False) -> bool:
             print(f"{RED}{'═'*64}{NC}")
             print(f"{DIM}{err_out}{NC}")
             print(f"{RED}{'═'*64}{NC}")
+            # ── Rollback: конфиг flat-миграции (ДО бинарника!) ─────────
+            # Порядок критичен: сначала вернуть vnext-конфиг, потом старый
+            # бинарник — наоборот получим окно «новый бинарь читает vnext».
+            if _flat_backup:
+                from chimera.modules.xray_flat import restore_config_file
+                try:
+                    if restore_config_file(_flat_backup):
+                        info("Откат конфига flat-миграции выполнен")
+                    else:
+                        warn("Не удалось откатить конфиг flat-миграции")
+                except Exception as e:
+                    warn(f"Откат конфига flat-миграции: {e}")
             # ── Rollback: восстанавливаем старый бинарник из бэкапа ──────
             if backup_path and backup_path.exists():
                 warn(f"Откат к старому бинарнику ({current_ver})...")

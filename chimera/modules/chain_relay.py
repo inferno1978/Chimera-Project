@@ -361,14 +361,20 @@ def build_hop_outbound(hop: dict) -> dict:
     if proto == "reality":
         user["flow"] = flow          # vision; xhttp-формы — без flow
 
+    # flat-формат (xray ≥ v26.12.22): user-поля на уровне settings
+    settings = {
+        "address":    hop.get("host", ""),
+        "port":       int(hop.get("port", 443)),
+        "id":         user["id"],
+        "encryption": "none",
+    }
+    if user.get("flow"):
+        settings["flow"] = user["flow"]
+
     out = {
         "tag": tag,
         "protocol": "vless",
-        "settings": {"vnext": [{
-            "address": hop.get("host", ""),
-            "port": int(hop.get("port", 443)),
-            "users": [user],
-        }]},
+        "settings": settings,
     }
 
     if proto == "reality":
@@ -529,7 +535,9 @@ def _pin_exit_v4(nd: dict, ob: dict) -> dict:
         from chimera.modules.chain_nodes import _resolve_host_fresh
         ip = _resolve_host_fresh(nd.get("host", ""))
         if ip and ":" not in ip:
-            ob["settings"]["vnext"][0]["address"] = ip
+            # Оба формата (flat xray ≥ v26.12.22 / легаси vnext):
+            from chimera.modules.xray_flat import set_outbound_peer_address
+            set_outbound_peer_address(ob, ip)
     except Exception:
         pass
     return ob

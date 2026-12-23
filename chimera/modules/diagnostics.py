@@ -1047,7 +1047,14 @@ def _diag_check_routing_live(cfg: dict, counters: list) -> None:
         tag = ob.get("tag", "")
         if not tag.startswith("chain-exit"):
             continue
-        for vn in ob.get("settings", {}).get("vnext", []):
+        # Оба формата: легаси vnext и flat (xray >= v26.12.22) — иначе
+        # flat-конфиг после миграции молча выпадает из диагностики.
+        _s = ob.get("settings", {}) or {}
+        _peers = list(_s.get("vnext") or [])
+        if not _peers and _s.get("address") is not None:
+            _peers = [{"address": _s.get("address"),
+                       "port": _s.get("port", 443)}]
+        for vn in _peers:
             host = vn.get("address", "")
             port = vn.get("port", 443)
             if not host:
