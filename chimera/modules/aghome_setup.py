@@ -107,6 +107,12 @@ MIGRATION (нулевый даунтайм на живых серверах):
     do_aghome_menu()                — TUI-меню (Сеть → A)
     change_blocking_mode_interactive() — режим блокировки NXDOMAIN ↔ 0.0.0.0
                                       (баг 3.1; свежая установка = nxdomain)
+    set_log_retention_interactive() — ретенция querylog/statistics на живой
+                                      установке (Сеть → A → L; инцидент
+                                      инцидент entry-VPS «15G»: querylog 90d = 4.1G
+                                      на диске 15G; env-override
+                                      CHIMERA_AGH_*_RETENTION, дефолт
+                                      querylog 24h — см. константы)
     pin_resolv_conf_interactive()   — «Зафиксировать resolv.conf → 127.0.0.1»
                                       (баг 2.3b; БЕЗ правки AdGuardHome.yaml)
 ───────────────────────────────────────────────────────────────────────────────
@@ -235,6 +241,33 @@ AGH_BLOCKING_MODE_DEFAULT = "nxdomain"
 # null_ip|custom_ip). Меню управления предлагает рекомендуемые два.
 AGH_BLOCKING_MODE_NXDOMAIN = "nxdomain"   # «домен не существует» (рекомендуется)
 AGH_BLOCKING_MODE_ZEROIP = "zero_ip"     # 0.0.0.0 / :: (дефолт AGH = default)
+
+# ── Ретенция логов AGH (инцидент entry-VPS «15G», 24.12.2026) ─
+# querylog при file_enabled: true пишет ВСЕ DNS-запросы в JSONL на диск,
+# причём flush идёт ТОЛЬКО при переполнении memory-буфера (size_memory,
+# 1000 записей — internal/querylog/qlog.go::Add) — на busy-ноде это
+# десятки MB в сутки. Канон Chimera раньше ставил 2160h (90 дней):
+# на entry-VPS с диском 15G это дало 4.1G (querylog.json.1 = 3.2G за
+# 90 дней + querylog.json = 827M за 27 дней) — 75% диска, свободно
+# 3.6G. Дефолт сокращён до 24h: потолок диска ≈ 2×суточного объёма
+# (AGH хранит активный файл + один ротейтнутый .1 — см. Config.
+# RotationIvl в internal/querylog/qlog.go: «renamed, NOT deleted …
+# the actual log retention time is twice the interval»; при следующей
+# ротации .1 перезаписывается атомарным os.Rename).
+# b4-harvest (awg_b4_split / mieru_cascade) читает только ХВОСТ
+# активного файла (4MB tail) — суточного файла более чем достаточно.
+# statistics в stats.db компактен (~10M) — ретенция не критична.
+AGH_QUERYLOG_RETENTION   = "24h"    # дефолт; валидные — AGH_RETENTION_ALLOWED
+AGH_STATISTICS_RETENTION = "90d"   # stats.db компактен, не жрёт диск
+# Сет значений ретенции AGH (checkInterval, internal/querylog/qlog.go):
+# 6h/24h/7d/30d/90d. Всё прочее AGH отвергнет на старте → crash-loop →
+# DNS down (см. гейт дубликатов в finalize: DNS важнее конфигурации).
+AGH_RETENTION_ALLOWED = ("6h", "24h", "7d", "30d", "90d")
+# Максимальная кастомизация без правки кода — env-override (деплой-скрипт,
+# systemd Environment=, запуск разовой команды):
+#   CHIMERA_AGH_QUERYLOG_RETENTION=7d python3 main.py   (Сеть → A → L)
+#   CHIMERA_AGH_STATISTICS_RETENTION=30d …
+# Неверное значение → warn в консоль + дефолт (не падаем: DNS важнее).
 
 # Certbot deploy-hook для синка LE-сертификата в AGH при renew.
 AGH_CERTBOT_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/chimera-aghome.sh")
@@ -1393,23 +1426,57 @@ def build_user_rules_section() -> str:
     return "user_rules: []\n"
 
 
+def _retention_from_env(kind: str, default: str) -> str:
+    """Ретенция kind ('QUERYLOG'|'STATISTICS') с env-override и валидацией.
+
+    Env: CHIMERA_AGH_<kind>_RETENTION (напр. 7d). Значение обязано
+    входить в AGH_RETENTION_ALLOWED — сет AGH; неверное → дефолт +
+    предупреждение (конфиг должен собираться всегда: DNS важнее
+    строгости валидации).
+    """
+    val = os.environ.get(f"CHIMERA_AGH_{kind}_RETENTION", "").strip()
+    if not val:
+        return default
+    if val not in AGH_RETENTION_ALLOWED:
+        msg = (f"AGH: CHIMERA_AGH_{kind}_RETENTION={val!r} невалиден "
+               f"(сет AGH: {'/'.join(AGH_RETENTION_ALLOWED)}) — "
+               f"использую дефолт {default}")
+        try:
+            _core_module().warn(msg)
+        except Exception:
+            # тестовая изоляция ФС / недоступное ядро — не молчим
+            import sys
+            print(msg, file=sys.stderr)
+        return default
+    return val
+
+
 def build_querylog_section() -> str:
     """Секция querylog: — включён (решение пользователя: логи И статистика).
-    Ретенция 90 дней (2160h), ротация файлов."""
-    return """querylog:
+
+    Ретенция AGH_QUERYLOG_RETENTION (дефолт 24h; env-override — см.
+    константу выше, инцидент entry-VPS «15G»). Ротация файлов: активный
+    querylog.json + один ротейтнутый .1 (перезаписывается при каждой
+    ротации) — потолок ≈ 2×интервала.
+    """
+    return f"""querylog:
   enabled: true
   file_enabled: true
-  interval: 2160h
+  interval: {_retention_from_env('QUERYLOG', AGH_QUERYLOG_RETENTION)}
   size_memory: 1000
   ignored: []
 """
 
 
 def build_statistics_section() -> str:
-    """Секция statistics: — включена (решение пользователя). Ретенция 90 дней."""
-    return """statistics:
+    """Секция statistics: — включена (решение пользователя).
+
+    Ретенция AGH_STATISTICS_RETENTION (дефолт 90d; stats.db компактен,
+    диск не жрёт; env-override — как у querylog).
+    """
+    return f"""statistics:
   enabled: true
-  interval: 2160h
+  interval: {_retention_from_env('STATISTICS', AGH_STATISTICS_RETENTION)}
   ignored: []
 """
 
@@ -4417,6 +4484,225 @@ def change_blocking_mode_interactive() -> bool:
     return True
 
 
+def _retention_from_yaml(text: str, section: str) -> "Optional[str]":
+    """Читает interval: из top-level секции (querylog/statistics) yaml.
+
+    Обобщение _blocking_mode_from_yaml: правка строго ОГРАНИЧЕНА секцией
+    (до следующей top-level колонки). None — секции/ключа нет или yaml
+    нечитаем. AGH нормализует значения (2160h → 90d, 24h → 1d) —
+    возвращает как записано в файле.
+    """
+    m_sec = re.search(rf'^{section}:\s*$', text, re.MULTILINE)
+    if not m_sec:
+        return None
+    sec_start = m_sec.end()
+    m_next = re.search(r'^[A-Za-z_][A-Za-z0-9_]*:', text[sec_start:],
+                       re.MULTILINE)
+    chunk = text[sec_start:sec_start + (m_next.start() if m_next
+                                        else len(text[sec_start:]))]
+    m = re.search(r'^\s+interval:\s*(\S+)\s*$', chunk, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _human_size(n: "int | None") -> str:
+    """Размер файла в человекочитаемом виде (для бокса ретенции)."""
+    if not n:
+        return "—"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+    return f"{n:.1f}GB"
+
+
+def set_log_retention_interactive() -> bool:
+    """Смена ретенции query-лога/статистики AGH на живой установке (A → L).
+
+    Инцидент entry-VPS «15G» (24.12.2026): querylog 90d = 4.1G на диске
+    15G (75%). Конвейер: читает текущие interval: из ЖИВОГО yaml +
+    размеры файлов → выбор из сета AGH (AGH_RETENTION_ALLOWED) →
+    хирургическая замена ТОЛЬКО секций querylog/statistics
+    (yaml_replace_sections — users/tls/dns не трогаются) → бэкап →
+    рестарт AGH → ожидание active + :53 → верификация применённого
+    значения → предложение убрать толстый ротейтнутый .1 (после
+    снижения ретенции старый файл бесполезен: AGH сам не удаляет,
+    а перезапишет .1 лишь при следующей ротации).
+
+    Env-override дефолтов: CHIMERA_AGH_QUERYLOG_RETENTION /
+    CHIMERA_AGH_STATISTICS_RETENTION (валидация в _retention_from_env).
+    """
+    core = _core_module()
+    info, warn, success = core.info, core.warn, core.success
+
+    if not AGH_CONF.exists() or aghome_wizard_pending():
+        warn("AGH: конфиг не готов (мастер не завершён) — сначала пункты 1/2")
+        return False
+
+    try:
+        original = AGH_CONF.read_text(errors="replace")
+    except Exception as e:
+        warn(f"AGH: не удалось прочитать конфиг: {e}")
+        return False
+
+    q_cur = _retention_from_yaml(original, "querylog")
+    s_cur = _retention_from_yaml(original, "statistics")
+    ql  = AGH_WORK_DIR / "data" / "querylog.json"
+    ql1 = AGH_WORK_DIR / "data" / "querylog.json.1"
+    st  = AGH_WORK_DIR / "data" / "stats.db"
+    sz  = lambda p: p.stat().st_size if p.exists() else None  # noqa: E731
+
+    print()
+    from chimera.modules.box_renderer import _box_top, _box_row, _box_bottom
+    _box_top("💾  Ретенция логов AdGuard Home")
+    _box_row(f"  querylog:   {core.CYAN}{q_cur or '?'}{core.NC}   "
+             f"(активный {_human_size(sz(ql))} + ротейт .1 {_human_size(sz(ql1))})")
+    _box_row(f"  statistics: {core.CYAN}{s_cur or '?'}{core.NC}   "
+             f"(stats.db {_human_size(sz(st))})")
+    _box_row()
+    _box_row(f"  {core.DIM}querylog пишет ВСЕ DNS-запросы на диск; потолок диска ≈{NC}")
+    _box_row(f"  {core.DIM}2×интервала (активный файл + один .1). AGH сам НЕ{NC}")
+    _box_row(f"  {core.DIM}удаляет старые файлы — .1 перезаписывается лишь при{NC}")
+    _box_row(f"  {core.DIM}следующей ротации (инцидент entry-VPS «15G»: 4.1G/15G).{NC}")
+    _box_bottom()
+    print(f"  Значения: {' / '.join(AGH_RETENTION_ALLOWED)}")
+    try:
+        q_new = input("Ретенция querylog [Enter — не менять]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        q_new = ""
+    try:
+        s_new = input("Ретенция statistics [Enter — не менять]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        s_new = ""
+    if not q_new and not s_new:
+        info("AGH: ретенция не менялась")
+        return False
+    for v, label in ((q_new, "querylog"), (s_new, "statistics")):
+        if v and v not in AGH_RETENTION_ALLOWED:
+            warn(f"AGH: {v!r} не входит в сет AGH "
+                 f"({'/'.join(AGH_RETENTION_ALLOWED)}) — {label} пропущен")
+
+    # Секции собираем с env-дефолтами, затем точечно подменяем interval
+    # на введённое значение (ввод приоритетнее env).
+    q_section = build_querylog_section()
+    if q_new:
+        q_section = re.sub(r'(?m)^(\s+interval:\s*)\S+\s*$',
+                           rf'\g<1>{q_new}', q_section)
+    s_section = build_statistics_section()
+    if s_new:
+        s_section = re.sub(r'(?m)^(\s+interval:\s*)\S+\s*$',
+                           rf'\g<1>{s_new}', s_section)
+
+    new_text = yaml_replace_sections(
+        original, {"querylog": q_section, "statistics": s_section})
+
+    dups = _duplicate_top_keys(new_text)
+    if dups:
+        warn(f"AGH: BUG — дубли top-level ключей {sorted(dups)}; конфиг НЕ записан")
+        return False
+
+    # Бэкап + запись (права как у finalize)
+    try:
+        AGH_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        bak = AGH_BACKUP_DIR / ("AdGuardHome.yaml."
+                                + datetime.now().strftime("%Y%m%d%H%M%S")
+                                + ".pre-retention.bak")
+        shutil.copy2(AGH_CONF, bak)
+        AGH_CONF.write_text(new_text)
+        subprocess.run(["chown", f"{AGH_USER}:{AGH_GROUP}", str(AGH_CONF)],
+                       capture_output=True, check=False)
+        AGH_CONF.chmod(0o640)
+    except Exception as e:
+        warn(f"AGH: не удалось записать конфиг: {e}")
+        return False
+
+    subprocess.run(["systemctl", "reset-failed", AGH_SERVICE_NAME],
+                   capture_output=True, check=False)
+    subprocess.run(["systemctl", "restart", AGH_SERVICE_NAME],
+                   capture_output=True, check=False)
+    if not _wait_service(AGH_SERVICE_NAME, 30):
+        # откат на бэкап: DNS важнее ретенции
+        warn("AGH: не поднялся после смены ретенции — откат конфига")
+        try:
+            shutil.copy2(bak, AGH_CONF)
+            subprocess.run(["chown", f"{AGH_USER}:{AGH_GROUP}", str(AGH_CONF)],
+                           capture_output=True, check=False)
+            subprocess.run(["systemctl", "restart", AGH_SERVICE_NAME],
+                           capture_output=True, check=False)
+            _wait_service(AGH_SERVICE_NAME, 20)
+        except Exception:
+            pass
+        return False
+    if not aghome_dns_ready():
+        warn("AGH: active, но :53 не слушается — проверьте journalctl")
+        return False
+
+    # Верификация: AGH нормализует значения (24h → 1d, 2160h → 90d)
+    try:
+        applied = AGH_CONF.read_text(errors="replace")
+    except Exception:
+        applied = ""
+    q_eff = _retention_from_yaml(applied, "querylog")
+    s_eff = _retention_from_yaml(applied, "statistics")
+    if q_new and q_eff and q_eff not in (q_new, _retention_equiv(q_new)):
+        warn(f"AGH: querylog interval={q_eff!r} не совпадает с {q_new!r}")
+    if s_new and s_eff and s_eff not in (s_new, _retention_equiv(s_new)):
+        warn(f"AGH: statistics interval={s_eff!r} не совпадает с {s_new!r}")
+
+    parts = []
+    if q_new:
+        parts.append(f"querylog → {q_eff or q_new}")
+    if s_new:
+        parts.append(f"statistics → {s_eff or s_new}")
+    success("AGH: ретенция изменена (" + ", ".join(parts) + ")")
+    info("AGH: финализация (пункт 5) сохранит канон с env-дефолтами")
+
+    # Старый ротейтнутый .1 при снижении ретенции — мёртвый груз
+    # (AGH перезапишет его только при следующей ротации).
+    if ql1.exists():
+        try:
+            big = ql1.stat().st_size > 50 * 1024 * 1024
+        except OSError:
+            big = False
+        if big:
+            print()
+            try:
+                ans = input(f"Удалить старый ротейтнутый {ql1.name} "
+                            f"({_human_size(sz(ql1))})? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = "n"
+            if ans in ("y", "yes", "д", "да"):
+                # .1 никем не открыт (rotated) — но проверим на всякий;
+                # lsof может отсутствовать — тогда просто удаляем
+                held = False
+                try:
+                    lsof = subprocess.run(["lsof", str(ql1)],
+                                          capture_output=True, text=True)
+                    held = lsof.returncode == 0 and bool(lsof.stdout.strip())
+                except FileNotFoundError:
+                    held = False
+                if held:
+                    warn("AGH: файл открыт процессом — не трогаю")
+                else:
+                    try:
+                        freed = sz(ql1)
+                        ql1.unlink()
+                        success(f"AGH: {ql1.name} удалён — "
+                                f"{_human_size(freed)} освобождено")
+                    except OSError as e:
+                        warn(f"AGH: не удалось удалить {ql1.name}: {e}")
+    return True
+
+
+def _retention_equiv(val: str) -> str:
+    """Эквивалент значения ретенции в нормализации AGH.
+
+    AGH переписывает 24h → 1d, 6h → 6h, 2160h/90d → 90d, 168h/7d → 7d,
+    720h/30d → 30d (internal/aghhttp пишут канонические Go-дюрации).
+    """
+    equiv = {"24h": "1d", "2160h": "90d", "168h": "7d", "720h": "30d"}
+    return equiv.get(val, val)
+
+
 def pin_resolv_conf_interactive() -> bool:
     """«Зафиксировать /etc/resolv.conf → 127.0.0.1» (меню A → R, баг 2.3b).
 
@@ -4530,6 +4816,16 @@ def do_aghome_menu() -> None:
             except Exception:
                 pass
         _box_item("8", f"🧱 Режим блокировки{DIM}NXDOMAIN ↔ 0.0.0.0{_bm_hint}{NC}")
+        _ret_hint = ""
+        if phase == "finalized" and AGH_CONF.exists():
+            try:
+                _r = _retention_from_yaml(
+                    AGH_CONF.read_text(errors="replace"), "querylog")
+                if _r:
+                    _ret_hint = f"(querylog сейчас: {_r})"
+            except Exception:
+                pass
+        _box_item("L", f"💾 Ретенция логов/статистики{DIM}(querylog жрёт диск — инцидент entry-VPS «15G»){_ret_hint}{NC}")
         _box_item("R", f"📌 Зафиксировать /etc/resolv.conf → 127.0.0.1{DIM}(системный DNS → AGH; конфиг AGH не трогается){NC}")
         _box_sep()
         _box_item("9", f"🗑️  Удалить AdGuard Home{DIM}(откат к dnscrypt:5300){NC}")
@@ -4620,6 +4916,14 @@ def do_aghome_menu() -> None:
                 change_blocking_mode_interactive()
             except Exception as e:
                 core.warn(f"AGH: ошибка смены режима блокировки: {e}")
+            input(f"{core.BLUE}Нажмите Enter...{NC}")
+        elif ch == "l":
+            # ретенция querylog/statistics (инцидент entry-VPS «15G»:
+            # querylog 90d съел 4.1G на диске 15G) + чистка ротейтнутого .1
+            try:
+                set_log_retention_interactive()
+            except Exception as e:
+                core.warn(f"AGH: ошибка смены ретенции: {e}")
             input(f"{core.BLUE}Нажмите Enter...{NC}")
         elif ch == "r":
             # точечная фиксация системного resolv.conf → 127.0.0.1 (баг 2.3):

@@ -498,8 +498,32 @@ class TestBuildSections(unittest.TestCase):
     def test_querylog_statistics_enabled(self):
         self.assertIn("enabled: true", self.mod.build_querylog_section())
         self.assertIn("file_enabled: true", self.mod.build_querylog_section())
-        self.assertIn("interval: 2160h", self.mod.build_querylog_section())
+        # Дефолт ретенции querylog — 24h (инцидент entry-VPS «15G»:
+        # 90d съели 4.1G на диске 15G), statistics — 90d (stats.db компактен)
+        self.assertIn("interval: 24h", self.mod.build_querylog_section())
         self.assertIn("enabled: true", self.mod.build_statistics_section())
+        self.assertIn("interval: 90d", self.mod.build_statistics_section())
+
+    def test_querylog_retention_env_override(self):
+        # Env-override CHIMERA_AGH_*_RETENTION (максимальная кастомизация)
+        import os
+        old = {k: os.environ.get(k) for k in
+               ("CHIMERA_AGH_QUERYLOG_RETENTION",
+                "CHIMERA_AGH_STATISTICS_RETENTION")}
+        try:
+            os.environ["CHIMERA_AGH_QUERYLOG_RETENTION"] = "7d"
+            os.environ["CHIMERA_AGH_STATISTICS_RETENTION"] = "30d"
+            self.assertIn("interval: 7d", self.mod.build_querylog_section())
+            self.assertIn("interval: 30d", self.mod.build_statistics_section())
+            # Неверное значение → дефолт (не падаем: DNS важнее строгости)
+            os.environ["CHIMERA_AGH_QUERYLOG_RETENTION"] = "365d"
+            self.assertIn("interval: 24h", self.mod.build_querylog_section())
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1337,7 +1361,8 @@ schema_version: 29
         self.assertIn("adguardteam.github.io/AdGuardSDNSFilter", text)
         self.assertIn("big.oisd.nl/", text)
         self.assertIn("querylog:", text)
-        self.assertIn("interval: 2160h", text)           # 90 дней
+        self.assertIn("interval: 24h", text)            # querylog 24h (инцидент entry-VPS «15G»)
+        self.assertIn("interval: 90d", text)            # statistics 90d (stats.db компактен)
         self.assertIn("statistics:", text)
         self.assertIn("language: ru", text)
 
