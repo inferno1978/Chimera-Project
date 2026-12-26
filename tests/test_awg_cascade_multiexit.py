@@ -140,6 +140,12 @@ class _CascadeTestBase(unittest.TestCase):
             # production dispatcher during root test runs
             patch.object(awg_cascade_lb, "lb_dispatcher_remove",
                          MagicMock()),
+            # hermetic (урок msk 26.12): failover_check теперь зовёт
+            # lb_policy_rules_ensure (self-heal policy-правил) ДО
+            # LB-ветки — без мока root-прогон на живой ноде добавлял бы
+            # РЕАЛЬНЫЕ ip rule из тестовых state
+            patch.object(awg_cascade_lb, "lb_policy_rules_ensure",
+                         MagicMock(return_value=True)),
             # FIX 11.11 (TG-герметичность): failover_check/notify-пути
             # шлют РЕАЛЬНЫЕ уведы (tg_notify_event) — root-прогон на
             # ноде отправлял юзеру боевые TG из тестов; единый шов

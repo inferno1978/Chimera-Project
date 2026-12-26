@@ -19,6 +19,10 @@ Unit-тесты балансировки мульти-exit каскада (chime
  9. awgs_cascade_failover_check — диспетчеризация в lb_health_tick
  10. B4-интеграция: cascade_mark_sync → lb_hook_sync; nft-сплит с awg2..N;
      _nft_ifaces форма iifname { ... }
+ 11. lb_policy_rules_expected/ensure — self-heal policy-routing правил
+     (fwmark→table; урок msk 22-26.12.2026: потеря невидима для handshake/
+     mangle-чеков, каскад молча падает в main) + проверяемые rule-add в
+     lb_dispatcher_install (молчаливый провал add = невидимая смерть)
 """
 from __future__ import annotations
 
@@ -915,6 +919,18 @@ class TestRulesInSyncCanonical(_LbTestBase):
 
 
 class TestFailoverDispatch(_LbTestBase):
+    def setUp(self):
+        super().setUp()
+        # failover_check теперь зовёт lb_policy_rules_ensure ДО LB-ветки
+        # (self-heal policy-правил) — мокаем шов: юнит-прогон не должен
+        # трогать реальные ip rule раннера (герметичность при root-прогоне
+        # на живой ноде — тот же класс, что lb_dispatcher_remove в
+        # test_awg_cascade_multiexit._CascadeTestBase)
+        p = patch.object(self.lb, "lb_policy_rules_ensure",
+                         return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_dispatches_to_lb_tick(self):
         st = self._lb_state(n=3)
         self._write_state(st)
@@ -933,6 +949,177 @@ class TestFailoverDispatch(_LbTestBase):
                           return_value=10):
             self.assertEqual(self.cascade.awgs_cascade_failover_check(), "ok")
         m.assert_not_called()
+
+
+# ── 9b. Policy-rules self-heal (урок msk 22-26.12.2026) ──────────────────────
+
+class TestPolicyRulesEnsure(_LbTestBase):
+    """Потеря ip rule fwmark→table НЕВИДИМА для handshake/mangle-чеков
+    (mangle синхронен, туннели живы) — каскад молча падает в main: v4
+    прямой выход (deanon), v6 drop в WARP. ensure сверяет живые правила
+    с ожидаемыми и добавляет только отсутствующие (идемпотентно)."""
+
+    _V4_BASE = ("0:\tfrom all lookup local\n"
+                "32766:\tfrom all lookup main\n"
+                "32767:\tfrom all lookup default\n")
+
+    @staticmethod
+    def _mkrun(v4_out="", v6_out="", fail_add=False):
+        """Мок _run: show → canned stdout, add → rc=0/1."""
+        def fake_run(argv, capture=False, **kw):
+            r = MagicMock()
+            if "show" in argv and argv[:2] == ["ip", "rule"]:
+                r.returncode = 0
+                r.stdout = v4_out
+            elif "show" in argv and argv[:3] == ["ip", "-6", "rule"]:
+                r.returncode = 0
+                r.stdout = v6_out
+            else:
+                r.returncode = 1 if fail_add else 0
+                r.stdout = ""
+            r.stderr = ("RTNETLINK answers: Operation not permitted"
+                        if fail_add else "")
+            return r
+        return fake_run
+
+    # ── expected (чистая функция) ─────────────────────────────────────
+
+    def test_expected_lb_v4_all_slots(self):
+        st = self._lb_state(n=3, v6=False)
+        self.assertEqual(self.lb.lb_policy_rules_expected(st),
+                         [(False, 0x8201, 2001),
+                          (False, 0x8202, 2002),
+                          (False, 0x8203, 2003)])
+
+    def test_expected_lb_v6_composition_mirror(self):
+        # v6-способен только de → v6-правила только его слоту (зеркало
+        # elif-ветки dispatcher_install: исключённым v6 НЕ ставится)
+        st = self._lb_state(n=3, v6=True)
+        st["lb"]["v6_exits"] = ["de"]
+        exp = self.lb.lb_policy_rules_expected(st)
+        self.assertIn((True, 0x8201, 2001), exp)
+        self.assertNotIn((True, 0x8202, 2002), exp)
+        self.assertNotIn((True, 0x8203, 2003), exp)
+        for mark, table in ((0x8201, 2001), (0x8202, 2002),
+                            (0x8203, 2003)):
+            self.assertIn((False, mark, table), exp)
+
+    def test_expected_single_exit_form(self):
+        st = self._lb_state(n=1)          # lb_mode=False при n=1
+        self.assertEqual(self.lb.lb_policy_rules_expected(st),
+                         [(False, 0x8200, 2000)])
+        st["allow_ipv6_tunnel"] = True
+        self.assertEqual(self.lb.lb_policy_rules_expected(st),
+                         [(False, 0x8200, 2000), (True, 0x8200, 2000)])
+
+    # ── line parser ───────────────────────────────────────────────────
+
+    def test_line_ok_exact_tokens(self):
+        ok = "0:\tfrom all fwmark 0x8201 lookup 2001"
+        self.assertTrue(self.lb._policy_rule_line_ok(ok, 0x8201, 2001))
+        self.assertFalse(self.lb._policy_rule_line_ok(ok, 0x8202, 2002))
+        self.assertFalse(self.lb._policy_rule_line_ok(ok, 0x8201, 2002))
+        # надстроки НЕ матчатся (подстрочный поиск ловил бы ложные)
+        self.assertFalse(self.lb._policy_rule_line_ok(
+            "0:\tfrom all fwmark 0x82010 lookup 20010", 0x8201, 2001))
+        self.assertFalse(self.lb._policy_rule_line_ok(
+            "32766:\tfrom all lookup main", 0x8201, 2001))
+
+    # ── ensure ────────────────────────────────────────────────────────
+
+    def test_ensure_all_present_noop(self):
+        st = self._lb_state(n=3, v6=True)
+        self._write_state(st)
+        v4 = self._V4_BASE + "".join(
+            f"0:\tfrom all fwmark {m:#x} lookup {t}\n"
+            for m, t in ((0x8201, 2001), (0x8202, 2002), (0x8203, 2003)))
+        v6 = "".join(
+            f"0:\tfrom all fwmark {m:#x} lookup {t}\n"
+            for m, t in ((0x8201, 2001), (0x8202, 2002), (0x8203, 2003)))
+        with patch.object(self.lb, "_run",
+                          side_effect=self._mkrun(v4, v6)) as m_run:
+            self.assertTrue(self.lb.lb_policy_rules_ensure())
+        self.assertFalse(any("add" in c for c in m_run.call_args_list))
+
+    def test_ensure_adds_missing(self):
+        st = self._lb_state(n=3, v6=True)
+        self._write_state(st)
+        added = []
+
+        def fake_run(argv, capture=False, **kw):
+            r = MagicMock()
+            r.returncode = 0
+            r.stderr = ""
+            if "show" in argv:
+                r.stdout = self._V4_BASE     # живых fwmark-правил нет
+            else:
+                r.stdout = ""
+                added.append(list(argv))
+            return r
+
+        with patch.object(self.lb, "_run", side_effect=fake_run), \
+             patch.object(self.lb, "_notify") as m_notify:
+            self.assertFalse(self.lb.lb_policy_rules_ensure())
+        self.assertEqual(len(added), 6)       # 3 v4 + 3 v6
+        self.assertIn(["ip", "rule", "add", "fwmark", "0x8201",
+                       "lookup", "2001"], added)
+        self.assertIn(["ip", "-6", "rule", "add", "fwmark", "0x8203",
+                       "lookup", "2003"], added)
+        m_notify.assert_called_once()
+
+    def test_ensure_add_failure_warns_and_reports(self):
+        st = self._lb_state(n=3, v6=False)
+        self._write_state(st)
+        warned = []
+        with patch.object(self.lb, "_run",
+                          side_effect=self._mkrun(self._V4_BASE,
+                                                  fail_add=True)), \
+             patch.object(self.lb, "_warn",
+                          side_effect=lambda m: warned.append(m)), \
+             patch.object(self.lb, "_notify"):
+            self.assertFalse(self.lb.lb_policy_rules_ensure())
+        # каждый невставший add — отдельный WARN (не молчим)
+        self.assertEqual(len([w for w in warned
+                              if "НЕ встал" in w]), 3)
+
+    def test_ensure_not_entry_noop(self):
+        st = self._lb_state(n=3)
+        st["cascade_role"] = "exit"
+        self._write_state(st)
+        with patch.object(self.lb, "_run") as m_run:
+            self.assertTrue(self.lb.lb_policy_rules_ensure())
+        m_run.assert_not_called()
+
+    def test_ensure_empty_show_means_all_missing(self):
+        # «ip rule show» пустой/упал → считаем всё потерянным (каскад
+        # без правил = deanon; перестраховка в сторону восстановления)
+        st = self._lb_state(n=2, v6=False)
+        self._write_state(st)
+        with patch.object(self.lb, "_run", side_effect=self._mkrun()), \
+             patch.object(self.lb, "_notify"):
+            self.assertFalse(self.lb.lb_policy_rules_ensure())
+
+    # ── dispatcher_install: провал rule-add больше не молчит ──────────
+
+    def test_dispatcher_install_warns_on_rule_add_fail(self):
+        st = self._lb_state(n=2)
+        self._write_state(st)
+
+        def fake_run(argv, capture=False, **kw):
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = ""
+            r.stderr = "RTNETLINK answers: Invalid argument"
+            if argv[:1] == ["bash"] and "rule add" in argv[-1]:
+                r.returncode = 1
+            return r
+
+        warned = []
+        with patch.object(self.lb, "_run", side_effect=fake_run), \
+             patch.object(self.lb, "_warn",
+                          side_effect=lambda m: warned.append(m)):
+            self.assertFalse(self.lb.lb_dispatcher_install())
+        self.assertTrue(any("ip rule add failed" in w for w in warned))
 
 
 # ── 10. B4-интеграция ────────────────────────────────────────────────────────

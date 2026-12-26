@@ -1937,6 +1937,18 @@ def awgs_cascade_failover_check() -> str:
         return "not-entry"
     exits = _awgs_cascade_exits_load()
 
+    # Self-heal policy-routing правил (урок msk 22-26.12.2026: потеря
+    # fwmark→table правил НЕВИДИМА для handshake/mangle-чеков — трафик
+    # молча падает в main: v4 прямой выход (RU-IP, deanon), v6 drop в
+    # WARP; на проблемной ноде каскад так молчал днями). До LB-ветки:
+    # покрывает оба режима (LB per-slot / single-exit). Идемпотентно,
+    # добавляет только отсутствующие.
+    try:
+        from .awg_cascade_lb import lb_policy_rules_ensure
+        lb_policy_rules_ensure(state)
+    except Exception:
+        pass
+
     # LB-режим: вместо single-exit failover — health-тик диспетчера
     try:
         from . import awg_cascade_lb as _lbm

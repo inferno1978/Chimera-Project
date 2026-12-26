@@ -1,3 +1,36 @@
+# v53: +10 тестов — fix(awg-cascade-policy): self-heal policy-routing
+# правил fwmark→table — потеря правил НЕВИДИМА для health-чеков (инцидент
+# entry-ноды msk 91.224.x 22-26.12.2026: «AWG-91 Cascade — Не отвечает»
+# в панели роутера; в рантайме исчезли ip rule fwmark 0x8201-0x8203 →
+# таблицы 2001-2003 v4+v6, при этом туннели живы / handshake свежий /
+# mangle awg_lb(-6) синхронен — _rules_in_sync сверяет только хвост
+# диспетчера. Трафик молча падал в main: v4 — прямой выход RU-IP
+# (deanon) вместо каскада, v6 — в wg-warp с ненатированным ULA → drop
+# Cloudflare → доменные health-пробы балансёра висели). НИЧЕГО в рантайме
+# не гарантирует и не сверяет policy-правила: бут-скрипт ставит их один
+# раз, lb_dispatcher_install переустанавливает при ребалансе
+# fire-and-forget (провал add молчит), ежеминутный тик их не проверяет.
+# ТРИ слоя фикса: (1) lb_policy_rules_expected (чистая) — ожидаемый
+# состав: LB per-slot (v4 всем слотам, v6 — v6-составу; зеркало п.5
+# dispatcher_install включая elif-исключение), single-exit — fwmark
+# каскада → table 2000 (+v6 при allow_ipv6_tunnel; зеркало
+# apply_iptables); (2) lb_policy_rules_ensure — ежеминутный self-heal из
+# awgs_cascade_failover_check ДО LB-ветки (покрывает оба режима):
+# сверка живых ip rule / ip -6 rule с ожидаемыми (токенный парсер
+# _policy_rule_line_ok — надстроки не матчатся), добавление ТОЛЬКО
+# отсутствующих (идемпотентно), WARN/INFO в лог + TG-увед при лечении;
+# role != entry — no-op; (3) lb_dispatcher_install: per-slot rule-add
+# теперь с проверкой rc — провал = ok=False + WARN (молчаливая потеря
+# правила = невидимая смерть каскада). test_awg_cascade_lb (п.11 докстринга):
+# expected (LB v4 / v6-состав / single-exit), парсер (точные токены),
+# ensure (noop / добавление 3v4+3v6 + notify once / провал add → WARN
+# на каждый / exit-role → без exec / пустой show → всё потеряно),
+# dispatcher_install WARN на провал rule-add. Герметичность (класс
+# lb_dispatcher_remove из FIX 11.11): мок шва lb_policy_rules_ensure в
+# TestFailoverDispatch + _CascadeTestBase (test_awg_cascade_multiexit) —
+# root-прогон тестов на живой ноде не должен ставить РЕАЛЬНЫЕ ip rule из
+# тестовых state. Прогоны на живой ноде: lb+multiexit 171 passed;
+# awg-cascade/31/extra_foreign 86 passed; awg-семейство целиком — зелёное.
 # v52: +51 тест — feat(warp-exit-guard): Exit-WARP Guard — автопилот
 # туннеля «Exit за Cloudflare WARP» на Exit-нодах (Настройки сети → G,
 # 23.12.2026). Инцидент-мотиватор: нода 2.26.х — ребут → wg-quick

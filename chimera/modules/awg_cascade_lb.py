@@ -674,9 +674,14 @@ def lb_dispatcher_install(state: Optional[dict] = None) -> bool:
               "table", str(table)])
         _run(["ip", "route", "replace", "default", "via", f"{base}.1",
               "dev", iface, "table", str(table)])
-        _run(["bash", "-c",
-              f"while ip rule del fwmark {mark:#x} lookup {table} 2>/dev/null; do :; done; "
-              f"ip rule add fwmark {mark:#x} lookup {table}"])
+        # урок msk 26.12: результат add НЕ игнорируем — молчаливая
+        # потеря правила = невидимая смерть каскада (трафик в main)
+        r = _run(["bash", "-c",
+                  f"while ip rule del fwmark {mark:#x} lookup {table} 2>/dev/null; do :; done; "
+                  f"ip rule add fwmark {mark:#x} lookup {table}"], capture=True)
+        if r.returncode != 0:
+            ok = False
+            _warn(f"per-slot ip rule add failed ({name}, v4): {r.stderr}")
         # легаси-TCPMSS этой пары (любые --set-mss, напр. 1140) снять
         # перед установкой актуальных — _check_or_add их не трогает
         _purge_pair_tcpmss(iface, False)
@@ -721,9 +726,12 @@ def lb_dispatcher_install(state: Optional[dict] = None) -> bool:
                     _warn(f"per-slot v6 rule failed ({name}): {spec}")
             _run(["ip", "-6", "route", "replace", "default", "dev", iface,
                   "table", str(table)])
-            _run(["bash", "-c",
-                  f"while ip -6 rule del fwmark {mark:#x} lookup {table} 2>/dev/null; do :; done; "
-                  f"ip -6 rule add fwmark {mark:#x} lookup {table}"])
+            r = _run(["bash", "-c",
+                      f"while ip -6 rule del fwmark {mark:#x} lookup {table} 2>/dev/null; do :; done; "
+                      f"ip -6 rule add fwmark {mark:#x} lookup {table}"], capture=True)
+            if r.returncode != 0:
+                ok = False
+                _warn(f"per-slot ip rule add failed ({name}, v6): {r.stderr}")
         elif v6_on:
             # слот вне v6-состава: убрать ранее поставленную v6-инфраструктуру
             # (маркированный v6 не должен попадать в туннель без NAT66)
@@ -1195,6 +1203,111 @@ def _rules_in_sync(lb: dict, v6: bool) -> bool:
         if want not in live:
             return False
     return True
+
+
+def _policy_rule_line_ok(line: str, mark: int, table: int) -> bool:
+    """Точная проверка строки «ip rule»: fwmark/lookup — соседние токены.
+
+    Подстрочный поиск («fwmark 0x8201» in line) ловит ложные срабатывания
+    на чужие марки-надстроки; токенная проверка — нет.
+    """
+    toks = line.split()
+    try:
+        i = toks.index("fwmark")
+        j = toks.index("lookup")
+    except ValueError:
+        return False
+    return (i + 1 < len(toks) and toks[i + 1] == f"{mark:#x}"
+            and j + 1 < len(toks) and toks[j + 1] == str(table))
+
+
+def lb_policy_rules_expected(state: Optional[dict] = None) -> list:
+    """Ожидаемые policy-правила каскада: [(v6, mark, table), ...] (чистая).
+
+    Зеркалит установщиков БИТ-В-БИТ (иначе self-heal будет холостым):
+      LB     — per-slot: v4 каждому слоту, v6 — слотам v6-состава
+               (v6_on = allow_ipv6_tunnel + lb.v6_slots_on; v6_exits
+               пусто = все) — как lb_dispatcher_install п.5, включая
+               elif-ветку исключения слота из v6;
+      single — fwmark каскада → table 2000 (v4; v6 при
+               allow_ipv6_tunnel) — как _awgs_cascade_apply_iptables.
+    """
+    if state is None:
+        state = awgs_state_load()
+    out: list = []
+    if lb_is_on(state):
+        slots = lb_slot_map(state)
+        lb = _lb_tree(state)
+        v6_on = bool(state.get("allow_ipv6_tunnel")) and bool(
+            lb.get("v6_slots_on", True))
+        v6_set = set(lb.get("v6_exits") or [])
+        for name, info in slots.items():
+            out.append((False, info["mark"], info["table"]))
+            if v6_on and (not v6_set or name in v6_set):
+                out.append((True, info["mark"], info["table"]))
+    else:
+        out.append((False, AWGS_CASCADE_FWMARK, AWGS_LB_TABLE_BASE))
+        if state.get("allow_ipv6_tunnel"):
+            out.append((True, AWGS_CASCADE_FWMARK, AWGS_LB_TABLE_BASE))
+    return out
+
+
+def lb_policy_rules_ensure(state: Optional[dict] = None) -> bool:
+    """Self-heal policy-routing правил каскада (ip rule fwmark→table).
+
+    Урок msk 22-26.12.2026: fwmark-правила каскада могут исчезнуть
+    (частичный install при churn-е LB, v6-исключение слота, внешний
+    фактор) — и это НЕВИДИМО для всех health-чеков: туннели подняты,
+    handshake свежий, mangle-цепочки синхронны (_rules_in_sync смотрит
+    только хвост диспетчера). Трафик при этом молча падает в main:
+    v4 — прямой выход (RU-IP, deanon), v6 — в WARP с ненатированным
+    ULA-источником (drop). Сверяем живые ip rule с ожидаемыми по составу
+    (lb_policy_rules_expected) и добавляем ТОЛЬКО отсутствующие —
+    идемпотентно, безопасно при повторах. Вызывается ежеминутным
+    failover-тиком ДО LB-ветки — покрывает оба режима. Возвращает True,
+    если всё уже на месте (ничего не делали).
+    """
+    if state is None:
+        state = awgs_state_load()
+    if state.get("cascade_role") != "entry":
+        return True                     # не entry — policy-правил не ждём
+    expected = lb_policy_rules_expected(state)
+    if not expected:
+        return True
+    live = {False: "", True: ""}
+    for v6 in (False, True):
+        if any(e[0] == v6 for e in expected):
+            r = _run((["ip", "-6"] if v6 else ["ip"]) + ["rule", "show"],
+                     capture=True)
+            live[v6] = r.stdout or ""
+    missing = [
+        (v6, mark, table)
+        for v6, mark, table in expected
+        if not any(_policy_rule_line_ok(ln, mark, table)
+                   for ln in live[v6].splitlines())
+    ]
+    if not missing:
+        return True
+    n_v4 = sum(1 for m in missing if not m[0])
+    n_v6 = len(missing) - n_v4
+    _warn(f"policy-rules: потеряно {len(missing)} пр.(о) fwmark→table "
+          f"(v4: {n_v4}, v6: {n_v6}) — health-чеки этого не видят, "
+          f"трафик падает в main; восстанавливаю self-heal'ом")
+    for v6, mark, table in missing:
+        r = _run((["ip", "-6"] if v6 else ["ip"]) + [
+            "rule", "add", "fwmark", f"{mark:#x}", "lookup", str(table)],
+            capture=True)
+        if r.returncode != 0:
+            _warn(f"policy-rules: add НЕ встал ({'v6' if v6 else 'v4'} "
+                  f"{mark:#x} → {table}): {r.stderr}")
+        else:
+            _info(f"policy-rules: восстановлено {'v6' if v6 else 'v4'} "
+                  f"{mark:#x} → table {table}")
+    _notify(f"AWG-каскад: policy-routing правила (fwmark→table) были "
+            f"потеряны — v4: {n_v4}, v6: {n_v6}. Восстановлены "
+            f"self-heal'ом (урок msk 26.12: потеря невидима для "
+            f"health-чеков, трафик молча падает в main)")
+    return False
 
 
 def lb_health_tick() -> str:
