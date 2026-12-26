@@ -2517,7 +2517,7 @@ def _xray_do_upgrade(tag: str, is_prerelease: bool = False) -> bool:
     # Релиз v26.12.22 удалил vnext/servers-обёртки outbound-ов (vless/vmess/
     # trojan/ss/socks/http) — мигрированы в flat "settings". Инбаунды и
     # freedom/blackhole релизом не тронуты. Инцидент 23.12.2026 (эталон
-    # vds13195): обновление 26.11.9 → 26.12.22 падало на «ТЕСТ КОНФИГА
+    # vds-эталон): обновление 26.11.9 → 26.12.22 падало на «ТЕСТ КОНФИГА
     # НЕ ПРОШЁЛ» («The feature VLESS outbound "settings.vnext" has been
     # removed and migrated to flat "settings"») и откатывало бинарник.
     # Мигрируем ДО теста; при провале теста (любой причине) откатывается

@@ -26,7 +26,10 @@ Unit-тесты для chimera/modules/warp.py.
      _selective_diag_advice (разделение «эндпоинт мёртв» ≠ «сервис
      отвергает выходной IP Cloudflare»), _selective_diag_targets.
  10. BUG 1.4 — резолвер SELECTIVE: _doh_resolve_domain (DoH-первым, все
-     A-записи, fallback), _resolve_domains_detailed (честные отказы),
+     A-записи, fallback), _resolve_domain_ipv4 (UNION ответов DoH +
+     системного резолвера — Xray резолвит локальным 127.0.0.1:53, и на
+     Google Anycast множества расходятся; баг-репорт 26.12.2026),
+     _resolve_domains_detailed (честные отказы),
      _warp_apply_selective_mode (полный/частичный отказ резолва — явные
      предупреждения, не тихий «успех»), _standalone_sync (лог действий,
      консервативность: полный отказ — маршруты не трогаем, частичный — не
@@ -1029,6 +1032,47 @@ class TestResolveHardening(_ProbeCase):
             ips, err = self.warp._resolve_domain_ipv4("ai.example")
         self.assertEqual(ips, ["203.0.113.30"])
         self.assertIsNone(err)
+
+    def test_union_doh_and_system_answers(self):
+        """РЕГРЕССИЯ (баг-репорт 26.12.2026): DoH 1.1.1.1 и системный
+        резолвер (которым РЕАЛЬНО резолвит Xray — dns.servers, типично
+        127.0.0.1:53) расходятся на Google Anycast (7 из 30 доменов
+        google_ai) → /32-маршруты обязаны покрывать ОБА множества:
+        Xray звонит по локальным ответам, DoH добавляет полноту.
+        Раньше DoH-ответ полностью заменял системный — трафик тихо
+        уходил мимо wg-warp (REGION: RU → REFUSED 1060)."""
+        body = json.dumps({"Status": 0,
+                           "Answer": [{"type": 1, "data": "203.0.113.10"}]})
+        runner = self._curl_runner({"1.1.1.1/dns-query": (0, body)})
+        gai = [(2, 1, 6, "", ("203.0.113.99", 0))]   # ДРУГАЯ подсеть локально
+        with patch.object(self.warp, "_run", runner), \
+                patch.object(self.warp.socket, "getaddrinfo", return_value=gai):
+            ips, err = self.warp._resolve_domain_ipv4("ai.example")
+        self.assertIsNone(err)
+        self.assertEqual(ips, ["203.0.113.10", "203.0.113.99"])
+
+    def test_union_dedupes_overlapping_answers(self):
+        body = json.dumps({"Status": 0, "Answer": [
+            {"type": 1, "data": "203.0.113.10"},
+            {"type": 1, "data": "203.0.113.11"},
+        ]})
+        runner = self._curl_runner({"1.1.1.1/dns-query": (0, body)})
+        gai = [(2, 1, 6, "", ("203.0.113.11", 0))]   # пересечение множеств
+        with patch.object(self.warp, "_run", runner), \
+                patch.object(self.warp.socket, "getaddrinfo", return_value=gai):
+            ips, err = self.warp._resolve_domain_ipv4("ai.example")
+        self.assertIsNone(err)
+        self.assertEqual(ips, ["203.0.113.10", "203.0.113.11"])
+
+    def test_union_both_sources_dead_reports_both(self):
+        runner = self._curl_runner({})
+        with patch.object(self.warp, "_run", runner), \
+                patch.object(self.warp.socket, "getaddrinfo",
+                             side_effect=OSError("Name or service not known")):
+            ips, err = self.warp._resolve_domain_ipv4("ai.example")
+        self.assertEqual(ips, [])
+        self.assertIn("DoH", err)
+        self.assertIn("Name or service not known", err)
 
     def test_resolve_failure_reported(self):
         """DoH мертвы + getaddrinfo gaierror → честная причина отказа."""

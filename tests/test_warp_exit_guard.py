@@ -716,7 +716,9 @@ class TestInstallAndHeader(unittest.TestCase):
         cfg = weg.load_config()
         cfg["enabled"] = False
         weg.save_config(cfg)
-        self.assertEqual(weg.header_payload()["text"], "Guard: выкл")
+        # 39f0719: header_payload отдаёт ТОЛЬКО значение (метку «Guard: »
+        # рисует потребитель) — иначе двойной префикс «Guard: Guard:»
+        self.assertEqual(weg.header_payload()["text"], "выкл")
 
 
 class TestCoreMenuIntegration(unittest.TestCase):

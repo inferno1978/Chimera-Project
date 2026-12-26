@@ -8,7 +8,8 @@ Architecture (Option D):
   1. WARP must be installed and wg-warp interface up (warp.py).
   2. `ip rule add from <warp_ip> table 301` + `ip route add default dev wg-warp table 301`
      -> kernel routes any packet with source IP = warp_ip through wg-warp.
-  3. Xray outbound: {"protocol":"freedom","tag":"warp","settings":{"sendThrough":"<warp_ip>"}}
+  3. Xray outbound: {"protocol":"freedom","tag":"warp","sendThrough":"<warp_ip>"}
+     (sendThrough — корневое поле outbound; в settings ядро его игнорирует)
   4. Xray routing rule: domain:[youtube.com,...] -> outboundTag:"warp"
   5. Xray calls freedom -> connect() with source IP = warp_ip -> kernel table 301 -> wg-warp -> Cloudflare -> YouTube.
 

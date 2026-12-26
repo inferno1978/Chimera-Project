@@ -377,7 +377,8 @@ def run_once(apply: bool = True) -> dict:
                        ensure_ascii=False))
 
         from chimera.modules.domain_strategy import (
-            apply_domain_strategy_to_config, resolve_outbound_strategy,
+            apply_domain_strategy_to_config, managed_freedom_skip_tags,
+            resolve_outbound_strategy,
         )
         target = resolve_outbound_strategy("", alive)
 
@@ -394,7 +395,10 @@ def run_once(apply: bool = True) -> dict:
             _mark({"action": "bad-config", "ts": _ts()})
             return {"action": "bad-config"}
 
-        changes = apply_domain_strategy_to_config(config, target)
+        # skip_tags: кастомные outbound'ы и warp не затираем (владелец/модуль
+        # управляет их стратегией — баг-репорт 26.12.2026)
+        changes = apply_domain_strategy_to_config(
+            config, target, skip_tags=managed_freedom_skip_tags())
         if changes and target == "UseIPv6v4" and live_streak < SWITCH_STREAK:
             # флап-защита: v6 «жив» меньше SWITCH_STREAK проб подряд —
             # остаёмся на UseIPv4, поднимем когда v6 стабилен

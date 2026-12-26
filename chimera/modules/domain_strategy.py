@@ -13,7 +13,11 @@ UseIPv6v4), IPv6 на хостинге отвалился. Xray продолжа
 переустановки: перевести исходящие на UseIPv4.
 
 ЧТО ПРАВИТСЯ (apply_domain_strategy_to_config):
-  • freedom-outbound'ы (direct / direct-local, кроме xray-stats-api):
+  • freedom-outbound'ы (direct / direct-local, кроме xray-stats-api и
+    управляемых тегов — см. managed_freedom_skip_tags(): кастомные
+    outbound'ы custom_outbounds и тег warp модуля youtube_warp_route;
+    их стратегия принадлежит владельцу/модулю, глобальная смена её
+    не затирает):
     ДУАЛ-ЗАПИСЬ domainStrategy — и в settings.domainStrategy (легаси-форма),
     и в streamSettings.sockopt.domainStrategy (каноничная форма для Xray
     26.9.30+); существующие ключи sockopt (mark/tfo/tcpFastOpen/…) — мержатся,
@@ -269,7 +273,8 @@ def set_freedom_domain_strategy(ob: dict[str, Any],
     Пишет settings.domainStrategy (легаси, живёт до удаления в Xray) И
     streamSettings.sockopt.domainStrategy (канонично с 26.9.30+).
     Существующие ключи sockopt (mark, tcpFastOpen, …) и settings
-    (sendThrough, …) мержатся, не затираются.
+    мержатся, не затираются; корневое поле outbound sendThrough не
+    трогается вовсе (привязка источника — не стратегия).
 
     :return: True, если хоть одно поле изменилось.
     """
@@ -305,41 +310,82 @@ def make_freedom_outbound(tag: str, domain_strategy: str,
     идентично на любом ядре (см. докстринг модуля).
 
     :param mark: fwmark (AWG policy routing) — мержится в sockopt.
-    :param send_through: привязка source-адреса (settings.sendThrough).
+    :param send_through: привязка source-адреса — КОРНЕВОЕ поле
+        outbound («sendThrough» рядом с protocol/tag), НЕ settings:
+        ядро (проверено 26.12.22 cb0b20e живым сравнением) молча
+        игнорирует settings.sendThrough — `xray run -test` проходит,
+        но привязка не работает, трафик уходит мимо туннеля с IP
+        хоста (баг-репорт 26.12.2026: WARP-v6 «warp=off colo=FRA»).
     """
     settings: dict[str, Any] = {"domainStrategy": domain_strategy}
-    if send_through is not None:
-        settings["sendThrough"] = send_through
     sockopt: dict[str, Any] = {"domainStrategy": domain_strategy}
     if mark is not None:
         sockopt["mark"] = mark
-    return {
+    out: dict[str, Any] = {
         "protocol": "freedom",
         "tag": tag,
         "settings": settings,
         "streamSettings": {"sockopt": sockopt},
     }
+    if send_through is not None:
+        out["sendThrough"] = send_through
+    return out
+
+
+def managed_freedom_skip_tags() -> set:
+    """
+    Теги freedom-outbound'ов, чья domainStrategy НЕ трогается глобальной
+    сменой стратегии (меню «Настройки сети → 6», v6_adaptive, chain_nodes).
+
+    Принадлежат владельцам, а не глобальной политике ноды:
+      • кастомные outbound'ы (custom_outbounds.co_state_tags()) —
+        например direct-v4/warp-v6 с осознанным пином стратегии;
+      • YouTube→WARP (youtube_warp_route.py, тег «warp») — стратегию и
+        sendThrough пересчитывает сам модуль по состоянию туннеля.
+
+    Ленивый импорт — без цикла (custom_outbounds импортирует
+    domain_strategy на уровне модуля; на момент вызова оба загружены).
+    Ошибка чтения state → пустое множество (custom_outbounds недоступен
+    не должен ронять смену стратегии).
+    """
+    tags: set = set()
+    try:
+        from chimera.modules.custom_outbounds import co_state_tags
+        tags |= {t for t in co_state_tags() if t}
+    except Exception:
+        pass
+    tags.add("warp")
+    return tags
 
 
 def apply_domain_strategy_to_config(config: dict[str, Any],
-                                    new_ds: str) -> list[str]:
+                                    new_ds: str,
+                                    skip_tags: "set | None" = None) -> list[str]:
     """
     Патчит config.json (в in-place) под новую domainStrategy.
 
     :param config: разобранный JSON конфига Xray (mutated)
     :param new_ds: UseIPv6v4 | UseIPv4v6 | UseIP | UseIPv4
+    :param skip_tags: теги freedom-outbound'ов, чью стратегию не трогаем
+        (managed_freedom_skip_tags() — кастомные outbound'ы и warp;
+        глобальная смена не должна затирать осознанные пины владельца,
+        баг-репорт 26.12.2026: после смены «Настройки сети → 6» у
+        direct-v4/warp-v6 перезаписывалась strategy → WARP-схема
+        молча ломалась)
     :return: список человекочитаемых изменений (для лога меню); пустой —
              конфиг уже соответствовал стратегии.
     """
     changes: list[str] = []
+    skip = set(skip_tags or ())
 
-    # 1) freedom-outbound'ы (кроме служебного xray-stats-api) — дуал-запись
+    # 1) freedom-outbound'ы (кроме служебного xray-stats-api и
+    #    управляемых модулями тегов) — дуал-запись
     for ob in config.get("outbounds", []) or []:
         if not isinstance(ob, dict) or ob.get("protocol") != "freedom":
             continue
-        if ob.get("tag") in NON_STRATEGY_FREEDOM_TAGS:
-            continue
         _tag = ob.get("tag", "?")
+        if _tag in NON_STRATEGY_FREEDOM_TAGS or _tag in skip:
+            continue
         if set_freedom_domain_strategy(ob, new_ds):
             changes.append(
                 f"outbound «{_tag}»: domainStrategy → {new_ds} "

@@ -13,8 +13,10 @@ Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.
   3. _build_conf_from_account: Table=off инжектится, Endpoint
      подменяется, ошибка wgcf → ("", причина).
   4. slot_activate: бэкап создаётся (и ротация бэкапов), syncconf-ветка
-     (iface существует), restart-ветка, handshake-таймаут → откат
-     бэкапа, активный аккаунт попадает в state.
+     (iface существует) + синхронизация адресов после syncconf (v6
+     аккаунта уникален — syncconf его не переносит, баг-репорт
+     26.12.2026), restart-ветка, handshake-таймаут → откат бэкапа,
+     активный аккаунт попадает в state.
   5. rotate_active: cooldown-запрет → no-op; перебор аккаунтов при
      отвергнутом IP (второй принят); record_rotation/bump_generation по
      кандидату; пустой vault без auto_register.
@@ -85,6 +87,26 @@ PublicKey = FIXTUREPUBLICKEYwarpooltesttesttesttesttes=
 AllowedIPs = 0.0.0.0/0
 Endpoint = engage.cloudflareclient.com:2408
 """
+
+#: Профиль wgcf с IPv6 (как у реальных аккаунтов: v4 общий, v6 уникален)
+WG_PROFILE_CONF_V6 = """[Interface]
+PrivateKey = FIXTUREPRIVATEKEYwarpooltesttesttesttesttes=
+Address = 172.16.0.2/32, 2606:4700:110:8a38:aaaa:bbbb:cccc:dddd/128
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = FIXTUREPUBLICKEYwarpooltesttesttesttesttes=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = engage.cloudflareclient.com:2408
+"""
+
+#: Текущие адреса wg-warp ДО ротации (v6 предыдущего аккаунта — выжженный)
+CUR_ADDR_STALE_V6 = (
+    "5: wg-warp    inet 172.16.0.2/32 scope global wg-warp\\       "
+    "valid_lft forever preferred_lft forever\n"
+    "5: wg-warp    inet6 2606:4700:110:8135:1111:2222:3333:4444/128 "
+    "scope global wg-warp\\       valid_lft forever preferred_lft forever\n"
+)
 
 WG_CONF_INITIAL = """[Interface]
 PrivateKey = OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD=
@@ -166,6 +188,23 @@ class _GenRun:
                 (Path(cwd) / "wgcf-profile.conf").write_text(self.profile)
             return _cp(cmd, self.gen_rc, stderr=self.gen_err)
         return _cp(cmd, 0)
+
+
+class _AddrRun(_GenRun):
+    """Fake wp._run для slot_activate/_syncconf_addresses: `ip -o addr
+    show` отдаёт текущие адреса интерфейса (аккаунт ДО ротации)."""
+
+    def __init__(self, profile=WG_PROFILE_CONF_V6, cur_addrs="",
+                 addr_rc=0):
+        super().__init__(profile=profile)
+        self.cur_addrs = cur_addrs
+        self.addr_rc = addr_rc
+
+    def __call__(self, cmd, capture=False, check=False, quiet=False,
+                 cwd=None, env=None):
+        if cmd[:4] == ["ip", "-o", "addr", "show"]:
+            return _cp(cmd, self.addr_rc, stdout=self.cur_addrs)
+        return super().__call__(cmd, capture, check, quiet, cwd, env)
 
 
 class _NetRun:
@@ -570,6 +609,58 @@ class TestBuildConf(_PoolCase):
 # ═════════════════════════════════════════════════════════════════════════
 # 4. slot_activate (sequential)
 # ═════════════════════════════════════════════════════════════════════════
+class TestSyncconfAddresses(_PoolCase):
+    """_syncconf_addresses: wg syncconf не переносит Address-строки (это
+    делает wg-quick при поднятии) — живая ротация обязана сама держать
+    адреса интерфейса равными конфигу. Баг-репорт 26.12.2026: v6 аккаунта
+    уникален, старый v6 после syncconf Cloudflare молча дропает."""
+
+    def _run(self, conf_text, cur_addrs, addr_rc=0):
+        conf = self.tmp / "wg-addr.conf"
+        conf.write_text(conf_text)
+        runner = _AddrRun(cur_addrs=cur_addrs, addr_rc=addr_rc)
+        with patch.object(wp, "_run", runner):
+            detail = wp._syncconf_addresses("wg-warp", conf)
+        return detail, runner
+
+    def test_rotates_stale_v6_keeps_common_v4(self):
+        detail, runner = self._run(WG_PROFILE_CONF_V6, CUR_ADDR_STALE_V6)
+        joined = [" ".join(c) for c in runner.cmds]
+        # новый v6 добавлен, старый v6 снят
+        self.assertIn(
+            "ip addr replace 2606:4700:110:8a38:aaaa:bbbb:cccc:dddd/128 "
+            "dev wg-warp", joined)
+        self.assertIn(
+            "ip addr del 2606:4700:110:8135:1111:2222:3333:4444/128 "
+            "dev wg-warp", joined)
+        # общий v4 уже на месте — не трогаем
+        self.assertFalse(any("172.16.0.2" in j for j in joined), joined)
+        self.assertIn("+2606:4700:110:8a38:aaaa:bbbb:cccc:dddd/128", detail)
+        self.assertIn("-2606:4700:110:8135:1111:2222:3333:4444/128", detail)
+
+    def test_no_address_lines_noop(self):
+        detail, runner = self._run("[Interface]\nPrivateKey = X=\n", "")
+        self.assertEqual(detail, "")
+        self.assertEqual(
+            [c for c in runner.cmds if c[:1] == ["ip"]], [])
+
+    def test_missing_file_safe(self):
+        runner = _AddrRun(cur_addrs=CUR_ADDR_STALE_V6)
+        with patch.object(wp, "_run", runner):
+            self.assertEqual(
+                wp._syncconf_addresses("wg-warp", self.tmp / "absent.conf"),
+                "")
+        self.assertFalse(any(c[:1] == ["ip"] for c in runner.cmds))
+
+    def test_addr_show_failure_adds_without_deletes(self):
+        # ip -o addr недоступен (rc≠0) → только добавление: снять чужой
+        # адрес вслепую небезопасно
+        detail, runner = self._run(WG_PROFILE_CONF_V6, "", addr_rc=1)
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertTrue(any("ip addr replace" in j for j in joined), joined)
+        self.assertFalse(any("ip addr del" in j for j in joined), joined)
+
+
 class TestSlotActivate(_PoolCase):
     def _run_activate(self, iface_exists, handshake_val, endpoint="162.159.192.7:2408"):
         ft = _FakeTime()
@@ -609,6 +700,38 @@ class TestSlotActivate(_PoolCase):
         active = self.read_state()["warp_pool"]["active"]
         self.assertEqual(active["file"], "account-01.toml")
         self.assertGreater(active["since"], 0)
+
+    def test_syncconf_rotates_v6_address(self):
+        # РЕГРЕССИЯ (баг-репорт 26.12.2026): wg syncconf не переносит
+        # Address-строки — после живой ротации на wg-warp оставался v6
+        # ПРЕДЫДУЩЕГО аккаунта, Cloudflare дропал новый v6-трафик.
+        # Профиль аккаунта с v6 + текущие адреса интерфейса со старым v6
+        # → активация обязана replace/поменять v6 на месте.
+        ft = _FakeTime()
+        self.make_account("account-01.toml")
+        self.write_state(self.base_pool())
+        wg_conf = self.tmp / "wg-warp.conf"
+        wg_conf.write_text(WG_CONF_INITIAL)
+        runner = _AddrRun(profile=WG_PROFILE_CONF_V6,
+                         cur_addrs=CUR_ADDR_STALE_V6)
+        self.warp_defaults(
+            _wg_iface_exists=lambda iface=None: True,
+            _wg_runtime_endpoint=lambda iface=None: "162.159.192.7:2408",
+            _wg_latest_handshake=lambda iface=None: int(ft.now) + 5,
+        )
+        with patch.object(wp, "_run", runner), \
+                patch.object(wp, "time", ft):
+            res = wp.slot_activate("account-01.toml")
+        self.assertTrue(res["ok"], res)
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertIn(
+            "ip addr replace 2606:4700:110:8a38:aaaa:bbbb:cccc:dddd/128 "
+            "dev wg-warp", joined)
+        self.assertIn(
+            "ip addr del 2606:4700:110:8135:1111:2222:3333:4444/128 "
+            "dev wg-warp", joined)
+        self.assertIn("+2606:4700:110:8a38:aaaa:bbbb:cccc:dddd/128",
+                      res["detail"])
 
     def test_restart_branch_when_iface_missing(self):
         res, runner, wg_conf, ft = self._run_activate(

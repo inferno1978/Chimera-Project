@@ -76,7 +76,8 @@ from chimera.modules.agh_probe import agh_dns_available
 # TFO (TCP Fast Open): централизованная настройка, дефолт ВЫКЛЮЧЕН
 # (инцидент 28.08.2026 — DPI резал data-in-SYN, см. tfo_settings.py)
 from chimera.modules.domain_strategy import (
-    apply_domain_strategy_to_config, is_domain_address, make_freedom_outbound,
+    apply_domain_strategy_to_config, is_domain_address,
+    make_freedom_outbound, managed_freedom_skip_tags,
     node_has_native_ipv6, resolve_outbound_strategy, resolve_exit_node_strategy,
 )
 from chimera.modules.tfo_settings import tfo_sockopt
@@ -3705,7 +3706,11 @@ def do_manage_nodes() -> None:
                         # фиксы синхронизированы). Чистый хелпер патчит
                         # freedom-outbound'ы (дуал: settings + sockopt) +
                         # dns.queryStrategy (+ v4-чистка DNS при UseIPv4).
-                        _changes = apply_domain_strategy_to_config(_c2, new_ds)
+                        # skip_tags: кастомные outbound'ы и тег warp не
+                        # затираем (баг-репорт 26.12.2026 — тот же фикс,
+                        # что и в _core.do_change_domain_strategy)
+                        _changes = apply_domain_strategy_to_config(
+                            _c2, new_ds, skip_tags=managed_freedom_skip_tags())
                         _cfg_f.write_text(json.dumps(_c2, indent=2, ensure_ascii=False))
                         success(f"domainStrategy изменена → {new_ds_desc}")
                         for _ch in _changes:

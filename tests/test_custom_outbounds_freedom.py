@@ -150,27 +150,33 @@ class TestFreedomWizard(unittest.TestCase):
     def test_useipv4_minimal(self):
         res, _, _ = self._run_wizard(select_idx=0, form="")
         self.assertIsNotNone(res)
-        settings, stream, warnings = res
+        settings, stream, warnings, extra = res
         self.assertEqual(settings, {"domainStrategy": "UseIPv4"})
         # дуал-запись: sockopt-форма обязательна (конвенция domain_strategy)
         self.assertEqual(stream["sockopt"]["domainStrategy"], "UseIPv4")
         self.assertEqual(warnings, [])
+        # без sendThrough корневых полей нет
+        self.assertEqual(extra, {})
 
     def test_sendthrough_included(self):
         res, _, _ = self._run_wizard(select_idx=0, form="172.16.0.1")
-        settings, _, _ = res
+        settings, _, _, extra = res
         self.assertEqual(settings["domainStrategy"], "UseIPv4")
-        self.assertEqual(settings["sendThrough"], "172.16.0.1")
+        # sendThrough — корневое поле outbound: мастер отдаёт его отдельным
+        # элементом (extra), НЕ в settings (ядро игнорирует settings.
+        # sendThrough — баг-репорт 26.12.2026)
+        self.assertEqual(extra, {"sendThrough": "172.16.0.1"})
+        self.assertNotIn("sendThrough", settings)
 
     def test_v6_strategy_warns(self):
         res, _, _ = self._run_wizard(select_idx=1, form="")  # UseIPv6v4
-        _, _, warnings = res
+        _, _, warnings, _ = res
         self.assertEqual(len(warnings), 1)
         self.assertIn("IPv6", warnings[0])
 
     def test_v4_first_strategy_no_warn(self):
         res, _, _ = self._run_wizard(select_idx=2, form="")  # UseIPv4v6
-        settings, _, warnings = res
+        settings, _, warnings, _ = res
         self.assertEqual(settings["domainStrategy"], "UseIPv4v6")
         self.assertEqual(warnings, [])
 
@@ -205,8 +211,9 @@ class TestFreedomWizard(unittest.TestCase):
 
     def test_sendthrough_v6_literal(self):
         res, _, _ = self._run_wizard(select_idx=0, form="2001:db8::2")
-        settings, _, _ = res
-        self.assertEqual(settings["sendThrough"], "2001:db8::2")
+        settings, _, _, extra = res
+        self.assertEqual(extra, {"sendThrough": "2001:db8::2"})
+        self.assertNotIn("sendThrough", settings)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -225,6 +232,13 @@ class TestFreedomDescribeAndSpec(unittest.TestCase):
         self.assertEqual(co._co_describe(e),
                          "freedom  UseIPv6v4  src 172.16.0.1")
 
+    def test_describe_legacy_settings_sendthrough(self):
+        # записи до фикса: sendThrough в settings — отображение не слепнет
+        e = _freedom_entry()
+        e["outbound"]["settings"]["sendThrough"] = "10.0.0.3"
+        self.assertEqual(co._co_describe(e),
+                         "freedom  UseIPv4  src 10.0.0.3")
+
     def test_extract_spec(self):
         ob = co.make_freedom_outbound("x", "UseIPv6v4",
                                       send_through="10.0.0.7")
@@ -240,6 +254,15 @@ class TestFreedomDescribeAndSpec(unittest.TestCase):
         spec = co._co_extract_spec(ob)
         self.assertEqual(spec.get("dsStrategy"), "UseIP")
         self.assertNotIn("sendThrough", spec)
+
+    def test_extract_spec_legacy_settings_sendthrough(self):
+        # префилл замены для записей до фикса (sendThrough в settings)
+        ob = {"protocol": "freedom",
+              "settings": {"domainStrategy": "UseIPv4",
+                           "sendThrough": "10.0.0.5"}}
+        spec = co._co_extract_spec(ob)
+        self.assertEqual(spec.get("dsStrategy"), "UseIPv4")
+        self.assertEqual(spec.get("sendThrough"), "10.0.0.5")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -279,13 +302,26 @@ class TestFreedomPreview(unittest.TestCase):
                           f"Транспорт не должен печататься: {calls}")
 
     def test_freedom_preview_sendthrough(self):
+        # новый путь мастера: sendThrough в parts["extra"] (корень outbound)
         entry = _freedom_entry(send_through="172.16.0.1")
         parts = {"protocol": "freedom",
                  "settings": entry["outbound"]["settings"],
-                 "streamSettings": entry["outbound"]["streamSettings"]}
+                 "streamSettings": entry["outbound"]["streamSettings"],
+                 "extra": {"sendThrough": "172.16.0.1"}}
         _, kv = self._preview(parts)
         calls = [str(c.args) for c in kv.call_args_list]
         self.assertTrue(any("sendThrough" in c and "172.16.0.1" in c
+                            for c in calls), f"нет sendThrough в {calls}")
+
+    def test_freedom_preview_legacy_settings_sendthrough(self):
+        # JSON-импорт со старым форматом (settings.sendThrough) — превью
+        # всё равно показывает привязку (легаси-фолбэк)
+        parts = {"protocol": "freedom",
+                 "settings": {"domainStrategy": "UseIPv4",
+                              "sendThrough": "10.0.0.4"}}
+        _, kv = self._preview(parts)
+        calls = [str(c.args) for c in kv.call_args_list]
+        self.assertTrue(any("sendThrough" in c and "10.0.0.4" in c
                             for c in calls), f"нет sendThrough в {calls}")
 
     def test_vless_preview_keeps_address(self):
@@ -415,7 +451,26 @@ class TestFreedomApply(unittest.TestCase):
         self._save_state([_freedom_entry(send_through="172.16.0.1")])
         self.assertTrue(co._co_apply_to_xray())
         ob = self._load(self.cfg_main)["outbounds"][2]
-        self.assertEqual(ob["settings"]["sendThrough"], "172.16.0.1")
+        # sendThrough — корневое поле outbound (канон Xray; в settings
+        # ядро его игнорирует — баг-репорт 26.12.2026)
+        self.assertEqual(ob["sendThrough"], "172.16.0.1")
+        self.assertNotIn("sendThrough", ob["settings"])
+
+    def test_legacy_settings_sendthrough_migrated_on_apply(self):
+        # записи, созданные до фикса (sendThrough в settings): apply
+        # переносит привязку в корень — конфиг оживает без пересоздания
+        e = _freedom_entry()
+        e["outbound"]["settings"]["sendThrough"] = "172.16.0.1"
+        self._save_state([e])
+        self.assertTrue(co._co_apply_to_xray())
+        ob = self._load(self.cfg_main)["outbounds"][2]
+        self.assertEqual(ob["sendThrough"], "172.16.0.1")
+        self.assertNotIn("sendThrough", ob["settings"])
+        # state при этом не мутирован (миграция на синке, не в хранилище)
+        st = json.loads(self.state_file.read_text())
+        self.assertEqual(
+            st["outbounds"][0]["outbound"]["settings"]["sendThrough"],
+            "172.16.0.1")
 
     def test_idempotent(self):
         self._save_state([_freedom_entry()])

@@ -2,7 +2,7 @@
 """
 xray_flat — миграция outbound-структур Xray на flat-формат (ядро ≥ v26.12.22).
 
-Контекст (инцидент обновления 23.12.2026, vds13195 / эталон):
+Контекст (инцидент обновления 23.12.2026, vds-эталон / эталон):
     обновление xray-core v26.11.9 → v26.12.22 падало на «ТЕСТ КОНФИГА
     НЕ ПРОШЁЛ»: в релизе v26.12.22 из Xray-core УДАЛЕНЕТЫ «сеточные»
     (обёрточные) форматы outbound-ов. Ошибка ядра:
@@ -19,7 +19,8 @@ xray_flat — миграция outbound-структур Xray на flat-форм
                       → settings{address,port,users}
     НЕ тронуты релизом (остаются как были):
         inbounds (settings.clients валиден; users тоже принимается),
-        freedom (settings.domainStrategy / sendThrough), blackhole,
+        freedom (settings.domainStrategy; sendThrough — корневое поле
+        outbound, а не settings — всегда было), blackhole,
         dns/dokodemo и прочие не-прокси outbound-ы.
     Миграция идемпотентна: уже-flat структура не меняется; чужие
     (не-прокси) протоколы не трогаются вовсе.

@@ -57,9 +57,9 @@ YouTube и Telegram через WARP, экспорт клиентских кон�
 30. [Монитор, журнал и настройки движка](#30-монитор-журнал-и-настройки-движка)
 31. [Exit за WARP: тумблер фичи на установленном сервере](#31-exit-за-warp-тумблер-фичи-на-установленном-сервере)
 32. [FULL v2: весь трафик Exit-ноды за CF (mtr без провайдера, IPv6 в туннеле)](#32-full-v2-весь-трафик-exit-ноды-за-cf-mtr-без-узлов-провайдера-ipv6-тоже)
-32. [Ссылки](#32-ссылки)
 33. [AWG-каскад на Exit-ноде: транзит awg0 → wg-warp](#33-awg-каскад-на-exit-ноде-транзит-awg0--wg-warp-инцидент-18122026)
 34. [Exit-WARP Guard: автопилот туннеля — чёрная дыра → direct, оживание → FULL](#34-exit-warp-guard-автопилот-туннеля--чёрная-дыра--direct-оживание--full-инцидент-23122026)
+35. [Ссылки](#35-ссылки)
 
 ---
 
@@ -2318,62 +2318,6 @@ python3 chimera/modules/warp_exit_toggle.py --selftest  # smoke чистых ф�
 
 ---
 
-## 32. Ссылки
-
-**Смежные FAQ:**
-
-- [DPI_BYPASS_FAQ.md](DPI_BYPASS_FAQ.md) — обход ТСПУ стеком b4,
-  честное сравнение «Xray fragment / WARP / b4» для YouTube.
-- [DNSCRYPT_FAQ.md](DNSCRYPT_FAQ.md) — §17: сосуществование DNS-стека
-  с WARP full-tunnel.
-- [AGH_FAQ.md](AGH_FAQ.md) — AdGuard Home: GeoHide и другие DNS-обходы
-  для сервисов, отвергающих WARP-выходы.
-- [TELEMT_FAQ.md](TELEMT_FAQ.md) — Telemt/MTProto-стек, сосед
-  Telegram→WARP-маршрута.
-- [TG_BOTS_FAQ.md](TG_BOTS_FAQ.md) — команда `/restart warp` и
-  Telegram-уведомления пула.
-- [SECURITY_LEAK_POLICY.md](SECURITY_LEAK_POLICY.md) — почему диапазоны
-  Cloudflare/Telegram в allowlist leak_guard.
-- [RU_NODE_CASCADE_FAQ.md](RU_NODE_CASCADE_FAQ.md) — каскады: где какой
-  WARP-модуль уместен (Entry/Exit).
-
-**Проектные документы:**
-
-- [PROJECT_MAP.md](../../PROJECT_MAP.md) — раздел 13 «WARP и зеркала»:
-  карта всех модулей.
-- [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md) — общая диагностика.
-- [SECURITY.md](../../SECURITY.md) — политика безопасности проекта.
-
-**Upstream и стандарты:**
-
-- Cloudflare WARP (WireGuard-режим):
-  https://developers.cloudflare.com/cloudflare-one/connections/connect-devices/warp/warp-modes/
-- wgcf (регистратор WARP-аккаунтов): https://github.com/ViRb3/wgcf
-- vernette/warpscout (пулы /24, идея таблицы подсетей, mihomo-формат,
-  L4-скорость с Referer, ground truth `-p awg`):
-  https://github.com/vernette/warpscout
-- niklzz/warpscout-tg (идея MTProto-пробы 5 ДЦ): MIT-форк warpscout.
-- Skiro1/warp-awg-gen (идея CPS-бёрста и пресетов обфускации):
-  https://github.com/Skiro1/warp-awg-gen
-- soroushse7o/warp-endpoint-scanner (идея early-stop TCP-разведки):
-  https://github.com/soroushse7o/warp-endpoint-scanner
-- AmneziaWG (протокол обфускации WireGuard, kernel-модуль amnezia):
-  https://docs.amnezia.org/documentation/amnezia-wg/
-- itdoginfo/allow-domains (курируемые списки): https://github.com/itdoginfo/allow-domains
-- Chara-Freedom/vps-psiphon (MIT) — источник идеи анонимной AI-пробы,
-  пере-реализованной в `ai_probe.py`.
-
----
-
-*Документ составлен на основе анализа кода Chimera: `chimera/modules/
-warp.py`, `warp_endpoint_health.py`, `warp_awg.py`, `warp_pool.py`,
-`warp_exit_memory.py`, `ai_probe.py`,
-`warp_scan_pools.py`, `warp_subnet_table.py`, `warp_curated_lists.py`,
-`warp_telegram_probe.py`, `youtube_warp_route.py`, `telemt_warp_route.py`
-и `chimera/scripts/warp-tls/`. Если нашли неточность — откройте issue.*
-
-
-
 ## 32. FULL v2 (17.12.2026): весь трафик Exit-ноды за CF, mtr без узлов провайдера; IPv6 — тоже
 
 **Запрос владельца:** «чтобы весь трафик всех нод уходил в туннель CF и по `mtr -rwzbc` нигде не было никаких узлов провайдера». Живые трейсы с exit-нод показывали два разрыва: до части целей (эталон, флот) маршрут шёл напрямую через узлы хостера (qwins/dataix), а IPv6 вообще не заворачивался в туннель.
@@ -2496,6 +2440,62 @@ rule 30000?                               │ × fail_threshold (cooldown)│
 trace после restore (вкл/выкл + таймаут + URL) · транзит AWG-каскада ·
 dry-run (полный цикл с логом «что бы сделал», без действий) · лимит
 журнала · уведомления TG (fallback/restore/ремайндеры + тест).
+
+---
+
+## 35. Ссылки
+
+**Смежные FAQ:**
+
+- [DPI_BYPASS_FAQ.md](DPI_BYPASS_FAQ.md) — обход ТСПУ стеком b4,
+  честное сравнение «Xray fragment / WARP / b4» для YouTube.
+- [DNSCRYPT_FAQ.md](DNSCRYPT_FAQ.md) — §17: сосуществование DNS-стека
+  с WARP full-tunnel.
+- [AGH_FAQ.md](AGH_FAQ.md) — AdGuard Home: GeoHide и другие DNS-обходы
+  для сервисов, отвергающих WARP-выходы.
+- [TELEMT_FAQ.md](TELEMT_FAQ.md) — Telemt/MTProto-стек, сосед
+  Telegram→WARP-маршрута.
+- [TG_BOTS_FAQ.md](TG_BOTS_FAQ.md) — команда `/restart warp` и
+  Telegram-уведомления пула.
+- [SECURITY_LEAK_POLICY.md](SECURITY_LEAK_POLICY.md) — почему диапазоны
+  Cloudflare/Telegram в allowlist leak_guard.
+- [RU_NODE_CASCADE_FAQ.md](RU_NODE_CASCADE_FAQ.md) — каскады: где какой
+  WARP-модуль уместен (Entry/Exit).
+
+**Проектные документы:**
+
+- [PROJECT_MAP.md](../../PROJECT_MAP.md) — раздел 13 «WARP и зеркала»:
+  карта всех модулей.
+- [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md) — общая диагностика.
+- [SECURITY.md](../../SECURITY.md) — политика безопасности проекта.
+
+**Upstream и стандарты:**
+
+- Cloudflare WARP (WireGuard-режим):
+  https://developers.cloudflare.com/cloudflare-one/connections/connect-devices/warp/warp-modes/
+- wgcf (регистратор WARP-аккаунтов): https://github.com/ViRb3/wgcf
+- vernette/warpscout (пулы /24, идея таблицы подсетей, mihomo-формат,
+  L4-скорость с Referer, ground truth `-p awg`):
+  https://github.com/vernette/warpscout
+- niklzz/warpscout-tg (идея MTProto-пробы 5 ДЦ): MIT-форк warpscout.
+- Skiro1/warp-awg-gen (идея CPS-бёрста и пресетов обфускации):
+  https://github.com/Skiro1/warp-awg-gen
+- soroushse7o/warp-endpoint-scanner (идея early-stop TCP-разведки):
+  https://github.com/soroushse7o/warp-endpoint-scanner
+- AmneziaWG (протокол обфускации WireGuard, kernel-модуль amnezia):
+  https://docs.amnezia.org/documentation/amnezia-wg/
+- itdoginfo/allow-domains (курируемые списки): https://github.com/itdoginfo/allow-domains
+- Chara-Freedom/vps-psiphon (MIT) — источник идеи анонимной AI-пробы,
+  пере-реализованной в `ai_probe.py`.
+
+---
+
+*Документ составлен на основе анализа кода Chimera: `chimera/modules/
+warp.py`, `warp_endpoint_health.py`, `warp_awg.py`, `warp_pool.py`,
+`warp_exit_memory.py`, `ai_probe.py`,
+`warp_scan_pools.py`, `warp_subnet_table.py`, `warp_curated_lists.py`,
+`warp_telegram_probe.py`, `youtube_warp_route.py`, `telemt_warp_route.py`
+и `chimera/scripts/warp-tls/`. Если нашли неточность — откройте issue.*
 
 CLI на ноде:
 ```bash

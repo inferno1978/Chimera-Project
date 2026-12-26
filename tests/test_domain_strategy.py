@@ -240,10 +240,19 @@ class TestDualWriteSockopt(unittest.TestCase):
         from chimera.modules.domain_strategy import make_freedom_outbound
         ob = make_freedom_outbound("warp", "UseIPv4",
                                    send_through="172.16.0.2")
-        self.assertEqual(ob["settings"]["sendThrough"], "172.16.0.2")
+        # sendThrough — КОРНЕВОЕ поле outbound (канон Xray): в settings
+        # ядро его молча игнорирует → привязка не работает, трафик уходит
+        # мимо туннеля (баг-репорт 26.12.2026)
+        self.assertEqual(ob["sendThrough"], "172.16.0.2")
+        self.assertNotIn("sendThrough", ob["settings"])
         self.assertEqual(ob["settings"]["domainStrategy"], "UseIPv4")
         self.assertEqual(
             ob["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4")
+
+    def test_make_freedom_outbound_no_send_through_omits_key(self):
+        from chimera.modules.domain_strategy import make_freedom_outbound
+        ob = make_freedom_outbound("direct", "UseIPv4")
+        self.assertNotIn("sendThrough", ob)
 
     def test_set_merges_existing_sockopt_keys(self):
         """AWG-mark / TFO в sockopt не затираются при патче стратегии."""
@@ -313,6 +322,86 @@ class TestDualWriteSockopt(unittest.TestCase):
                  "settings": {"domainStrategy": "UseIPv6v4"}}
         self.assertFalse(set_freedom_domain_strategy(stats, "UseIPv4"))
         self.assertEqual(stats["settings"]["domainStrategy"], "UseIPv6v4")
+
+
+class TestManagedFreedomSkipTags(unittest.TestCase):
+    """Глобальная смена стратегии НЕ затирает freedom-outbound'ы, чья
+    стратегия принадлежит владельцу/модулю: кастомные outbound'ы
+    (custom_outbounds, напр. direct-v4/warp-v6 с осознанным пином) и
+    YouTube→WARP (тег warp). Баг-репорт 26.12.2026: после «Настройки
+    сети → 6» у кастомных freedom перезаписывалась domainStrategy →
+    WARP-схема молча ломалась."""
+
+    def _cfg_with_custom(self):
+        from chimera.modules.domain_strategy import make_freedom_outbound
+        cfg = _v6_mode_config()
+        cfg["outbounds"] += [
+            make_freedom_outbound("direct-v4", "UseIPv4",
+                                  send_through="10.0.0.9"),
+            make_freedom_outbound("warp", "UseIPv6",
+                                  send_through="172.16.0.2"),
+        ]
+        return cfg
+
+    def test_skip_tags_preserves_custom_freedom(self):
+        cfg = self._cfg_with_custom()
+        changes = apply_domain_strategy_to_config(
+            cfg, "UseIPv4", skip_tags={"direct-v4", "warp"})
+        by_tag = {ob["tag"]: ob for ob in cfg["outbounds"]}
+        # кастомные не тронуты: стратегия + привязка на месте
+        self.assertEqual(
+            by_tag["direct-v4"]["settings"]["domainStrategy"], "UseIPv4")
+        self.assertEqual(by_tag["direct-v4"]["sendThrough"], "10.0.0.9")
+        self.assertEqual(by_tag["warp"]["settings"]["domainStrategy"], "UseIPv6")
+        self.assertEqual(
+            by_tag["warp"]["streamSettings"]["sockopt"]["domainStrategy"],
+            "UseIPv6")
+        self.assertEqual(by_tag["warp"]["sendThrough"], "172.16.0.2")
+        # глобальный direct при этом перевёлся как положено
+        self.assertEqual(
+            by_tag["direct"]["settings"]["domainStrategy"], "UseIPv4")
+        # в changes нет упоминаний пропущенных тегов
+        self.assertFalse(any("direct-v4" in c or "'warp'" in c
+                             for c in changes))
+
+    def test_without_skip_overwrites_for_contrast(self):
+        # контраст-тест: без skip_tags сохраняется прежнее поведение —
+        # параметр реально управляет пропуском
+        cfg = self._cfg_with_custom()
+        apply_domain_strategy_to_config(cfg, "UseIPv4")
+        by_tag = {ob["tag"]: ob for ob in cfg["outbounds"]}
+        self.assertEqual(
+            by_tag["warp"]["settings"]["domainStrategy"], "UseIPv4")
+        # sendThrough не затирается ничем — это отдельное корневое поле
+        self.assertEqual(by_tag["warp"]["sendThrough"], "172.16.0.2")
+
+    def test_managed_skip_tags_set_content(self):
+        from unittest.mock import patch, MagicMock
+        from chimera.modules.domain_strategy import managed_freedom_skip_tags
+        with patch("chimera.modules.custom_outbounds.co_state_tags",
+                   MagicMock(return_value={"direct-v4", "warp-v6"})):
+            self.assertEqual(managed_freedom_skip_tags(),
+                             {"direct-v4", "warp-v6", "warp"})
+        # пустой state → только warp (тег youtube_warp_route)
+        with patch("chimera.modules.custom_outbounds.co_state_tags",
+                   MagicMock(return_value=set())):
+            self.assertEqual(managed_freedom_skip_tags(), {"warp"})
+
+    def test_managed_skip_tags_survives_import_error(self):
+        # custom_outbounds недоступен → пустой набор кастомных тегов,
+        # warp остаётся: смена стратегии не должна падать
+        import builtins
+        from unittest.mock import patch
+        from chimera.modules.domain_strategy import managed_freedom_skip_tags
+        real_import = builtins.__import__
+
+        def _broken(name, *a, **k):
+            if "custom_outbounds" in str(name):
+                raise ImportError("simulated")
+            return real_import(name, *a, **k)
+
+        with patch("builtins.__import__", side_effect=_broken):
+            self.assertEqual(managed_freedom_skip_tags(), {"warp"})
 
 
 class TestResolveOutboundStrategy(unittest.TestCase):

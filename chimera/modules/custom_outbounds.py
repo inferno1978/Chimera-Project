@@ -285,6 +285,15 @@ def _co_apply_to_xray(restart: bool = False, validate: bool = False,
             for e in enabled:
                 ob = json.loads(json.dumps(e.get("outbound", {})))  # deep copy
                 ob["tag"] = e["name"]
+                # миграция легаси (записи до фикса 26.12.2026): ядро молча
+                # игнорирует settings.sendThrough — переносим в КОРЕНЬ
+                # outbound, привязка оживает без пересоздания entry
+                if ob.get("protocol") == "freedom":
+                    s = ob.get("settings")
+                    if isinstance(s, dict) and s.get("sendThrough"):
+                        legacy = s.pop("sendThrough")
+                        if not ob.get("sendThrough"):
+                            ob["sendThrough"] = legacy
                 obs.append(ob)
             cfg["outbounds"] = obs
             path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
@@ -846,6 +855,17 @@ def _co_mask(secret: str, keep: int = 4) -> str:
     return f"{s[:keep]}…{s[-keep:]}"
 
 
+def _co_send_through(ob: dict) -> str:
+    """sendThrough freedom-outbound: КОРНЕВОЕ поле outbound (канон Xray,
+    баг-репорт 26.12.2026: settings.sendThrough ядро игнорирует) с
+    легаси-фолбэком в settings (записи, созданные до фикса; отображение
+    и префилл не должны слепнуть на старом state)."""
+    root = ob.get("sendThrough")
+    if root:
+        return str(root)
+    return str((ob.get("settings") or {}).get("sendThrough") or "")
+
+
 def _co_describe(entry: dict) -> str:
     """Короткая сводка для списка: 'vless  1.2.3.4:443  tcp/reality'."""
     ob    = entry.get("outbound", {}) or {}
@@ -853,8 +873,9 @@ def _co_describe(entry: dict) -> str:
     if proto == "freedom":
         s = ob.get("settings") or {}
         out = f"freedom  {s.get('domainStrategy', 'AsIs')}"
-        if s.get("sendThrough"):
-            out += f"  src {s['sendThrough']}"
+        st = _co_send_through(ob)
+        if st:
+            out += f"  src {st}"
         return out
     addr, port = _co_target(ob)
     ss    = ob.get("streamSettings") or {}
@@ -896,8 +917,9 @@ def _co_extract_spec(ob: dict) -> dict:
         # локальный egress: для префилла мастера важны только стратегия и
         # привязка источника; vnext/servers/транспорт у freedom нет
         spec["dsStrategy"] = s.get("domainStrategy", "AsIs")
-        if s.get("sendThrough"):
-            spec["sendThrough"] = s["sendThrough"]
+        st = _co_send_through(ob)
+        if st:
+            spec["sendThrough"] = st
         return spec
     ss = ob.get("streamSettings") or {}
     net = ss.get("network", "tcp")
@@ -1010,7 +1032,11 @@ def _co_wizard_freedom(spec: "dict | None" = None) -> "tuple | None":
     domainStrategy (settings + sockopt) — та же конвенция, что у всех
     freedom-outbound'ов флота (см. докстринг domain_strategy). Адреса/порта
     и транспорта у freedom нет — отдельная мини-форма, а не общая Форма 1.
-    Возвращает (settings, streamSettings, warnings) или None (отмена).
+    sendThrough — КОРНЕВОЕ поле outbound (канон Xray): возвращается
+    отдельным 4-м элементом (extra), _co_add_flow смёржит его в корень
+    outbound через parts["extra"] (ядро игнорирует settings.sendThrough —
+    баг-репорт 26.12.2026).
+    Возвращает (settings, streamSettings, warnings, extra) или None (отмена).
     """
     spec = spec or {}
     pref = str(spec.get("dsStrategy", "") or "")
@@ -1039,7 +1065,11 @@ def _co_wizard_freedom(spec: "dict | None" = None) -> "tuple | None":
             "у ноды должен быть живой IPv6-egress: freedom не делает быстрый "
             "fallback — при мёртвом v6-пути dial зависает (чёрная дыра: SYN "
             "тонет без RST, dialer ждёт таймаут)")
-    return ob["settings"], ob["streamSettings"], warnings
+    # корневые поля outbound (sendThrough) — отдельным элементом: settings
+    # их больше не переносит (канон Xray: sendThrough на уровне outbound)
+    extra = {k: v for k, v in ob.items()
+             if k not in ("protocol", "tag", "settings", "streamSettings")}
+    return ob["settings"], ob["streamSettings"], warnings, extra
 
 
 def _co_wizard(protocol: str, spec: "dict | None" = None) -> "tuple | None":
@@ -1271,8 +1301,12 @@ def _co_preview(tag: str, parts: dict, warnings: list,
     _box_kv("Протокол", proto)
     if proto == "freedom":
         _box_kv("Egress", settings.get("domainStrategy", "AsIs"))
-        if settings.get("sendThrough"):
-            _box_kv("sendThrough", settings["sendThrough"])
+        # sendThrough — корневое поле: в parts живёт в extra (мастер/JSON);
+        # settings-чтение — легаси-фолбэк для старых записей
+        st = (parts.get("extra") or {}).get("sendThrough") \
+            or settings.get("sendThrough")
+        if st:
+            _box_kv("sendThrough", st)
     else:
         _box_kv("Адрес", f"{addr}:{port}")
     if proto in ("vless", "vmess"):
@@ -1491,9 +1525,15 @@ def _co_add_flow(replace: "dict | None" = None) -> "dict | None":
         res = _co_wizard(CO_PROTOCOLS[pi], spec)
         if not res:
             return None
-        settings, stream, warnings = res
+        settings, stream, warnings = res[:3]
+        # freedom-мастер возвращает 4-й элемент — корневые поля outbound
+        # (sendThrough): через parts["extra"] попадают в КОРЕНЬ итогового
+        # outbound (канон Xray; settings.sendThrough ядро игнорирует)
+        extra_root = res[3] if len(res) > 3 else None
         parts = {"protocol": CO_PROTOCOLS[pi], "settings": settings,
                  "streamSettings": stream}
+        if extra_root:
+            parts["extra"] = extra_root
         if parts["protocol"] == "freedom":
             suggested = _co_freedom_default_tag(
                 (settings or {}).get("domainStrategy", ""))

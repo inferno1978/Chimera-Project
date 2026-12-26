@@ -2990,9 +2990,13 @@ def do_change_domain_strategy() -> None:
         try:
             _c2 = json.loads(_cfg_f.read_text())
             from chimera.modules.domain_strategy import (
-                apply_domain_strategy_to_config,
+                apply_domain_strategy_to_config, managed_freedom_skip_tags,
             )
-            _changes = apply_domain_strategy_to_config(_c2, new_ds)
+            # skip_tags: кастомные outbound'ы (co_state_tags) и тег warp
+            # (youtube_warp_route) не затираем — их стратегия принадлежит
+            # владельцу/модулю, не глобальной смене (баг-репорт 26.12.2026)
+            _changes = apply_domain_strategy_to_config(
+                _c2, new_ds, skip_tags=managed_freedom_skip_tags())
             _cfg_f.write_text(json.dumps(_c2, indent=2, ensure_ascii=False))
             success(f"domainStrategy изменена → {new_ds_desc}")
             for _ch in _changes:

@@ -678,6 +678,65 @@ def _syncconf_cmd(iface: str, conf_path: Path, verb: str = "syncconf") -> list:
             f"wg {verb} {shlex.quote(iface)} <(wg-quick strip {q})"]
 
 
+def _syncconf_addresses(iface: str, conf_path: Path) -> str:
+    """Синхронизировать адреса интерфейса с Address-строками wg-конфига.
+
+    `wg syncconf` переносит только wg-специфику (ключи/пиры/эндпоинт) —
+    Address-строки применяет wg-quick при поднятии сервиса. При живой
+    ротации (syncconf без рестарта) на интерфейсе остаётся адрес
+    ПРЕДЫДУЩЕГО аккаунта: у аккаунтов wgcf одинаковый IPv4 (172.16.0.2/32),
+    но УНИКАЛЬНЫЙ IPv6 (/128) — после ротации Cloudflare молча дропает
+    IPv6-трафик со старого адреса нового аккаунта (баг-репорт 26.12.2026:
+    ротация sequential «убивала» v6-егресс до рестарта сервиса).
+
+    Идемпотентна: сначала добавляются недостающие (ip addr replace),
+    затем снимаются осиротевшие (глобальные адреса, которых нет в
+    конфиге — ровно то, что сделал бы рестарт wg-quick). Сбой чтения
+    текущих адресов → только добавление (безопасная деградация).
+    Возвращает человекочитаемую деталь ('' — синхронить нечего).
+    """
+    try:
+        text = conf_path.read_text()
+    except OSError:
+        return ""
+    wanted: list = []
+    for line in text.splitlines():
+        m = re.match(r"\s*Address\s*=\s*(.+)", line)
+        if m:
+            wanted += [a.strip() for a in m.group(1).split(",") if a.strip()]
+    if not wanted:
+        return ""
+
+    have: set = set()
+    r = _run(["ip", "-o", "addr", "show", "dev", iface, "scope", "global"],
+             capture=True, check=False)
+    if r.returncode == 0:
+        for ln in (r.stdout or "").splitlines():
+            parts = ln.split()
+            for i, p in enumerate(parts[:-1]):
+                if p in ("inet", "inet6"):
+                    have.add(parts[i + 1])          # «адрес/префикс»
+
+    detail: list = []
+    for a in sorted(set(wanted) - have):
+        r_add = _run(["ip", "addr", "replace", a, "dev", iface],
+                     capture=True, check=False)
+        if r_add.returncode == 0:
+            detail.append(f"+{a}")
+        else:
+            warn(f"warp_pool: не удалось назначить {a} на {iface}: "
+                 f"{(r_add.stderr or '').strip()[:120]}")
+    for a in sorted(have - set(wanted)):
+        r_del = _run(["ip", "addr", "del", a, "dev", iface],
+                     capture=True, check=False)
+        if r_del.returncode == 0:
+            detail.append(f"-{a}")
+        else:
+            warn(f"warp_pool: не удалось снять {a} с {iface}: "
+                 f"{(r_del.stderr or '').strip()[:120]}")
+    return " ".join(detail)
+
+
 def _wait_fresh_handshake(iface: str, since_ts: float) -> bool:
     """Ждём handshake свежее since_ts (окно HANDSHAKE_WAIT_SEC, опрос каждые
     HANDSHAKE_POLL_SEC). Строгость «>= since_ts», а не просто «> 0»: у всех
@@ -741,7 +800,12 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
             _rollback_conf(conf_path, backup, iface, iface_existed, service)
             out["detail"] = f"wg syncconf отказ: {(r.stderr or '').strip()[:200]}"
             return out
+        # syncconf не переносит Address-строки (территория wg-quick при
+        # поднятии сервиса): живая ротация сама синхронизирует адреса —
+        # v6 аккаунта уникален, старый Cloudflare дропает
+        addr_detail = _syncconf_addresses(iface, conf_path)
     else:
+        addr_detail = ""
         _run(["systemctl", "restart", service], capture=True, check=False)
 
     if not _wait_fresh_handshake(iface, t0):
@@ -753,7 +817,8 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
 
     out.update(ok=True, handshake=True,
                detail=f"{account_file} активирован на {iface}"
-                      + (f" ({detail})" if detail else ""))
+                      + (f" ({detail})" if detail else "")
+                      + (f" [{addr_detail}]" if addr_detail else ""))
 
     def _mut(pool: dict) -> None:
         pool["active"] = {"file": account_file, "since": time.time()}
@@ -765,12 +830,15 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
 def _rollback_conf(conf_path: Path, backup: Optional[Path], iface: str,
                    iface_existed: bool, service: str) -> None:
     """Восстановление бэкапа после неудачной активации: текст бэкапа →
-    конфиг → syncconf (iface жил) / systemctl restart (не жил)."""
+    конфиг → syncconf (iface жил) / systemctl restart (не жил). После
+    syncconf адреса интерфейса обязаны соответствовать восстановленному
+    конфигу (аккаунт снова сменился — v6 уникален у каждого)."""
     try:
         if backup is not None and backup.exists():
             conf_path.write_text(backup.read_text())
         if iface_existed:
             _run(_syncconf_cmd(iface, conf_path), capture=True, check=False)
+            _syncconf_addresses(iface, conf_path)
         else:
             if backup is None:
                 conf_path.unlink(missing_ok=True)   # нечего восстанавливать

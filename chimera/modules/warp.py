@@ -1027,31 +1027,50 @@ def _doh_resolve_domain(domain: str) -> Optional[list[str]]:
 
 
 def _resolve_domain_ipv4(domain: str) -> tuple[list[str], Optional[str]]:
-    """IPv4-адреса домена: DoH-первым (см. _doh_resolve_domain), системный
-    getaddrinfo — fallback на домен. Возвращает (ips, err): err=None —
-    резолв удался (пусть даже по системному резолверу); иначе ips=[] и
-    err — компактная причина отказа (для явного предупреждения, а не
-    тихой установки пустых правил)."""
+    """IPv4-адреса домена для SELECTIVE-маршрутов: ОБЪЕДИНЕНИЕ ответов DoH
+    и системного резолвера.
+
+    Раньше ответ DoH полностью ЗАМЕНЯЛ системный (DoH-первым, bug 1.4 —
+    против устаревшего локального кэша). На Google Anycast это создало
+    обратный баг (баг-репорт 26.12.2026): DoH 1.1.1.1 и локальный
+    127.0.0.1:53 — которым РЕАЛЬНО резолвит Xray (dns.servers из
+    config.json) — получили РАЗНЫЕ подсети у 7 из 30 доменов google_ai →
+    Xray звонил по адресам локального резолвера, а /32-маршруты
+    строились по ответам DoH → трафик тихо уходил мимо wg-warp в ens18
+    (REGION: RU → REFUSED 1060). Union покрывает оба множества:
+    /32-маршрут существует для любого адреса, который может вернуть
+    любой из резолверов; лишние маршруты безвредны.
+
+    Возвращает (ips, err): err=None — резолв удался (пусть даже только
+    одним источником); иначе ips=[] и err — компактная причина отказа
+    (для явного предупреждения, а не тихой установки пустых правил)."""
+    ips: list[str] = []
     doh = _doh_resolve_domain(domain)
     if doh:
-        return doh, None
+        ips.extend(doh)
+    sys_err: Optional[str] = None
     try:
-        ips = [item[4][0] for item in
-               socket.getaddrinfo(domain, None, socket.AF_INET)]
+        sys_ips = [item[4][0] for item in
+                   socket.getaddrinfo(domain, None, socket.AF_INET)]
     except OSError as e:
         # OSError шире socket.gaierror (gaierror — подкласс): системный
         # резолвер на некоторых стеках поднимает голый OSError — любая
         # ошибка резолва обязана попасть в отчёт, а не упасть в трейсбек
         # (bug 1.4: честная причина отказа вместо тихой пустой установки)
-        return [], f"{type(e).__name__}: {e}"
-    # Дедуп с сохранением порядка ответа резолвера.
-    seen: list[str] = []
-    for ip in ips:
-        if ip not in seen:
-            seen.append(ip)
-    if seen:
-        return seen, None
-    return [], "резолвер вернул пустой ответ (нет A-записей IPv4)"
+        sys_ips, sys_err = [], f"{type(e).__name__}: {e}"
+    for ip in sys_ips:
+        if ip not in ips:                     # дедуп с сохранением порядка
+            ips.append(ip)
+    if ips:
+        return ips, None
+    # оба источника пусты: DoH не возвращает [] (только None при полном
+    # отказе/отсутствии A-записей), системный — либо gaierror, либо пуст
+    parts: list[str] = ["DoH: недоступны или без A-записей"]
+    if sys_err:
+        parts.append(f"системный резолвер: {sys_err}")
+    else:
+        parts.append("системный резолвер: пустой ответ (нет A-записей IPv4)")
+    return [], "; ".join(parts)
 
 
 def _resolve_domains_detailed(domains: list[str]) -> tuple[list[str], list[tuple[str, str]]]:

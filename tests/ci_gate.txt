@@ -66,7 +66,7 @@
 # settings.vnext, trojan/ss/socks/http settings.servers мигрированы в flat
 # "settings"; инбаунды/freedom/blackhole релизом не тронуты; спецификация
 # проверена бинарником v26.12.22 матрицей xray run -test). Инцидент
-# 23.12.2026 (эталон vds13195, скрин владельца): обновление 26.11.9 →
+# 23.12.2026 (эталон vds-эталон, скрин владельца): обновление 26.11.9 →
 # v26.12.22 падало на «ТЕСТ КОНФИГА НЕ ПРОШЁЛ» («The feature VLESS
 # outbound "settings.vnext" has been removed and migrated to flat
 # "settings"») и откатывало бинарник — ноды с chain-exit застряли на
