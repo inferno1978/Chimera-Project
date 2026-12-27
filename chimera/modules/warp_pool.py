@@ -888,16 +888,28 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
     # sendThrough в Xray и policy-rule (таблица 309) обязаны ехать за
     # новым адресом автоматически, иначе Xray звонит со старым source и
     # Cloudflare дропает v6-трафик. Идемпотентно; сбой НЕ валит активацию.
+    # БЕЗ назначенных групп (и при xray_apply=False) apply_to_xray не
+    # зовём — в Xray переприменять нечего, — но policy-rule 309 обязано
+    # ехать за новым адресом и так: сами пробы пула (trace/ai_probe при
+    # Table=off) ходят по правилу from <warp_v6> → 309 (баг-репорт
+    # 27.12.2026, пр. 4.3: раньше правило жило со старым адресом до
+    # следующего health-check — до health_interval_min минут ENETUNREACH).
     try:
         pool_now = pool_state()
         if (pool_now.get("mode") == MODE_SEQUENTIAL
-                and (pool_now.get("cfg") or {}).get("ip_version") == "6"
-                and (pool_now.get("cfg") or {}).get("xray_apply", True)
-                and resolve_group_tags(pool_now)):
-            res_apply = apply_to_xray()
-            if res_apply.get("ok"):
-                info(f"warp_pool: seq-v6 переприменён после ротации "
-                     f"({res_apply.get('detail')})")
+                and (pool_now.get("cfg") or {}).get("ip_version") == "6"):
+            if ((pool_now.get("cfg") or {}).get("xray_apply", True)
+                    and resolve_group_tags(pool_now)):
+                res_apply = apply_to_xray()   # внутри — и policy-sync 309
+                if res_apply.get("ok"):
+                    info(f"warp_pool: seq-v6 переприменён после ротации "
+                         f"({res_apply.get('detail')})")
+            else:
+                v6_new = _seq_warp_v6()
+                if v6_new:
+                    pol = _seq_v6_policy_sync(v6_new)
+                    if pol:
+                        info(f"warp_pool: seq-v6 policy после ротации: {pol}")
     except Exception as e:  # noqa: BLE001 — активация важнее переприменения
         warn(f"warp_pool: переприменение Xray после ротации не удалось: {e}")
 
@@ -1692,30 +1704,46 @@ def resolve_group_tags(pool: Optional[dict] = None) -> dict:
     return out
 
 
+def _normalize_domain_rule(d: str) -> str:
+    """Голый домен → 'domain:...' (субдоменный матч Xray). Уже оформленные
+    записи (domain:/full:/regexp:/geosite:) — как есть. Голая строка в
+    массиве domain Xray — это PLAIN-подстрока: 'gemini.google' матчит и
+    'gemini.google.evil.example' (баг-репорт 27.12.2026, пр. 4.1: курируемый
+    список itdoginfo отдаёт голые домены; ветка custom нормализовала, а
+    google_ai/youtube — нет)."""
+    d = str(d).strip().lower()
+    if d and not d.startswith(("domain:", "full:", "regexp:", "geosite:")):
+        d = f"domain:{d}"
+    return d
+
+
 def _group_domains(group: str, pool: dict) -> list:
-    """Домены группы: google_ai — курируемый список (лениво), youtube —
-    константа youtube_warp_route._YOUTUBE_DOMAINS (лениво), custom —
-    cfg.custom_domains (нормализация: без префикса → "domain:...")."""
+    """Домены группы (все записи нормализованы в domain:-форму — пр. 4.1):
+    google_ai — курируемый список из КЭША независимо от флага «включён» в
+    SELECTIVE (пр. 3.3: флаг WARP → 7 управляет системными /32-маршрутами,
+    а группа пула — ДРУГОЙ потребитель, Xray-правила), youtube — константа
+    youtube_warp_route._YOUTUBE_DOMAINS (лениво), custom —
+    cfg.custom_domains."""
     if group == "google_ai":
-        from chimera.modules.warp_curated_lists import get_enabled_list_domains
+        from chimera.modules import warp_curated_lists as wcl
         try:
-            return list(get_enabled_list_domains("google_ai"))
+            raw = wcl.get_list_domains("google_ai")
         except Exception as e:
             warn(f"warp_pool: список google_ai недоступен: {e}")
             return []
+        if not raw:
+            warn("warp_pool: кэш списка google_ai пуст — включите Google AI "
+                 "в WARP → «Курируемые списки» и синхронизируйте (это ставит "
+                 "суточный cron обновления); группа пула от флага SELECTIVE "
+                 "не зависит, но кэш должен существовать")
+        return [_normalize_domain_rule(d) for d in raw if str(d).strip()]
     if group == "youtube":
         from chimera.modules import youtube_warp_route
-        return list(getattr(youtube_warp_route, "_YOUTUBE_DOMAINS", []))
+        raw = list(getattr(youtube_warp_route, "_YOUTUBE_DOMAINS", []))
+        return [_normalize_domain_rule(d) for d in raw if str(d).strip()]
     if group == "custom":
-        out = []
-        for d in pool["cfg"].get("custom_domains") or []:
-            d = str(d).strip().lower()
-            if not d:
-                continue
-            if not d.startswith(("domain:", "full:", "regexp:", "geosite:")):
-                d = f"domain:{d}"
-            out.append(d)
-        return out
+        raw = pool["cfg"].get("custom_domains") or []
+        return [_normalize_domain_rule(d) for d in raw if str(d).strip()]
     return []
 
 
@@ -1759,7 +1787,18 @@ def _seq_v6_policy_sync(warp_v6: str) -> str:
         for ln in (rules.stdout or "").splitlines():
             if f"lookup {SEQ_V6_TABLE}" not in ln:
                 continue
-            if f"from {warp_v6}" in ln:
+            # Адрес — ТОКЕН после 'from', не подстрока: 'from ...::1' ложно
+            # матчит 'from ...::12' (баг-репорт 27.12.2026, пр. 4.2) →
+            # have_current ложно гасил и del старого, и add нового правила.
+            # ip -6 rule show печатает host-адрес без /128, но строку с
+            # /128 тоже принимаем (устойчивость к формату вывода).
+            toks = ln.split()
+            from_addr = ""
+            for i, t in enumerate(toks):
+                if t == "from" and i + 1 < len(toks):
+                    from_addr = toks[i + 1]
+                    break
+            if from_addr in (warp_v6, f"{warp_v6}/128"):
                 have_current = True
                 continue
             # правило ПРЕДЫДУЩЕГО аккаунта (ротация сменила warp_v6)
@@ -1917,6 +1956,32 @@ def _ensure_quic_dest_override(cfg: dict) -> bool:
     return changed
 
 
+_CATCHALL_SELECTORS = ("domain", "ip", "port", "source", "sourcePort",
+                       "user", "email", "inboundTag", "protocol", "attrs")
+
+
+def _is_catchall_rule(rule) -> bool:
+    """Правило Xray-routing, перехватывающее ЛЮБОЙ трафик: без селекторов
+    (domain/ip/port/source/sourcePort/user/inboundTag/protocol/attrs) и —
+    если network задан — покрывающее и tcp, и udp («network: tcp,udp» —
+    не сужает). Именно такие правила (напр., «{"network": "tcp,udp",
+    "outboundTag": "direct"}» из базового конфига инсталлятора) делают
+    недостижимым всё дописанное ПОСЛЕ них: Xray — first-match-wins
+    (баг-репорт 27.12.2026, пр. 3.1: живой access.log — 0 попаданий в
+    warp-slot-seq, 100% трафика google_ai уходило в direct)."""
+    if not isinstance(rule, dict):
+        return False
+    for key in _CATCHALL_SELECTORS:
+        if rule.get(key):
+            return False
+    net = str(rule.get("network") or "").strip()
+    if net:
+        protos = {p.strip().lower() for p in net.split(",") if p.strip()}
+        if not {"tcp", "udp"} <= protos:
+            return False
+    return True
+
+
 def apply_to_xray(restart: bool = True) -> dict:
     """Синхронизирует слоты/группы → /etc/xray/config.json (+alt, если есть).
 
@@ -1993,7 +2058,16 @@ def apply_to_xray(restart: bool = True) -> dict:
             cfg["routing"] = routing
         rr = [r for r in (routing.get("rules") or [])
               if not str((r or {}).get("outboundTag", "")).startswith(TAG_PREFIX)]
-        rr.extend(json.loads(json.dumps(rules)))
+        # Вставка ПЕРЕД первым catch-all, не в конец (баг-репорт 27.12.2026,
+        # пр. 3.1): правила групп дописывались ПОСЛЕ «network tcp,udp →
+        # direct» и были недостижимы (first-match-wins; живой access.log:
+        # warp-slot-seq — 0 запросов, google_ai — 100% в direct). Все
+        # селекторные правила (BLOCK/as_direct/xray-stats-api/localhost/
+        # bittorrent) остаются ВЫШЕ наших; catch-all и всё за ним — ниже.
+        fresh_rules = json.loads(json.dumps(rules))
+        insert_at = next((i for i, r in enumerate(rr)
+                          if _is_catchall_rule(r)), len(rr))
+        rr[insert_at:insert_at] = fresh_rules
         routing["rules"] = rr
 
         if want_quic:
@@ -2056,12 +2130,23 @@ def _cron_interval(interval_min: int) -> int:
 
 def _manage_cron(enabled: bool, interval_min: int = 10) -> None:
     """Ставит/снимает /etc/cron.d/warp-pool (канон warp_scan_pools):
-    */N * * * * root /usr/bin/python3 <модуль> --health >> лог 2>&1."""
+    */N * * * * root /usr/bin/python3 <модуль> --health >> лог 2>&1
+    + @reboot-строка (баг-репорт 27.12.2026, пр. 4.5): wg-warp.conf —
+    Table=off, таблицу 309/pref 135 и drift Xray после ребута поднимает
+    только health_check_once (pre-sync policy ДО первой пробы); без неё
+    восстановление ждёт первого тика */N — до health_interval_min минут
+    туннельные пробы ENETUNREACH. sleep 60 — дать wg-quick@wg-warp
+    подняться (ip route replace откажет на несуществующем интерфейсе;
+    пул выключен → --health тихо выходит, строка безопасна)."""
     CRON_FILE.unlink(missing_ok=True)
     if enabled:
         interval = _cron_interval(interval_min)
-        content = (f"*/{interval} * * * * root /usr/bin/python3 "
-                   f"{MODULE_PATH} --health >> {CRON_LOG} 2>&1\n")
+        content = (
+            f"*/{interval} * * * * root /usr/bin/python3 "
+            f"{MODULE_PATH} --health >> {CRON_LOG} 2>&1\n"
+            f"@reboot root sleep 60 && /usr/bin/python3 "
+            f"{MODULE_PATH} --health >> {CRON_LOG} 2>&1\n"
+        )
         try:
             CRON_FILE.parent.mkdir(parents=True, exist_ok=True)
             CRON_FILE.write_text(content)
@@ -2325,9 +2410,17 @@ def _menu_groups() -> None:
         for i, g in enumerate(GROUPS_ALL, 1):
             val = groups.get(g)
             eff = resolved.get(g)
-            eff_str = (f"{GREEN}→ {eff}{NC}" if eff else f"{DIM}выкл{NC}")
+            if eff and eff == str(val):
+                tail = ""                 # назначен и жив — тег уже виден
+            elif eff:
+                tail = f" {GREEN}→ {eff}{NC}"
+            elif val is None:
+                tail = ""                 # «выкл» одной строкой (было «выкл выкл»)
+            else:
+                # авто/слот-тег без живого egress (нет up-слотов, seq+IPv4)
+                tail = f" {DIM}(эфф. выкл){NC}"
             val_str = {None: "выкл", "auto": "авто"}.get(val, str(val))
-            _box_row(f"  {GREEN}{i}{NC}  {labels[g]}: {CYAN}{val_str}{NC} {eff_str}")
+            _box_row(f"  {GREEN}{i}{NC}  {labels[g]}: {CYAN}{val_str}{NC}{tail}")
         _box_row()
         if seq_mode:
             if pool["cfg"].get("ip_version") == "6":
@@ -2578,6 +2671,8 @@ def do_manage_warp_pool() -> None:
                      f"GL={_val_str(lh.get('gl'))} "
                      f"Gemini={_val_str(lh.get('gemini'))} "
                      f"{DIM}{_fmt_ts(lh.get('ts'))}{NC}")
+        seq_v6 = (pool["mode"] == MODE_SEQUENTIAL
+                  and (pool.get("cfg") or {}).get("ip_version") == "6")
         if pool["mode"] == MODE_PARALLEL:
             _box_row()
             for s in pool.get("parallel") or []:
@@ -2586,6 +2681,11 @@ def do_manage_warp_pool() -> None:
                          f"exit={_val_str(s.get('exit_ip'))} "
                          f"GL={_val_str(s.get('gl'))} "
                          f"Gemini={_val_str(s.get('gemini'))}")
+        if pool["mode"] == MODE_PARALLEL or seq_v6:
+            # Статус групп: parallel — всегда; sequential — при ip_version=6
+            # (баг-репорт 27.12.2026, пр. 3.2: пункт 8 и статус были скрыты
+            # условием parallel, хотя _menu_groups давно умеет seq-v6 —
+            # включить google_ai из TUI в sequential было невозможно)
             resolved = resolve_group_tags(pool)
             for g in GROUPS_ALL:
                 _box_row(f"    группа {g}: {_val_str(resolved.get(g) or 'выкл')}")
@@ -2600,6 +2700,8 @@ def do_manage_warp_pool() -> None:
         if pool["mode"] == MODE_PARALLEL:
             _box_row(f"  {GREEN}7{NC}  Параллельные слоты: добавить/убрать/"
                      f"поднять/опустить/проверить")
+        if pool["mode"] == MODE_PARALLEL or seq_v6:
+            # пр. 3.2: группы доступны и в sequential+IPv6 (egress wg-warp)
             _box_row(f"  {GREEN}8{NC}  Группы маршрутизации: google_ai / "
                      f"youtube / custom")
         _box_row(f"  {GREEN}9{NC}  Cron health-check: вкл/выкл/интервал")
@@ -2637,7 +2739,8 @@ def do_manage_warp_pool() -> None:
             _menu_switch_mode()
         elif ch == "7" and pool["mode"] == MODE_PARALLEL:
             _menu_parallel_slots()
-        elif ch == "8" and pool["mode"] == MODE_PARALLEL:
+        elif ch == "8" and (pool["mode"] == MODE_PARALLEL or seq_v6):
+            # пр. 3.2: группы — не только parallel, но и sequential+IPv6
             _menu_groups()
         elif ch == "9":
             _menu_cron()

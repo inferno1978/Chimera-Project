@@ -8,6 +8,8 @@ Unit-тесты для chimera/modules/warp_curated_lists.py.
   1. _parse_list_body — парсинг списка доменов
   2. _cache_load — чтение кэша
   3. get_enabled_curated_domains — получение включённых доменов
+  3b. get_list_domains — кэш списка БЕЗ флага enabled (потребитель
+     warp_pool, пр. 3.3 баг-репорта 27.12.2026)
   4. _fmt_ts — форматирование timestamp
   5. _manage_cron — управление cron
   6. CURATED_SOURCES — структура
@@ -196,6 +198,66 @@ class TestGetEnabledCuratedDomains(unittest.TestCase):
             result = get_enabled_curated_domains()
         self.assertEqual(len(result), 1)
         self.assertIn("a.com", result)
+
+
+class TestGetListDomains(unittest.TestCase):
+    """get_list_domains — кэш списка БЕЗ флага enabled (пр. 3.3
+    баг-репорта 27.12.2026: warp_pool — другой потребитель списков, чем
+    SELECTIVE-подмешивание warp.py; группа пула google_ai не должна
+    пустеть от выключения списка в меню WARP → 7)."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._cache = self._tmpdir / "cache.json"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patch(self):
+        return patch("chimera.modules.warp_curated_lists.CACHE_FILE", self._cache)
+
+    def test_returns_domains_when_enabled(self):
+        from chimera.modules.warp_curated_lists import get_list_domains
+        self._cache.write_text(json.dumps({
+            "lists": {"google_ai": {"domains": ["gemini.google"]}},
+            "enabled": ["google_ai"],
+        }))
+        with self._patch():
+            self.assertEqual(get_list_domains("google_ai"),
+                             ["gemini.google"])
+
+    def test_returns_domains_even_when_disabled(self):
+        """Ядро пр. 3.3: выключенный в SELECTIVE список всё равно отдаёт
+        домены группы пула (флаг управляет системными /32-маршрутами)."""
+        from chimera.modules.warp_curated_lists import (
+            get_enabled_list_domains, get_list_domains)
+        self._cache.write_text(json.dumps({
+            "lists": {"google_ai": {"domains": ["gemini.google",
+                                                "clients6.google.com"]}},
+            "enabled": [],
+        }))
+        with self._patch():
+            # прежний контракт для warp.py (диагностика SELECTIVE) — []
+            self.assertEqual(get_enabled_list_domains("google_ai"), [])
+            # новый контракт для warp_pool (правила Xray) — домены из кэша
+            self.assertEqual(get_list_domains("google_ai"),
+                             ["gemini.google", "clients6.google.com"])
+
+    def test_returns_empty_when_no_cache(self):
+        from chimera.modules.warp_curated_lists import get_list_domains
+        with self._patch():
+            self.assertEqual(get_list_domains("google_ai"), [])
+
+    def test_returns_empty_when_no_entry(self):
+        from chimera.modules.warp_curated_lists import get_list_domains
+        self._cache.write_text(json.dumps({
+            "lists": {"ru": {"domains": ["a.com"]}},
+            "enabled": ["ru"],
+        }))
+        with self._patch():
+            self.assertEqual(get_list_domains("google_ai"), [])
 
 
 class TestFmtTs(unittest.TestCase):

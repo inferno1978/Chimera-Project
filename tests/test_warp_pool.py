@@ -32,21 +32,30 @@ Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.
      (статусы up/down/rejected).
   8. Группы + Xray: авточто (SERVING→google_ai, GL→youtube, ручной
      тег), xray_outbound_entries (freedom + sockopt.mark), 
-     routing_rule_entries (google_ai из курируемых списков — мок,
-     youtube из модуля, нормализация custom), apply_to_xray (вставка/
-     замена тегов, дефолтный outbound не тронут, откат при провале
-     валидации, повтор без изменений не дёргает рестарт; «quic» в
-     destOverride VLESS при доменных правилах — пр. 2 баг-репорта
-     26.12.2026), notify_endpoint_changed (сброс протухшего last_health
-     + backoff старой ноды при ручной смене Endpoint — пр. 4).
+     routing_rule_entries (google_ai из курируемых списков — мок
+     кэша get_list_domains, НЕ зависящий от флага SELECTIVE — пр. 3.3
+     баг-репорта 27.12.2026; youtube из модуля; нормализация custom;
+     нормализация google_ai в domain: — пр. 4.1), _is_catchall_rule +
+     вставка ПЕРЕД catch-all — пр. 3.1 (правила были недостижимы за
+     «network tcp,udp → direct»), apply_to_xray (вставка/замена тегов,
+     дефолтный outbound не тронут, откат при провале валидации,
+     повтор без изменений не дёргает рестарт; «quic» в destOverride
+     VLESS при доменных правилах — пр. 2 баг-репорта 26.12.2026),
+     notify_endpoint_changed (сброс протухшего last_health + backoff
+     старой ноды при ручной смене Endpoint — пр. 4).
  8b. Sequential + ip_version=6 (пр. 1): egress wg-warp через freedom
      sendThrough=<warp_v6> + UseIPv6 (без SO_MARK — Xray от пользователя
      xray), policy-routing v6 (таблица 309: rule add/del при ротации,
-     teardown без групп, идемпотентность), авто-переприменение Xray
-     после ротации, trace_exit_ip -6, resolve_group_tags sequential.
-  9. Cron: файл ставится/снимается, интервал, кламп.
+     teardown без групп, идемпотентность; ТОКЕН-матч адреса в rule show
+     — пр. 4.2, адрес-префикс не матчится подстрокой; формат /128
+     тоже распознаётся), авто-переприменение Xray после ротации +
+     policy-sync и БЕЗ групп / при xray_apply=False — пр. 4.3,
+     trace_exit_ip -6, resolve_group_tags sequential.
+  9. Cron: файл ставится/снимается, интервал, кламп, @reboot-строка
+     восстановления policy 309 после ребута (пр. 4.5).
  10. CLI: --health (sequential/parallel/выключен), --register N.
- 11. TUI: smoke-рендер + выход по '0'.
+ 11. TUI: smoke-рендер + выход по '0'; пункт «8 Группы» в
+     sequential+IPv6 (пр. 3.2), рендер групп без «выкл выкл» (пр. 4.4).
 
 ВСЁ через моки: wp._run (единая обёртка subprocess), атрибуты
 chimera.modules.warp, ai_probe / warp_exit_memory / warp_curated_lists,
@@ -1435,7 +1444,7 @@ class TestGroupsXray(_PoolCase):
         pool = self._pool_with_slots()
         pool["groups"] = {"google_ai": "auto", "youtube": None,
                            "custom": None}
-        with patch.object(wcl, "get_enabled_list_domains",
+        with patch.object(wcl, "get_list_domains",
                           return_value=["domain:gemini.google.com",
                                         "domain:aistudio.google.com"]):
             rules = wp.routing_rule_entries(pool)
@@ -1466,13 +1475,113 @@ class TestGroupsXray(_PoolCase):
         self.assertEqual(rules[0]["domain"],
                          ["domain:custom-test.example", "domain:plain.example"])
 
+    def test_routing_rules_google_ai_decoupled_and_normalized(self):
+        """Пр. 3.3 + 4.1 (баг-репорт 27.12.2026): google_ai читается из
+        КЭША независимо от флага enabled в SELECTIVE (get_list_domains —
+        флаг управляет системными /32-маршрутами, а группа пула — другой
+        потребитель), голые домены itdoginfo → domain: (голая строка в
+        Xray — PLAIN-подстрока)."""
+        pool = self._pool_with_slots()
+        pool["groups"] = {"google_ai": "warp-slot-wg-warp2",
+                          "youtube": None, "custom": None}
+        with patch.object(wcl, "get_enabled_list_domains",
+                          return_value=[]), \
+             patch.object(wcl, "get_list_domains",
+                          return_value=["gemini.google",
+                                        "gemini.google.com",
+                                        "domain:already.example", "  "]):
+            rules = wp.routing_rule_entries(pool)
+        g = [r for r in rules if r["outboundTag"] == "warp-slot-wg-warp2"]
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0]["domain"],
+                         ["domain:gemini.google", "domain:gemini.google.com",
+                          "domain:already.example"])
+
+    def test_is_catchall_rule_unit(self):
+        """Пр. 3.1: catch-all — правило без селекторов, покрывающее при
+        заданном network и tcp, и udp; сужение (network: tcp или любой
+        селектор) — НЕ catch-all."""
+        self.assertTrue(wp._is_catchall_rule(
+            {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}))
+        self.assertTrue(wp._is_catchall_rule(
+            {"type": "field", "outboundTag": "direct"}))
+        self.assertTrue(wp._is_catchall_rule(
+            {"type": "field", "network": "udp,tcp", "outboundTag": "x"}))
+        self.assertTrue(wp._is_catchall_rule(
+            {"type": "field", "network": " TCP , UDP ", "outboundTag": "x"}))
+        self.assertFalse(wp._is_catchall_rule(
+            {"type": "field", "network": "tcp", "outboundTag": "direct"}))
+        self.assertFalse(wp._is_catchall_rule(
+            {"type": "field", "network": "tcp,udp", "protocol": ["bittorrent"],
+             "outboundTag": "block"}))
+        for key, val in (("domain", ["geosite:x"]), ("ip", ["geoip:ru"]),
+                         ("port", "443"), ("source", ["10.0.0.0/8"]),
+                         ("sourcePort", "1000-2000"), ("user", ["u@x"]),
+                         ("email", ["u@x"]),
+                         ("inboundTag", ["xray-stats-api"]),
+                         ("attrs", "v2ray.x")):
+            rule = {"type": "field", "network": "tcp,udp",
+                    "outboundTag": "direct", key: val}
+            self.assertFalse(wp._is_catchall_rule(rule), key)
+        self.assertFalse(wp._is_catchall_rule("не правило"))
+        self.assertFalse(wp._is_catchall_rule(None))
+
+    def test_apply_to_xray_inserts_before_catchall(self):
+        """Пр. 3.1 (живой конфиг баг-репорта 27.12.2026): правила групп
+        дописывались В КОНЕЦ, ПОСЛЕ catch-all «network tcp,udp → direct» —
+        недостижимы (Xray first-match-wins; access.log: warp-slot-seq — 0
+        запросов). Теперь вставка ПЕРЕД первым catch-all; селекторные
+        правила (BLOCK/geoip/bittorrent) остаются выше; повтор — no-op."""
+        live_like = {
+            "log": {"loglevel": "warning"},
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+            ],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["geosite:category-ads-all"],
+                 "outboundTag": "block"},
+                {"type": "field", "ip": ["geoip:ru"], "outboundTag": "direct"},
+                {"type": "field", "protocol": ["bittorrent"],
+                 "outboundTag": "block"},
+                {"type": "field", "network": "tcp,udp",
+                 "outboundTag": "direct"},
+                # прошлая вставка пула — хвост за catch-all (недостижимо)
+                {"type": "field", "domain": ["domain:stale.example"],
+                 "outboundTag": "warp-slot-wg-warp2"},
+            ]},
+        }
+        self.xray_cfg.write_text(json.dumps(live_like, indent=2))
+        pool = self._pool_with_slots()
+        pool["groups"] = {"google_ai": "warp-slot-wg-warp2",
+                          "youtube": None, "custom": None}
+        self.write_state(pool)
+        with patch.object(wcl, "get_list_domains",
+                          return_value=["gemini.google.com"]), \
+             patch.object(wp, "_reload_xray", return_value=True):
+            res = wp.apply_to_xray()
+        self.assertTrue(res["ok"], res)
+        rules = json.loads(self.xray_cfg.read_text())["routing"]["rules"]
+        # порядок: BLOCK / geoip-direct / bittorrent / НАШЕ / catch-all
+        self.assertEqual([r.get("outboundTag") for r in rules],
+                         ["block", "direct", "block",
+                          "warp-slot-wg-warp2", "direct"])
+        our = rules[3]
+        self.assertEqual(our["domain"], ["domain:gemini.google.com"])
+        # идемпотентность: повтор — без изменений и без рестарта
+        with patch.object(wcl, "get_list_domains",
+                          return_value=["gemini.google.com"]), \
+             patch.object(wp, "_reload_xray", return_value=True) as m_rl:
+            second = wp.apply_to_xray()
+        self.assertFalse(second["changed"])
+        m_rl.assert_not_called()
+
     def test_apply_to_xray_replaces_and_keeps_default(self):
         self.xray_cfg.write_text(json.dumps(XRAY_CONFIG_FIXTURE, indent=2))
         pool = self._pool_with_slots()
         pool["groups"] = {"google_ai": "warp-slot-wg-warp2",
                           "youtube": None, "custom": None}
         self.write_state(pool)
-        with patch.object(wcl, "get_enabled_list_domains",
+        with patch.object(wcl, "get_list_domains",
                           return_value=["domain:gemini.google.com"]), \
              patch.object(wp, "_reload_xray", return_value=True) as m_reload:
             res = wp.apply_to_xray()
@@ -1539,7 +1648,7 @@ class TestGroupsXray(_PoolCase):
         pool["groups"] = {"google_ai": "warp-slot-wg-warp2",
                           "youtube": None, "custom": None}
         self.write_state(pool)
-        with patch.object(wcl, "get_enabled_list_domains",
+        with patch.object(wcl, "get_list_domains",
                           return_value=["domain:gemini.google.com"]), \
              patch.object(wp, "_reload_xray", return_value=True):
             res = wp.apply_to_xray()
@@ -1667,7 +1776,7 @@ class TestSeqV6Egress(_PoolCase):
         self.xray_cfg.write_text(json.dumps(XRAY_CONFIG_FIXTURE, indent=2))
         self.write_state(self._seq_pool())
         runner = _IpRun()
-        with patch.object(wcl, "get_enabled_list_domains",
+        with patch.object(wcl, "get_list_domains",
                           return_value=["domain:gemini.google.com"]), \
              patch.object(wp, "_run", runner), \
              patch.object(wp, "_reload_xray", return_value=True):
@@ -1756,6 +1865,88 @@ class TestSeqV6Egress(_PoolCase):
         self.assertIn("-rule", detail)
         self.assertIn("+rule", detail)
 
+    def test_policy_sync_prefix_address_no_false_match(self):
+        """Пр. 4.2 (баг-репорт 27.12.2026): адрес-префикс не должен
+        матчится подстрокой — 'from ...::1' ложно совпадал с правилом
+        'from ...::12' прошлого аккаунта, have_current гасил и del
+        старого, и add нового (новый адрес оставался без маршрута)."""
+        cur = "2606:4700:110:8a38::1"        # новый warp_v6
+        stale = "2606:4700:110:8a38::12"     # прошлое, живёт в rule show
+        runner = _IpRun(rules_stdout=f"135:\tfrom {stale} lookup 309\n")
+        with patch.object(wp, "_run", runner):
+            detail = wp._seq_v6_policy_sync(cur)
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertIn(f"ip -6 rule del from {stale} lookup 309", joined)
+        self.assertIn(f"ip -6 rule add from {cur}/128 lookup 309 pref 135",
+                      joined)
+        self.assertIn("+rule", detail)
+
+    def test_policy_sync_slash128_display_noop(self):
+        """Пр. 4.2 (краевой формат): строка правила с '/128' тоже
+        распознаётся как текущее — no-op без del/add."""
+        runner = _IpRun(rules_stdout=f"135:\tfrom {SEQ_V6}/128 lookup 309\n")
+        with patch.object(wp, "_run", runner):
+            self.assertEqual(wp._seq_v6_policy_sync(SEQ_V6), "")
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertFalse(any("rule add" in j or "rule del" in j
+                             for j in joined), joined)
+
+    def test_slot_activate_policy_sync_without_groups(self):
+        """Пр. 4.3: ip_version=6 БЕЗ групп — apply_to_xray не зовётся (в
+        Xray переприменять нечего), но policy-rule 309 едет за новым
+        warp_v6 сразу, а не ждёт ближайшего health-check (до
+        health_interval_min минут пробы были бы ENETUNREACH)."""
+        ft = _FakeTime()
+        self.make_account("account-01.toml")
+        pool = self._seq_pool()
+        pool["groups"] = {"google_ai": None, "youtube": None,
+                          "custom": None}
+        self.write_state(pool)
+        self._write_wg_conf()
+        self.warp_defaults(
+            _wg_iface_exists=lambda iface=None: True,
+            _wg_runtime_endpoint=lambda iface=None: "162.159.192.7:2408",
+            _wg_latest_handshake=lambda iface=None: int(ft.now) + 5,
+        )
+        runner = _AddrRun(profile=WG_PROFILE_CONF_V6)
+        with patch.object(wp, "_run", runner), \
+                patch.object(wp, "time", ft), \
+                patch.object(wp, "apply_to_xray") as m_apply:
+            res = wp.slot_activate("account-01.toml")
+        self.assertTrue(res["ok"], res)
+        m_apply.assert_not_called()
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertIn("ip -6 route replace default dev wg-warp table 309",
+                      joined)
+        self.assertIn(f"ip -6 rule add from {SEQ_V6}/128 lookup 309 pref 135",
+                      joined)
+
+    def test_slot_activate_policy_sync_xray_apply_off(self):
+        """Пр. 4.3 (xray_apply=False): конфиг Xray не трогаем, но policy
+        309 всё равно синкается — пробы самого пула ходят по правилу
+        from <warp_v6> → 309."""
+        ft = _FakeTime()
+        self.make_account("account-01.toml")
+        pool = self._seq_pool()      # google_ai=auto — группы назначены
+        pool["cfg"]["xray_apply"] = False
+        self.write_state(pool)
+        self._write_wg_conf()
+        self.warp_defaults(
+            _wg_iface_exists=lambda iface=None: True,
+            _wg_runtime_endpoint=lambda iface=None: "162.159.192.7:2408",
+            _wg_latest_handshake=lambda iface=None: int(ft.now) + 5,
+        )
+        runner = _AddrRun(profile=WG_PROFILE_CONF_V6)
+        with patch.object(wp, "_run", runner), \
+                patch.object(wp, "time", ft), \
+                patch.object(wp, "apply_to_xray") as m_apply:
+            res = wp.slot_activate("account-01.toml")
+        self.assertTrue(res["ok"], res)
+        m_apply.assert_not_called()
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertIn(f"ip -6 rule add from {SEQ_V6}/128 lookup 309 pref 135",
+                      joined)
+
     def test_slot_activate_reapplies_xray_in_seq_v6(self):
         """Ротация сменила аккаунт → sendThrough в Xray и policy-rule
         обновляются автоматически (пр. 1: «с автоматическим обновлением
@@ -1812,6 +2003,21 @@ class TestCron(_PoolCase):
         self.assertIn("--health", content)
         self.assertIn(str(wp.MODULE_PATH), content)
         self.assertIn(wp.CRON_LOG, content)
+        wp._manage_cron(False)
+        self.assertFalse(wp.cron_installed())
+
+    def test_cron_reboot_restore_line(self):
+        """Пр. 4.5 (баг-репорт 27.12.2026): wg-warp.conf — Table=off;
+        таблица 309/pref 135 после ребута поднимается только
+        health_check_once. @reboot-строка запускает --health ~минуту
+        спустя (sleep — дать wg-quick подняться), не дожидаясь первого
+        тика */N (до 45 минут при интервале 45)."""
+        wp._manage_cron(True, 45)
+        content = self.cron_file.read_text()
+        self.assertIn("*/45 * * * *", content)
+        self.assertIn("@reboot root sleep 60 && /usr/bin/python3 ", content)
+        self.assertIn("--health", content.split("@reboot", 1)[1])
+        # снятие крона убирает и @reboot-строку
         wp._manage_cron(False)
         self.assertFalse(wp.cron_installed())
 
@@ -1923,6 +2129,49 @@ class TestTui(_PoolCase):
         self.write_state(self.base_pool(active={"file": "account-01.toml",
                                                 "since": 1.0}))
         self._run_tui(["0"])
+
+    def test_render_seq_v6_groups_menu_item(self):
+        """Пр. 3.2: в sequential + ip_version=6 пункт «8 Группы
+        маршрутизации» доступен из TUI (раньше был скрыт условием
+        parallel — включить google_ai из меню было невозможно)."""
+        self.make_account("account-01.toml")
+        pool = self.base_pool(active={"file": "account-01.toml",
+                                      "since": 1.0})
+        pool["cfg"]["ip_version"] = "6"
+        pool["groups"] = {"google_ai": "auto", "youtube": None,
+                          "custom": None}
+        self.write_state(pool)
+        with patch.object(wp, "_menu_groups") as m_g:
+            self._run_tui(["8", "0"])
+        m_g.assert_called_once()
+
+    def test_render_seq_v4_groups_item_inaccessible(self):
+        """Пр. 3.2 (обратная сторона): sequential + IPv4 — групп нет (нет
+        egress без SO_MARK): «8» — неверный выбор, _menu_groups не зовётся."""
+        pool = self.base_pool(active={"file": "account-01.toml",
+                                      "since": 1.0})
+        pool["cfg"]["ip_version"] = "4"
+        self.write_state(pool)
+        with patch.object(wp, "_menu_groups") as m_g:
+            self._run_tui(["8", "0"])
+        m_g.assert_not_called()
+
+    def test_menu_groups_render_no_double_off(self):
+        """Пр. 4.4: выключенная группа — одна «выкл» (было «выкл выкл»:
+        val_str и eff_str печатались подряд); назначенный тег без дубля;
+        авто без эффекта — «(эфф. выкл)»."""
+        pool = self.base_pool(mode="parallel", parallel=[])
+        pool["groups"] = {"google_ai": None, "youtube": "auto",
+                          "custom": "warp-slot-wg-warp2"}
+        self.write_state(pool)
+        with patch("builtins.input", side_effect=["0"]), \
+             patch("os.system"), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            wp._menu_groups()
+        text = out.getvalue()
+        self.assertNotIn("выкл выкл", text)
+        self.assertNotIn("авто выкл", text)
+        self.assertIn("(эфф. выкл)", text)
 
 
 if __name__ == "__main__":
