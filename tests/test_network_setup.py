@@ -11,6 +11,10 @@ _ufw_allow_if_missing делал ранний return и порт НЕ попад
 
 Теперь при существующем UFW-правиле порт регистрируется постфактум
 (force=True) — реестр знает правду независимо от истории UFW-правил.
+
+Сюда же (патч 28.12.2026) — RAM-тиры буферов/предохранителей стека
+(функциональные рендеры 99-vless-performance.conf на фейковом ядре +
+исходниковый контракт шаблона) и контракт мёртвых CFS-кнобов.
 ───────────────────────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
@@ -151,6 +155,162 @@ class TestIpForwardPreserve(unittest.TestCase):
         self.assertIn('_ipfwd_keep = Path("/proc/sys/net/ipv4/ip_forward"', src)
         # старая форма (безусловный 0 в режиме A) не должна возвращаться
         self.assertNotIn('{1 if INSTALL_MODE == "B" else 0}', src)
+
+
+class TestNetStackRamTiers(unittest.TestCase):
+    """RAM-тиры буферов/предохранителей стека (патч 28.12.2026).
+
+    До патча 99-vless-performance.conf носил big-box константы на любом
+    железе: tcp_mem/udp_mem ~102 ГБ в страницах (глобальный предохранитель
+    памяти TCP/UDP фактически снят на 1-2 ГБ нодах), rmem/wmem_max 128 МБ
+    на 512-МБ нодах, netdev_max_backlog 250000, hashsize conntrack
+    статичный 131072 при адаптивном max 2M (цепочки до 15 записей).
+    """
+
+    def _src(self) -> str:
+        return (_PROJECT_ROOT / "chimera" / "modules" /
+                "network_setup.py").read_text()
+
+    def test_template_binds_tier_values(self):
+        """Шаблон берёт буферы/предохранители/hashsize из tier-функции."""
+        src = self._src()
+        self.assertIn('net.core.rmem_max = {net["rmem_max"]}', src)
+        self.assertIn('net.core.wmem_max = {net["rmem_max"]}', src)
+        self.assertIn('net.ipv4.tcp_rmem = 4096 1048576 {net["rmem_max"]}', src)
+        self.assertIn('net.ipv4.tcp_wmem = 4096 1048576 {net["rmem_max"]}', src)
+        self.assertIn('net.ipv4.tcp_mem = {net["tcp_mem_low"]} '
+                      '{net["tcp_mem_pressure"]} {net["tcp_mem_max"]}', src)
+        self.assertIn('net.ipv4.udp_mem = {net["udp_mem_low"]} '
+                      '{net["udp_mem_pressure"]} {net["udp_mem_max"]}', src)
+        self.assertIn('net.core.netdev_max_backlog = {net["netdev_backlog"]}', src)
+        self.assertIn('hashsize.write_text(str(net["conntrack_hashsize"]))', src)
+
+    def test_big_box_constants_gone(self):
+        """Big-box константы не должны возвращаться."""
+        src = self._src()
+        self.assertNotIn("26777216", src)        # tcp_mem ~102 ГБ в страницах
+        self.assertNotIn("26214400", src)        # udp_mem ~100 ГБ
+        self.assertNotIn("786432 1048576", src)   # старая тройка tcp/udp_mem
+        self.assertNotIn("134217728", src)        # rmem/wmem_max 128 МБ статично
+        self.assertNotIn("net.core.netdev_max_backlog = 250000", src)
+        self.assertNotIn('hashsize.write_text("131072")', src)
+
+    def test_dead_scheduler_knobs_removed(self):
+        """CFS-кнобы sched_*/numa выкинуты (мусор в журнале + ложный warn).
+
+        EEVDF (ядро 6.6+; Debian 13 = 6.12) этих файлов не имеет —
+        sysctl --system шумит «cannot stat» и может отдавать ненулевой
+        код возврата: пункт меню применения показывает ложную ошибку.
+        numa_balancing=1 — дефолт ядра, запись ничего не меняла.
+        """
+        src = self._src()
+        for dead in ("kernel.numa_balancing",
+                     "kernel.sched_min_granularity_ns",
+                     "kernel.sched_wakeup_granularity_ns"):
+            self.assertNotIn(dead, src)
+
+    def test_new_performance_knobs(self):
+        """Выжимка 28.12.2026: notsent_lowat (память/латентность на сокете при
+        bulk-раздаче) + retries2 (мёртвые конненты мобильных клиентов —
+        освобождение вчетверо быстрее, легитимным keepalive не мешает)."""
+        src = self._src()
+        self.assertIn("net.ipv4.tcp_notsent_lowat = 131072", src)
+        self.assertIn("net.ipv4.tcp_retries2 = 10", src)
+
+    def _render(self, total_ram: int) -> str:
+        """Функциональный рендер apply_network_optimizations на фейковом ядре.
+
+        Path.write_text подменён на память (в т.ч. /sys-цели — тест на
+        раннере-ноде не трогает прод-деревья), builtins.open охраняет
+        /etc/modules-load.d/bbr.conf (append уходит в StringIO).
+        """
+        import io
+        import types as _types
+        fake_core = _types.ModuleType("chimera._core")
+        adaptive = {"overcommit": "1", "swappiness": "10",
+                    "conntrack": "2000000", "file_max": "2097152"}
+
+        def fake_run(cmd, **kw):
+            m = MagicMock()
+            m.returncode = 0
+            m.stdout = ""
+            if cmd[:2] == ["uname", "-r"]:
+                m.stdout = "6.1.0-18-amd64\n"
+            elif cmd[:2] == ["sysctl", "net.ipv4.tcp_available_congestion_control"]:
+                m.stdout = "net.ipv4.tcp_available_congestion_control = bbr cubic\n"
+            return m
+
+        fake_core.info = lambda *a, **kw: None
+        fake_core.success = lambda *a, **kw: None
+        fake_core._run = fake_run
+        fake_core.PROGRESS = MagicMock()
+        fake_core.get_adaptive_value = lambda p: adaptive.get(p, "")
+        fake_core.command_exists = lambda c: False
+        fake_core.TOTAL_RAM = total_ram
+        fake_core.TOTAL_CPU = 2
+        fake_core.INSTALL_MODE = "A"
+        fake_core.OPTIMIZER_CONF = Path("/etc/sysctl.d/99-vless-performance.conf")
+        fake_core.LIMITS_CONF = Path("/etc/security/limits.d/99-xray-limits.conf")
+        fake_core.SYSTEMD_CONF = Path("/etc/systemd/system.conf.d/99-xray.conf")
+        sys.modules["chimera._core"] = fake_core
+
+        writes: dict = {}
+
+        def fake_write(self, data, *a, **kw):
+            writes[str(self)] = data
+            return len(data)
+
+        _real_open = open
+
+        def guarded_open(f, *a, **kw):
+            if "bbr.conf" in str(f):
+                return io.StringIO()
+            return _real_open(f, *a, **kw)
+
+        from chimera.modules import network_setup as ns
+        with patch.object(Path, "write_text", fake_write), \
+             patch.object(Path, "mkdir", lambda self, *a, **kw: None), \
+             patch.object(Path, "touch", lambda self, *a, **kw: None), \
+             patch.object(Path, "chmod", lambda self, *a, **kw: None), \
+             patch("builtins.open", guarded_open):
+            ns.apply_network_optimizations()
+        return writes.get("/etc/sysctl.d/99-vless-performance.conf", "")
+
+    def test_render_small_node(self):
+        """TOTAL_RAM=256: тир 8 МБ / tcp 128 МБ / backlog 2000 + выжимка."""
+        content = self._render(256)
+        self.assertTrue(content, "sysctl-файл не отрендерился")
+        for needle in (
+            "net.ipv4.tcp_congestion_control = bbr",
+            "net.core.default_qdisc = fq",
+            "net.core.rmem_max = 8388608",
+            "net.core.wmem_max = 8388608",
+            "net.ipv4.tcp_rmem = 4096 1048576 8388608",
+            "net.ipv4.tcp_wmem = 4096 1048576 8388608",
+            "net.ipv4.tcp_mem = 8192 16384 32768",
+            "net.ipv4.udp_mem = 4096 8192 16384",
+            "net.core.netdev_max_backlog = 2000",
+            "net.netfilter.nf_conntrack_max = 2000000",
+            "net.ipv4.tcp_notsent_lowat = 131072",
+            "net.ipv4.tcp_retries2 = 10",
+            "net.core.rmem_default = 7500000",
+            "net.core.wmem_default = 7500000",
+        ):
+            self.assertIn(needle, content)
+        for dead in ("numa_balancing", "sched_min_granularity",
+                     "sched_wakeup_granularity", "26777216", "250000"):
+            self.assertNotIn(dead, content)
+
+    def test_render_big_node(self):
+        """TOTAL_RAM=8192: верхний тир 64 МБ / tcp 1 ГБ / backlog 16000."""
+        content = self._render(8192)
+        for needle in (
+            "net.core.rmem_max = 67108864",
+            "net.ipv4.tcp_mem = 65536 131072 262144",
+            "net.ipv4.udp_mem = 32768 65536 131072",
+            "net.core.netdev_max_backlog = 16000",
+        ):
+            self.assertIn(needle, content)
 
 
 if __name__ == "__main__":

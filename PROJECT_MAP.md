@@ -17,7 +17,7 @@
 | Файл | За что отвечает |
 |---|---|
 | `box_renderer.py` | Отрисовка рамок/меню в TUI — `_box_top/_box_row/_box_sep/_box_bottom/_box_item` |
-| `resources.py` | Базовые генераторы и хелперы — `gen_uuid/gen_hex/gen_spiderx/get_server_ip/country_flag_emoji/get_server_country_cached/get_adaptive_value/generate_self_signed_cert` |
+| `resources.py` | Базовые генераторы и хелперы — `gen_uuid/gen_hex/gen_spiderx/get_server_ip/country_flag_emoji/get_server_country_cached/get_adaptive_value/get_net_stack_values/generate_self_signed_cert` |
 | `system_deps.py` | Определение пакетного менеджера (apt/dnf) + `ensure_startup_dependencies` (загрузка всех системных пакетов) |
 | `tui.py` | TUI-виджеты без сторонних зависимостей — `tui_input/tui_confirm/tui_select/tui_progress/tui_form` |
 | `scheduler.py` | Cron-планировщик для меню |
@@ -39,7 +39,7 @@
 | `install_prompts.py` | Интерактивные запросы параметров установки — `prompt_parameters/prompt_install_mode/prompt_protocol_mode/prompt_awg_exit_mode` |
 | `nginx_setup.py` | Настройка Nginx: `create_website` (6 шаблонов), `setup_nginx_temp/final` (xHTTP TLS / AWG / REALITY+Unix-сокет), `setup_nginx_systemd_override` |
 | `ssl_certbot.py` | Получение SSL-сертификата через certbot, `fix_letsencrypt_permissions`, `setup_cert_renewal`, мониторинг certbot renew (cron 2×/день) |
-| `network_setup.py` | Настройка файрвола (ufw/iptables), sysctl-оптимизации (BBR+fq, conntrack, буферы), `apply_sysctl_and_limits` |
+| `network_setup.py` | Настройка файрвола (ufw/iptables), sysctl-оптимизации (BBR+fq, conntrack, RAM-тиры буферов/предохранителей через `get_net_stack_values`, notsent_lowat, retries2), `apply_sysctl_and_limits` |
 | `dnscrypt_setup.py` | Установка DNSCrypt-proxy (бинарник + конфиг + systemd-юнит + пользователь dnscrypt), `apply_dnscrypt_tuning` |
 | `dnscrypt_selector.py` | Меню выбора резолверов DNSCrypt |
 | `dnscrypt_advanced.py` | [RA] расширенный пресет DNSCrypt: пул 245/51 страна, анонимизация, RTT-замер (синк с живым списком, кладбище, экстренный фолбэк, тест цепочки) |

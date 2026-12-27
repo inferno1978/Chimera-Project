@@ -10,7 +10,11 @@ limits, BBR, conntrack, THP) + применение sysctl из меню.
   • apply_network_optimizations() — пишет /etc/sysctl.d/99-vless-performance.conf
                                     + limits.conf + systemd override.
                                     Адаптивно под TOTAL_RAM/TOTAL_CPU.
-                                    BBR+fq если ядро ≥ 4.9.
+                                    BBR+fq если ядро ≥ 4.9. RAM-тиры
+                                    буферов/предохранителей стека —
+                                    get_net_stack_values() из resources
+                                    (патч 28.12.2026: вместо big-box
+                                    констант — доля от RAM).
   • apply_sysctl_and_limits()    — применяется из меню (sysctl --system).
 
 Никаких других state.json мутаций. Все константы (OPTIMIZER_CONF, LIMITS_CONF,
@@ -277,6 +281,13 @@ def apply_network_optimizations() -> None:
     conntrack   = get_adaptive_value("conntrack")  or "1048576"
     file_max    = get_adaptive_value("file_max")   or "2097152"
 
+    # RAM-тир стека (28.12.2026): буферы/предохранители/hashsize по железу.
+    # Раньше big-box константы (tcp_mem ~102 ГБ в страницах, rmem_max 128 МБ
+    # на 512-МБ нодах, backlog 250000, hashsize один на все тиры) стояли на
+    # любом железе — см. get_net_stack_values (обоснование тиров).
+    from chimera.modules.resources import get_net_stack_values
+    net = get_net_stack_values(TOTAL_RAM or 0)
+
     # BBR detection
     try:
         kernel_ver = _run(["uname", "-r"], capture=True, check=False).stdout.strip()
@@ -306,25 +317,41 @@ def apply_network_optimizations() -> None:
         #  Адаптировано под: {TOTAL_RAM}MB RAM, {TOTAL_CPU} CPU
         # =============================================================
         {congestion_lines}net.ipv4.tcp_fastopen = 3
-        net.core.rmem_max = 134217728
-        net.core.wmem_max = 134217728
+        net.core.rmem_max = {net["rmem_max"]}
+        net.core.wmem_max = {net["rmem_max"]}
         # Выровнено с AWG standalone (AWGS_SYSCTL_TARGETS): TCP-буферы растёт
         # автотюнинг через tcp_rmem/tcp_wmem и от *_default не зависят,
         # а UDP-сокеты (WireGuard/AWG) получают SO_RCVBUF по умолчанию отсюда.
         # 1048576 ломало AWG-диагностику после ребута: этот файл применяется
         # ПОСЛЕДНИМ в /etc/sysctl.d (lexicographic: awg < csqtt < telemt <
         # vless) и перезаписывал 7500000 из 99-awg-standalone.conf.
+        # Потолок тира ≥ 8388608 > 7500000 — floor AWG MIN-keys соблюдён.
         net.core.rmem_default = 7500000
         net.core.wmem_default = 7500000
-        net.ipv4.tcp_rmem = 4096 1048576 134217728
-        net.ipv4.tcp_wmem = 4096 1048576 134217728
-        net.ipv4.tcp_mem = 786432 1048576 26777216
+        net.ipv4.tcp_rmem = 4096 1048576 {net["rmem_max"]}
+        net.ipv4.tcp_wmem = 4096 1048576 {net["rmem_max"]}
+        # Единица tcp_mem/udp_mem — СТРАНИЦЫ (4К), не байты. Тир = доля RAM:
+        # low RAM/16, pressure RAM/8, max RAM/4 (tcp) / RAM/8 (udp) тира —
+        # глобальный предохранитель памяти стека живёт на любом железе
+        # (раньше ~102 ГБ — т.е. снят на 1-2 ГБ нодах).
+        net.ipv4.tcp_mem = {net["tcp_mem_low"]} {net["tcp_mem_pressure"]} {net["tcp_mem_max"]}
+        net.ipv4.udp_mem = {net["udp_mem_low"]} {net["udp_mem_pressure"]} {net["udp_mem_max"]}
+        # Пейсинг-очередь на сокете: держим ≤128К неотправленного в ядре,
+        # остальное — в буфере приложения (канон загруженных прокси: меньше
+        # памяти на соединение при bulk-раздаче, ровное поведение под
+        # давлением; приём из документации nginx).
+        net.ipv4.tcp_notsent_lowat = 131072
+        # Мёртвое соединение (клиент исчез без FIN — самолёт-режим): дефолт 15
+        # ≈ 15 мин держит сокет+fd+conntrack под ретрансмиссиями; 10 ≈ 3.5
+        # мин — память освобождается вчетверо быстрее, легитимным живым
+        # соединениям (наши keepalive 600/60/6) не мешает.
+        net.ipv4.tcp_retries2 = 10
         net.core.optmem_max = 65536
         net.ipv4.tcp_moderate_rcvbuf = 1
         net.core.netdev_budget = 600
         net.core.somaxconn = 65535
         net.ipv4.tcp_max_syn_backlog = 65535
-        net.core.netdev_max_backlog = 250000
+        net.core.netdev_max_backlog = {net["netdev_backlog"]}
         net.netfilter.nf_conntrack_max = {conntrack}
         net.ipv4.ip_local_port_range = 1024 65535
         net.ipv4.tcp_tw_reuse = 1
@@ -366,7 +393,8 @@ def apply_network_optimizations() -> None:
         net.ipv6.conf.default.accept_dad = 1
         net.ipv6.conf.all.accept_source_route = 0
         net.ipv6.conf.default.accept_source_route = 0
-        net.ipv4.udp_mem = 786432 1048576 26214400
+        # net.ipv4.udp_mem — ПЕРЕЕХАЛ вверх к tcp_mem (RAM-тир, патч 28.12.2026;
+        # дубль здесь перекрывал тирное значение последней строкой файла)
         net.ipv4.udp_rmem_min = 16384
         net.ipv4.udp_wmem_min = 16384
         net.ipv4.tcp_syncookies = 1
@@ -380,9 +408,6 @@ def apply_network_optimizations() -> None:
         vm.swappiness = {swappiness}
         vm.dirty_ratio = 15
         vm.dirty_background_ratio = 5
-        kernel.numa_balancing = 1
-        kernel.sched_min_granularity_ns = 10000000
-        kernel.sched_wakeup_granularity_ns = 15000000
         kernel.panic = 10
         kernel.panic_on_oops = 1
     """)
@@ -444,7 +469,10 @@ def apply_network_optimizations() -> None:
     hashsize = Path("/sys/module/nf_conntrack/parameters/hashsize")
     if hashsize.exists():
         try:
-            hashsize.write_text("131072")
+            # max/8 по канону: тиры синхронны с get_adaptive_value (262144→
+            # 32768, 524288→65536, 2000000→262144; раньше статично 131072
+            # при адаптивном max до 2M — цепочки до 15 записей на корзину).
+            hashsize.write_text(str(net["conntrack_hashsize"]))
         except Exception:
             pass
 

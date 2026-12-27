@@ -10,6 +10,8 @@ chimera/modules/resources.py
   • country_flag_emoji()                     — emoji-флаг по ISO 3166-1 alpha-2
   • get_server_country() / _cached()         — страна по IP (ip-api.com)
   • get_adaptive_value()                     — адаптивные sysctl-параметры
+  • get_net_stack_values()                   — RAM-тиры буферов/предохранителей
+                                               сетевого стека (network_setup)
   • generate_self_signed_cert()              — openssl self-signed
 
 Не вынесены (остались в _core.py, т.к. мутируют globals):
@@ -213,6 +215,74 @@ def get_adaptive_value(param: str) -> str:
             "conntrack": "2000000", "file_max": "2097152",
         }
     return mapping.get(param, "")
+
+
+# ============================================================================
+#  RAM-ТИРЫ СЕТЕВОГО СТЕКА (буферы/предохранители/hashsize conntrack)
+# ============================================================================
+def get_net_stack_values(total_ram_mb: int) -> dict:
+    """Буферы и предохранители стека по RAM-тиру (анализ 28.12.2026).
+
+    До патча 99-vless-performance.conf носил big-box константы на ЛЮБОМ
+    железе: tcp_mem/udp_mem ~102 ГБ (единица — СТРАНИЦЫ, т.е. глобальный
+    предохранитель памяти TCP/UDP был снят на 1-2 ГБ нодах), rmem/wmem_max
+    128 МБ на 512-МБ нодах, netdev_max_backlog 250000, hashsize conntrack
+    один на все тиры при адаптивном max 2M. Тир — честная доля от RAM.
+
+    Возвращаемые ключи (все int):
+      tcp_mem_low/pressure/max   — страницы 4К: RAM/16, RAM/8, RAM/4 тира
+      udp_mem_low/pressure/max   — страницы 4К: половина от tcp-линии
+                                   (TCP — основной транспорт VLESS/Telemt;
+                                   AWG-ноды получают UDP-очередь без
+                                   суммарного перебора RAM)
+      rmem_max                   — потолок буфера сокета: 8/16/32/64 МБ.
+                                   32 МБ покрывает 1 Гбит/с при 250 мс
+                                   (трансатлантический BDP) с запасом;
+                                   минимум 8388608 > 7500000 — floors
+                                   AWGS_SYSCTL_TARGETS/MIN-keys (AWG-
+                                   диагностика без WARN, rmem_default
+                                   7500000 из 99-awg-standalone.conf
+                                   умещается под потолком любого тира)
+      netdev_backlog             — 2K/4K/8K/16K (умолчание ядра 1000;
+                                   250000 на 1-2 ГБ ноде = сотни МБ
+                                   памяти под бёрст + латентность;
+                                   под штормом ранний honest-drop
+                                   безопаснее бесконечной очередью)
+      conntrack_hashsize         — max/8 по канону (262144→32768,
+                                   524288→65536, 2000000→262144;
+                                   тиры синхронны с get_adaptive_value)
+    """
+    if total_ram_mb < 512:
+        return {
+            "tcp_mem_low": 8192, "tcp_mem_pressure": 16384, "tcp_mem_max": 32768,
+            "udp_mem_low": 4096, "udp_mem_pressure": 8192, "udp_mem_max": 16384,
+            "rmem_max": 8388608,
+            "netdev_backlog": 2000,
+            "conntrack_hashsize": 32768,
+        }
+    if total_ram_mb < 1024:
+        return {
+            "tcp_mem_low": 16384, "tcp_mem_pressure": 32768, "tcp_mem_max": 65536,
+            "udp_mem_low": 8192, "udp_mem_pressure": 16384, "udp_mem_max": 32768,
+            "rmem_max": 16777216,
+            "netdev_backlog": 4000,
+            "conntrack_hashsize": 65536,
+        }
+    if total_ram_mb < 2048:
+        return {
+            "tcp_mem_low": 32768, "tcp_mem_pressure": 65536, "tcp_mem_max": 131072,
+            "udp_mem_low": 16384, "udp_mem_pressure": 32768, "udp_mem_max": 65536,
+            "rmem_max": 33554432,
+            "netdev_backlog": 8000,
+            "conntrack_hashsize": 262144,
+        }
+    return {
+        "tcp_mem_low": 65536, "tcp_mem_pressure": 131072, "tcp_mem_max": 262144,
+        "udp_mem_low": 32768, "udp_mem_pressure": 65536, "udp_mem_max": 131072,
+        "rmem_max": 67108864,
+        "netdev_backlog": 16000,
+        "conntrack_hashsize": 262144,
+    }
 
 
 # ============================================================================
