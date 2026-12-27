@@ -71,7 +71,12 @@ run_modules() {  # $1=список-файл, $2=блокирующий(0/1)
   while IFS= read -r m; do
     case "$m" in ''|\#*) continue;; esac
     local out st ran
-    out=$(timeout "$MODULE_TIMEOUT" "$PY" -m unittest "$m" -q 2>&1); st=$?
+    # < /dev/null: юнит-процесс наследовал stdin цикла (сам манифест!) —
+    # незамоканный input() в тесте на не-tty stdin вычитывает буферизованный
+    # кусок ~4КБ (84 строки манифеста), и 76 модулей молча выпадали из
+    # гейта с ok=304 fail=0 (инцидент vpscp _pause). Отвязываем: тесты
+    # получают EOF, а не строки манифеста.
+    out=$(timeout "$MODULE_TIMEOUT" "$PY" -m unittest "$m" -q < /dev/null 2>&1); st=$?
     ran=$(printf '%s' "$out" | grep -oE 'Ran [0-9]+' | tail -1 | grep -oE '[0-9]+' || true)
     if [ "$st" -eq 0 ]; then
       mods_ok=$((mods_ok+1))

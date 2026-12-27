@@ -22,14 +22,18 @@ tests/test_vpscp.py
   7. TestMigrations        — aerich init-db (свежая) / migrate+upgrade (существ.),
                              migrate.py --lang ru, secure → sudo -u tgbot
   8. TestCliWrapper        — tgcp-bot: cd /opt/tg-bot + venv manage.py "$@"
-  9. TestInstall           — полный флоу установки: .env (WEB_PUBLIC_URL из
-                             nginx front, пароль WebUI), юниты, state.json,
-                             регистрация backend-порта, Web-выкл → disabled
+  9. TestInstall           — полный флоу установки: выбор портов (_ask_port),
+                             .env (WEB_PUBLIC_URL из nginx front, пароль WebUI),
+                             юниты, state.json, регистрация backend-порта,
+                             Web-выкл → disabled без портов
  10. TestStatus            — статус: парсинг .env/юнитов/смоук-код
  11. TestUpdate           — редеплой + pip + upgrade + INSTALLED_VERSION + рестарт
  12. TestUninstall         — юниты/wrapper удалены, front+реестр очищены, wipe
  13. TestMenu              — TUI-меню: вход/выход, пункт 1 (статус)
- 14. TestPromptConfig      — интерактивный опрос: валидация токена/ID/порта
+ 14. TestAskPort           — выбор порта: валидация диапазона, конфликты
+                             port_registry (exclude_service), цикл повторного
+                             ввода, Q-отмена, default по Enter
+ 15. TestPromptConfig      — интерактивный опрос: валидация токена/ID
 
 ВСЁ через моки: vpscp._run (единственная точка subprocess — патчится целиком),
 модульные константы-пути (INSTALL_ROOT/BOT_UNIT/…) → tmp, соседи
@@ -95,6 +99,11 @@ class _VpscpCase(unittest.TestCase):
             mock.patch.object(vpscp, "NGINX_STATE_FILE", tmp / "vpscp_front.json"),
             mock.patch.object(vpscp, "_LOG_FILE", tmp / "chimera.log"),
             mock.patch.object(vpscp, "_run", self.runner),
+            # _pause() → незамоканный input(): на не-tty stdin (гейт ci_suite
+            # читает манифест ИЗ ТОГО ЖЕ дескриптора) input() вычитывает
+            # буферизованный кусок ~4КБ — 84 строки манифеста, 76 модулей
+            # молча выпадали из гейта (ok=304 при fail=0). Мокаем везде.
+            mock.patch.object(vpscp, "_pause", lambda: None),
             mock.patch.object(vpscp, "_info", lambda *a, **k: None),
             mock.patch.object(vpscp, "_ok", lambda *a, **k: None),
             mock.patch.object(vpscp, "_warn", lambda *a, **k: None),
@@ -226,7 +235,9 @@ class TestEnvFile(_VpscpCase):
 class TestDeploySource(_VpscpCase):
 
     def test_fresh_deploy(self):
-        self.assertTrue(vpscp._deploy_source())
+        ok, msg = vpscp._deploy_source()
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
         self.assertTrue((self.root / "bot.py").is_file())
         self.assertTrue((self.root / "logs" / "bot").is_dir())
         self.assertTrue((self.root / "config").is_dir())
@@ -238,7 +249,7 @@ class TestDeploySource(_VpscpCase):
         (self.root / "core" / "static" / "vendor").mkdir(parents=True)
         (self.root / "core" / "static" / "vendor" / "chart.js").write_text(
             "x", encoding="utf-8")
-        self.assertTrue(vpscp._deploy_source())
+        self.assertTrue(vpscp._deploy_source()[0])
         self.assertTrue((self.root / "config" / "nodes.json").is_file())
         self.assertTrue((self.root / "core" / "static" / "vendor" / "chart.js").is_file())
         self.assertEqual(vpscp._env_read()["TG_BOT_TOKEN"], "111:AAA")
@@ -249,7 +260,9 @@ class TestDeploySource(_VpscpCase):
 
     def test_missing_vendor_source(self):
         with mock.patch.object(vpscp, "VENDOR_SRC", Path(self._tmp.name) / "nope"):
-            self.assertFalse(vpscp._deploy_source())
+            ok, msg = vpscp._deploy_source()
+            self.assertFalse(ok)
+            self.assertIn("вендор-источник", msg)
 
 
 # ── 5. Web-ассеты ────────────────────────────────────────────────────────────
@@ -276,7 +289,9 @@ class TestVendorAssets(_VpscpCase):
         vdir.mkdir(parents=True)
         for name in vpscp.WEB_ASSETS:
             (vdir / name).write_text("old", encoding="utf-8")
-        self.assertTrue(vpscp._download_vendor_assets(None))
+        ok, failed = vpscp._download_vendor_assets(None)
+        self.assertTrue(ok)
+        self.assertEqual(failed, "")
         self.assertFalse(any(c[0] == "curl" for c in self.runner.calls))
 
     def test_download_via_curl_then_prev_fallback(self):
@@ -285,7 +300,8 @@ class TestVendorAssets(_VpscpCase):
             Path(out).write_text("cdn-content-123", encoding="utf-8")
 
         self.runner.add(lambda c: c[0] == "curl", rc=0, writer=write_out)
-        self.assertTrue(vpscp._download_vendor_assets(None))
+        ok, failed = vpscp._download_vendor_assets(None)
+        self.assertTrue(ok)
         self.assertTrue((self.root / "core" / "static" / "vendor"
                          / "chart.js").is_file())
 
@@ -295,13 +311,16 @@ class TestVendorAssets(_VpscpCase):
         prev.mkdir(parents=True)
         (prev / "xterm.js").write_text("prev-content", encoding="utf-8")
         (self.root / "core" / "static" / "vendor" / "xterm.js").unlink()
-        self.assertTrue(vpscp._download_vendor_assets(prev))
+        ok, failed = vpscp._download_vendor_assets(prev)
+        self.assertTrue(ok)
         self.assertEqual((self.root / "core" / "static" / "vendor"
                           / "xterm.js").read_text(), "prev-content")
 
     def test_download_all_fail(self):
         self.runner.add(lambda c: c[0] == "curl", rc=22)
-        self.assertFalse(vpscp._download_vendor_assets(None))
+        ok, failed = vpscp._download_vendor_assets(None)
+        self.assertFalse(ok)
+        self.assertIn("chart.js", failed)
 
 
 # ── 6. systemd-юниты ─────────────────────────────────────────────────────────
@@ -328,7 +347,9 @@ class TestUnits(_VpscpCase):
 
     def test_write_units_files_and_systemctl(self):
         vpscp._deploy_source()
-        self.assertTrue(vpscp._write_units("secure", start=True))
+        ok, msg = vpscp._write_units("secure", start=True)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
         unit = vpscp.BOT_UNIT.read_text(encoding="utf-8")
         self.assertIn("User=tgbot", unit)
         self.assertTrue((self.root / ".runtime_guard.py").is_file())
@@ -348,7 +369,7 @@ class TestMigrations(_VpscpCase):
 
     def test_init_db_fresh(self):
         self._aerich_present()
-        self.assertTrue(vpscp._run_migrations("root"))
+        self.assertTrue(vpscp._run_migrations("root")[0])
         cmd = " ".join(self.runner.calls[-1])
         self.assertIn("init-db", cmd)
         self.assertIn("migrate.py", cmd)
@@ -358,7 +379,7 @@ class TestMigrations(_VpscpCase):
     def test_upgrade_existing(self):
         self._aerich_present()
         (self.root / "migrations" / "models").mkdir(parents=True)
-        self.assertTrue(vpscp._run_migrations("root"))
+        self.assertTrue(vpscp._run_migrations("root")[0])
         cmd = " ".join(self.runner.calls[-1])
         self.assertIn("migrate --name update", cmd)
         self.assertIn("upgrade", cmd)
@@ -366,19 +387,22 @@ class TestMigrations(_VpscpCase):
 
     def test_secure_runs_as_tgbot(self):
         self._aerich_present()
-        self.assertTrue(vpscp._run_migrations("secure"))
+        self.assertTrue(vpscp._run_migrations("secure")[0])
         cmd = self.runner.calls[-1]
         self.assertEqual(cmd[:3], ["sudo", "-u", "tgbot"])
 
     def test_no_aerich_binary(self):
-        self.assertFalse(vpscp._run_migrations("root"))
+        ok, msg = vpscp._run_migrations("root")
+        self.assertFalse(ok)
+        self.assertIn("Aerich", msg)
 
 
 # ── 8. CLI-обёртка ───────────────────────────────────────────────────────────
 class TestCliWrapper(_VpscpCase):
 
     def test_wrapper_content(self):
-        self.assertTrue(vpscp._write_cli_wrapper())
+        ok, msg = vpscp._write_cli_wrapper()
+        self.assertTrue(ok)
         text = vpscp.CLI_WRAPPER.read_text(encoding="utf-8")
         self.assertIn("cd " + str(vpscp.INSTALL_ROOT), text)
         self.assertIn('manage.py "$@"', text)
@@ -408,36 +432,43 @@ class TestInstall(_VpscpCase):
            "web_port": 8180, "sentry_dsn": "", "mode": "secure",
            "web_enabled": True}
 
-    def _run_install(self, web_enabled=True):
+    def _run_install(self, web_enabled=True, web_port=8281, front_port=9443):
         def _fake_venv(as_user=True):
-            # venv «создан»: миграции видят aerich-бинарь
+            # venv «создан»: миграции видят aerich-бинарь; контракт (ok, msg)
             (vpscp.VENV_PATH / "bin").mkdir(parents=True, exist_ok=True)
             (vpscp.VENV_PATH / "bin" / "aerich").write_text("#!/bin/sh\n",
                                                             encoding="utf-8")
-            return True
+            return True, ""
 
         with mock.patch.object(vpscp, "_prompt_config",
                                return_value=dict(self.CFG, web_enabled=web_enabled)), \
              mock.patch.object(vpscp.os, "geteuid", return_value=0), \
              mock.patch.object(vpscp, "_make_venv", side_effect=_fake_venv) as mkvenv, \
-             mock.patch.object(vpscp, "_ensure_service_user", return_value=True), \
-             mock.patch.object(vpscp, "_download_vendor_assets", return_value=True), \
+             mock.patch.object(vpscp, "_ensure_service_user",
+                               return_value=(True, "")), \
+             mock.patch.object(vpscp, "_download_vendor_assets",
+                               return_value=(True, "")), \
              mock.patch.object(vpscp, "_smoke_backend", return_value=True), \
-             mock.patch.object(vpscp, "_register_backend_port") as reg_port, \
+             mock.patch.object(vpscp, "_ask_port",
+                               side_effect=[web_port, front_port]) as ask_port, \
+             mock.patch.object(vpscp, "_register_backend_port",
+                               return_value=(True, "")) as reg_port, \
              mock.patch.object(
                  vpscp, "_nginx_front_install_interactive",
                  return_value={"enabled": True, "url": "https://p.org:8443",
                                "domain": "p.org", "https_port": 8443}) as front:
             ok = vpscp.vpscp_install()
-        return ok, mkvenv, reg_port, front
+        return ok, mkvenv, reg_port, front, ask_port
 
     def test_full_install(self):
-        ok, mkvenv, reg_port, front = self._run_install()
+        ok, mkvenv, reg_port, front, ask_port = self._run_install()
         self.assertTrue(ok)
         mkvenv.assert_called_once_with(True)          # secure → от tgbot
-        front.assert_called_once_with(8180)
-        reg_port.assert_called_once_with(8180)
+        # Порты ВЫБРАНЫ на установке (не хардкод) и доехали до всех мест:
+        front.assert_called_once_with(8281, 9443)     # backend + front
+        reg_port.assert_called_once_with(8281)         # port_registry (loopback)
         env = vpscp._env_read()
+        self.assertEqual(env["WEB_SERVER_PORT"], "8281")
         self.assertEqual(env["WEB_PUBLIC_URL"], "https://p.org:8443")
         self.assertEqual(env["ENABLE_WEB_UI"], "true")
         self.assertEqual(env["TG_BOT_TOKEN"], "111:AAA")
@@ -447,19 +478,33 @@ class TestInstall(_VpscpCase):
         self.assertTrue(vpscp.vpscp_installed())
         st = vpscp.vpscp_state()
         self.assertTrue(st["enabled"])
+        self.assertEqual(st["web_port"], 8281)         # выбранный порт — в state
+        self.assertEqual(st["https_port"], 9443)
         self.assertEqual(st["url"], "https://p.org:8443")
         self.assertEqual(st["version"], "1.29.0")
         joined = [" ".join(c) for c in self.runner.calls]
         self.assertTrue(any("chown -R tgbot:tgbot" in j for j in joined))
 
     def test_install_webui_disabled(self):
-        ok, mkvenv, reg_port, front = self._run_install(web_enabled=False)
+        ok, mkvenv, reg_port, front, ask_port = self._run_install(web_enabled=False)
         self.assertTrue(ok)
+        # Web-выкл: ни портов, ни фронта, ни регистрации в port_registry
         front.assert_not_called()
+        ask_port.assert_not_called()
+        reg_port.assert_not_called()
         env = vpscp._env_read()
         self.assertEqual(env["ENABLE_WEB_UI"], "false")
         self.assertEqual(env["WEB_TLS_MODE"], "disabled")
         self.assertTrue(vpscp.vpscp_state()["enabled"])
+
+    def test_install_port_cancel_aborts(self):
+        # Отмена выбора порта (Q) прерывает установку ДО деплоя
+        with mock.patch.object(vpscp, "_prompt_config",
+                               return_value=dict(self.CFG, web_enabled=True)), \
+             mock.patch.object(vpscp.os, "geteuid", return_value=0), \
+             mock.patch.object(vpscp, "_ask_port", return_value=None):
+            self.assertFalse(vpscp.vpscp_install())
+        self.assertFalse(vpscp.vpscp_installed())
 
     def test_install_not_root(self):
         with mock.patch.object(vpscp.os, "geteuid", return_value=1000):
@@ -503,7 +548,8 @@ class TestUpdate(_VpscpCase):
                                                            encoding="utf-8")
         (self.root / "migrations" / "models").mkdir(parents=True)
         with mock.patch.object(vpscp.os, "geteuid", return_value=0), \
-             mock.patch.object(vpscp, "_download_vendor_assets", return_value=True), \
+             mock.patch.object(vpscp, "_download_vendor_assets",
+                               return_value=(True, "")), \
              mock.patch.object(vpscp, "_smoke_backend", return_value=True):
             self.assertTrue(vpscp.vpscp_update())
         joined = [" ".join(c) for c in self.runner.calls]
@@ -529,7 +575,7 @@ class TestUninstall(_VpscpCase):
         vpscp.WATCHDOG_UNIT.write_text("[Unit]\n", encoding="utf-8")
         vpscp.CLI_WRAPPER.write_text("#!/bin/bash\n", encoding="utf-8")
         with mock.patch.object(vpscp.os, "geteuid", return_value=0), \
-             mock.patch.object(vpscp, "_ask", side_effect=["n", "yes"]), \
+             mock.patch.object(vpscp, "_ask_box", side_effect=["n", "yes"]), \
              mock.patch.object(pnf, "panel_nginx_front_remove") as rm_front, \
              mock.patch.object(preg, "port_unregister") as unreg:
             self.assertTrue(vpscp.vpscp_uninstall())
@@ -546,14 +592,14 @@ class TestUninstall(_VpscpCase):
     def test_uninstall_wipe(self):
         self._fake_install()
         with mock.patch.object(vpscp.os, "geteuid", return_value=0), \
-             mock.patch.object(vpscp, "_ask", side_effect=["y", "yes"]):
+             mock.patch.object(vpscp, "_ask_box", side_effect=["y", "yes"]):
             self.assertTrue(vpscp.vpscp_uninstall())
         self.assertFalse(self.root.exists())
 
     def test_uninstall_cancelled(self):
         self._fake_install()
         with mock.patch.object(vpscp.os, "geteuid", return_value=0), \
-             mock.patch.object(vpscp, "_ask", side_effect=["n", "no"]):
+             mock.patch.object(vpscp, "_ask_box", side_effect=["n", "no"]):
             self.assertFalse(vpscp.vpscp_uninstall())
         self.assertTrue(self.root.is_dir())
 
@@ -570,8 +616,9 @@ class TestMenu(_VpscpCase):
         self._fake_install()
         self.runner.add(lambda c: c[:2] == ["systemctl", "is-active"], rc=3)
         self.runner.add(lambda c: c[0] == "curl", rc=0, stdout="200")
+        # _pause замокан в setUp — его ввод не ест элемент side_effect
         with mock.patch.object(vpscp.os, "system", lambda *a, **k: 0), \
-             mock.patch("builtins.input", side_effect=["1", "", "0"]):
+             mock.patch("builtins.input", side_effect=["1", "0"]):
             vpscp.do_vpscp_menu()
 
     def test_menu_not_installed_shows_install(self):
@@ -580,7 +627,57 @@ class TestMenu(_VpscpCase):
             vpscp.do_vpscp_menu()
 
 
-# ── 14. Интерактивный опрос ──────────────────────────────────────────────────
+# ── 14. Выбор порта (канон triple_panel._ask_web_port) ───────────────────────
+class TestAskPort(_VpscpCase):
+
+    def test_validate_range(self):
+        ok, conflicts = vpscp._validate_port(80, "vpscp_web")
+        self.assertFalse(ok)
+        self.assertIn("1024-65535", conflicts[0])
+        ok, _ = vpscp._validate_port(70000, "vpscp_web")
+        self.assertFalse(ok)
+
+    def test_validate_free_and_conflict(self):
+        with mock.patch.object(vpscp, "_port_conflicts", return_value=[]):
+            ok, conflicts = vpscp._validate_port(8180, "vpscp_web")
+            self.assertTrue(ok)
+            self.assertEqual(conflicts, [])
+        with mock.patch.object(vpscp, "_port_conflicts", return_value=[
+                {"type": "registry", "detail": "занят b4 (b4_web)", "service": "b4_web"}]):
+            ok, conflicts = vpscp._validate_port(8180, "vpscp_web")
+            self.assertFalse(ok)
+            self.assertEqual(len(conflicts), 1)
+
+    def test_ask_port_loop_then_choice(self):
+        # «abc» — не число; «22» — конфликт (ниже 1024); «8181» — ок
+        with mock.patch.object(vpscp, "_ask_box",
+                               side_effect=["abc", "22", "8181"]) as ask, \
+             mock.patch.object(vpscp, "_port_conflicts", return_value=[]):
+            port = vpscp._ask_port("ТЕСТ", 8180, "vpscp_web", "подсказка")
+        self.assertEqual(port, 8181)
+        self.assertEqual(ask.call_count, 3)
+
+    def test_ask_port_conflict_shown_and_retry(self):
+        conflicts = [{"type": "registry", "detail": "занят b4 (b4_web)"}]
+        with mock.patch.object(vpscp, "_ask_box", side_effect=["9700", "8182"]), \
+             mock.patch.object(vpscp, "_port_conflicts",
+                               side_effect=[conflicts, []]):
+            port = vpscp._ask_port("ТЕСТ", 8180, "vpscp_web", "подсказка")
+        self.assertEqual(port, 8182)
+
+    def test_ask_port_cancel(self):
+        with mock.patch.object(vpscp, "_ask_box", return_value="q"):
+            self.assertIsNone(vpscp._ask_port("ТЕСТ", 8180, "vpscp_web", "h"))
+
+    def test_ask_port_default_on_enter(self):
+        # _box_ask возвращает default при пустом вводе — порт по умолчанию
+        with mock.patch.object(vpscp, "_ask_box", return_value="8180"), \
+             mock.patch.object(vpscp, "_port_conflicts", return_value=[]):
+            self.assertEqual(
+                vpscp._ask_port("ТЕСТ", 8180, "vpscp_web", "h"), 8180)
+
+
+# ── 15. Интерактивный опрос ──────────────────────────────────────────────────
 class TestPromptConfig(_VpscpCase):
 
     def test_prompt_valid_inputs(self):
@@ -591,7 +688,6 @@ class TestPromptConfig(_VpscpCase):
             "",                                   # bot name → default
             "",                                   # client id → default из токена
             "",                                   # client secret
-            "8180",                               # web port
             "",                                   # sentry
             "1",                                  # режим secure
             "y",                                  # web ui
@@ -601,13 +697,14 @@ class TestPromptConfig(_VpscpCase):
         self.assertEqual(cfg["token"], "123456789:AAAbbbcccdddeeefffggg")
         self.assertEqual(cfg["admin_id"], "42")
         self.assertEqual(cfg["client_id"], "123456789")
-        self.assertEqual(cfg["web_port"], 8180)
         self.assertEqual(cfg["mode"], "secure")
         self.assertTrue(cfg["web_enabled"])
+        # Порты спрашиваются ОТДЕЛЬНЫМ шагом (_ask_port), не здесь
+        self.assertNotIn("web_port", cfg)
 
     def test_prompt_rejects_bad_token_then_ok(self):
         answers = ["not-a-token", "123456789:AAAbbbcccdddeeefffggg",
-                   "7", "", "", "", "", "8180", "", "2", "n"]
+                   "7", "", "", "", "", "", "2", "n"]
         with mock.patch("builtins.input", side_effect=answers):
             cfg = vpscp._prompt_config()
         self.assertEqual(cfg["mode"], "root")

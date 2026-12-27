@@ -17,8 +17,18 @@ Fernet-ключ, installstate, runtime_guard, OnFailure-watchdog, tgcp-bot).
 
 ПАРТНЁРЫ (только ленивые импорты — против циклов):
   • chimera.modules.panel_nginx_front — TLS-фронт для WebUI;
-  • chimera.modules.port_registry    — SERVICE_VPSCP_WEB / SERVICE_VPSCP_NGINX;
+  • chimera.modules.port_registry    — SERVICE_VPSCP_WEB / SERVICE_VPSCP_NGINX
+    (+ port_get_conflicts при выборе порта, port_register/port_unregister);
   • chimera._core                    — state.json / цвета (через _core_module()).
+
+UI-КАНОН (требование владельца: «в стиле проекта — рамки, боксы,
+оформление»; эталон — triple_panel): весь интерактивный вывод установки/
+обновления/удаления — строками бокса box_renderer, вводы — через
+_box_ask ВНУТРИ рамки, выбор портов — самостоятельные мини-боксы
+(_ask_port: port_registry-валидация с exclude_service, конфликты —
+строками бокса, Q — отмена), внутренние хелперы тихие (ок, msg) —
+сообщения печатает только флоу-функция. Хелперы модуля (_info/_ok/…)
+остаются для пунктов меню без флоу-боксов (ctl/logs).
 
 СОСТОЯНИЕ (state.json → ключ "vpscp", канон warp_pool-неймспейса):
   enabled, mode ("secure"|"root"), web_port, web_enabled, https_port,
@@ -43,10 +53,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-# ── box_renderer ─────────────────────────────────────────────────────────────
+# ── box_renderer (только каркас рамки; строки-иконки и ввод — локальные,
+#    канон triple_panel: ✓/⚠/→/✗ ВНУТРИ рамки, raw-варианты box_renderer
+#    рвут колонку открытого бокса) ─────────────────────────────────────────
 from chimera.modules.box_renderer import (
     _box_top, _box_sep, _box_bottom, _box_row, _box_item,
-    _box_back, _box_info, _box_warn, _box_desc,
+    _box_back, _box_desc, _box_kv,
 )
 
 
@@ -139,6 +151,33 @@ def _info(msg: str):  print(f"{CYAN}[INFO]{NC}  {msg}"); _log("INFO", msg)
 def _ok(msg: str):    print(f"{GREEN}[OK]{NC}    {msg}"); _log("SUCCESS", msg)
 def _warn(msg: str):  print(f"{YELLOW}[WARN]{NC}  {msg}"); _log("WARN", msg)
 def _err(msg: str):   print(f"{RED}[ERR]{NC}   {msg}");   _log("ERROR", msg)
+
+
+# ── Строки бокса с иконками (канон triple_panel:236-239) ────────────────────
+def _box_ok(msg: str)   -> None: _box_row(f"  {GREEN}✓{NC}  {msg}")
+def _box_warn(msg: str) -> None: _box_row(f"  {YELLOW}⚠{NC}  {msg}")
+def _box_info(msg: str) -> None: _box_row(f"  {CYAN}→{NC}  {msg}")
+def _box_err(msg: str)  -> None: _box_row(f"  {RED}✗{NC}  {msg}")
+
+
+def _ask_box(label: str, default: str = "") -> str:
+    """Ввод СТРОКОЙ ВНУТРИ бокса (канон triple_panel._box_ask, компакт-версия).
+
+    TTY: приглашение — левой половиной строки рамки, после Enter печатается
+    полная строка бокса со значением. Не-TTY (тесты/pipe): input() с пустым
+    приглашением + готовая строка бокса (вывод детерминирован). EOF/Ctrl+C →
+    default (диалоги обязаны выдерживать пайп — кейс смок-тестов).
+    """
+    label = (label or "").rstrip()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    prompt = f"{CYAN}║{NC}  {CYAN}{label}{NC} " if interactive else ""
+    try:
+        val = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        val = ""
+    shown = val if val else default
+    _box_row(f"  {CYAN}{label}{NC} {shown}")
+    return val or default
 
 
 # ── _run: единая обёртка subprocess (канон warp._run) ────────────────────────
@@ -358,12 +397,14 @@ def _asset_urls(name: str) -> list:
     return [tpl.format(spec=spec) for tpl in ASSET_NPM_CDNS]
 
 
-def _download_vendor_assets(prev_vendor_dir: Optional[Path] = None) -> bool:
+def _download_vendor_assets(prev_vendor_dir: Optional[Path] = None) -> "tuple[bool, str]":
     """Скачивает web-vendor-ассеты в core/static/vendor (download_vendor_assets
-    deploy.sh): CDN → fallback-CDN → пригодная локальная копия прежней установки."""
+    deploy.sh): CDN → fallback-CDN → пригодная локальная копия прежней
+    установки. Тихая (канон triple_panel: вывод — в рамке флоу-функции);
+    (ok, перечень неудавшихся ассетов)."""
     vendor_dir = INSTALL_ROOT / "core" / "static" / "vendor"
     vendor_dir.mkdir(parents=True, exist_ok=True)
-    ok_all = True
+    failed: list = []
     for name in WEB_ASSETS:
         dst = vendor_dir / name
         if dst.is_file() and dst.stat().st_size > 0:
@@ -384,21 +425,18 @@ def _download_vendor_assets(prev_vendor_dir: Optional[Path] = None) -> bool:
             if prev.is_file() and prev.stat().st_size > 0:
                 shutil.copy2(prev, dst)
                 got = True
-                _warn(f"{name}: CDN недоступен, используется копия прежней установки")
         if not got:
-            _err(f"Не удалось получить web-ассет: {name}")
-            ok_all = False
-    return ok_all
+            failed.append(name)
+    return (not failed), ", ".join(failed)
 
 
 # ── Развёртывание кода (setup_repo_and_dirs deploy.sh, staging-swap) ─────────
-def _deploy_source() -> bool:
+def _deploy_source() -> "tuple[bool, str]":
     """Копирует вендор-дерево в staging, переносит state-каталоги прежней
     установки, атомарно меняет INSTALL_ROOT. Источник — vendor/tgbotvpscp
-    репо Химеры (вместо git clone апстрима)."""
+    репо Химеры (вместо git clone апстрима). Тихая: (ok, сообщение об ошибке)."""
     if not (VENDOR_SRC / "bot.py").is_file():
-        _err(f"Вендор-источник не найден: {VENDOR_SRC}")
-        return False
+        return False, f"вендор-источник не найден: {VENDOR_SRC}"
     staging = Path(f"{INSTALL_ROOT}.staging.{os.getpid()}")
     previous = Path(f"{INSTALL_ROOT}.previous.{os.getpid()}")
     shutil.rmtree(staging, ignore_errors=True)
@@ -419,9 +457,8 @@ def _deploy_source() -> bool:
             os.rename(INSTALL_ROOT, previous)
         os.rename(staging, INSTALL_ROOT)
         shutil.rmtree(previous, ignore_errors=True)
-        return True
+        return True, ""
     except OSError as e:
-        _err(f"Развёртывание не удалось: {e}")
         # откат: вернуть previous на место, если live-каталога нет
         if previous.is_dir() and not INSTALL_ROOT.is_dir():
             try:
@@ -429,18 +466,17 @@ def _deploy_source() -> bool:
             except OSError:
                 pass
         shutil.rmtree(staging, ignore_errors=True)
-        return False
+        return False, f"развёртывание не удалось: {e}"
 
 
-def _ensure_service_user() -> bool:
-    """ensure_service_user deploy.sh: системный пользователь tgbot."""
+def _ensure_service_user() -> "tuple[bool, str]":
+    """ensure_service_user deploy.sh: системный пользователь tgbot. Тихая."""
     if _run(["id", SERVICE_USER], quiet=True).returncode == 0:
-        return True
+        return True, ""
     r = _run(["useradd", "-r", "-U", "-s", "/bin/false",
               "-d", str(INSTALL_ROOT), SERVICE_USER], quiet=True)
     if r.returncode != 0:
-        _err(f"useradd {SERVICE_USER} не удался")
-        return False
+        return False, f"useradd {SERVICE_USER} не удался"
     DEPLOY_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(DEPLOY_DIR, 0o700)
@@ -448,7 +484,7 @@ def _ensure_service_user() -> bool:
             str(_run(["id", "-u", SERVICE_USER], capture=True, quiet=True).stdout or "").strip())
     except OSError:
         pass
-    return True
+    return True, ""
 
 
 # ── venv + зависимости (install_systemd_logic deploy.sh) ─────────────────────
@@ -456,17 +492,17 @@ def _python3() -> str:
     return sys.executable or "/usr/bin/python3"
 
 
-def _make_venv(as_user: bool) -> bool:
+def _make_venv(as_user: bool) -> "tuple[bool, str]":
     """Создаёт venv и ставит requirements.txt апстрима (в venv — ядро Химеры
-    не затрагивается). secure-режим: venv принадлежит пользователю tgbot."""
+    не затрагивается). secure-режим: venv принадлежит пользователю tgbot.
+    Тихая: (ok, сообщение об ошибке)."""
     if as_user:
         r = _run(["sudo", "-u", SERVICE_USER, _python3(), "-m", "venv",
                   str(VENV_PATH)], quiet=True)
     else:
         r = _run([_python3(), "-m", "venv", str(VENV_PATH)], quiet=True)
     if r.returncode != 0:
-        _err("python3 -m venv не удался (пакет python3-venv установлен?)")
-        return False
+        return False, "python3 -m venv не удался (пакет python3-venv установлен?)"
     pip = str(VENV_PATH / "bin" / "pip")
     cmds = [
         [pip, "install", "--upgrade", "pip", "setuptools>=84.1.0", "wheel"],
@@ -478,9 +514,8 @@ def _make_venv(as_user: bool) -> bool:
         else:
             rr = _run(cmd, quiet=True)
         if rr.returncode != 0:
-            _err("pip install не удался: " + " ".join(cmd[:3]) + "…")
-            return False
-    return True
+            return False, "pip install не удался: " + " ".join(cmd[:3]) + "…"
+    return True, ""
 
 
 # ── systemd-юниты (create_and_start_service + configure_watchdog_service) ────
@@ -525,8 +560,9 @@ def _watchdog_unit_text(mode: str) -> str:
     )
 
 
-def _write_units(mode: str, start: bool = True) -> bool:
-    """Юниты 1:1 deploy.sh + runtime_guard + daemon-reload + enable(+start)."""
+def _write_units(mode: str, start: bool = True) -> "tuple[bool, str]":
+    """Юниты 1:1 deploy.sh + runtime_guard + daemon-reload + enable(+start).
+    Тихая: (ok, сообщение об ошибке)."""
     guard = INSTALL_ROOT / "scripts" / "runtime_guard.py"
     if guard.is_file():
         try:
@@ -538,19 +574,16 @@ def _write_units(mode: str, start: bool = True) -> bool:
         BOT_UNIT.write_text(_bot_unit_text(mode), encoding="utf-8")
         WATCHDOG_UNIT.write_text(_watchdog_unit_text(mode), encoding="utf-8")
     except OSError as e:
-        _err(f"Запись юнитов не удалась: {e}")
-        return False
+        return False, f"запись юнитов не удалась: {e}"
     if _run(["systemctl", "daemon-reload"], quiet=True).returncode != 0:
-        _err("systemctl daemon-reload не удался")
-        return False
+        return False, "systemctl daemon-reload не удался"
     for svc in ("tg-bot", "tg-watchdog"):
         if _run(["systemctl", "enable", svc], quiet=True).returncode != 0:
-            _warn(f"enable {svc} не удался (не критично)")
+            return False, f"systemctl enable {svc} не удался"
     if start:
         if _run(["systemctl", "restart", "tg-bot"], quiet=True).returncode != 0:
-            _err("Запуск tg-bot не удался")
-            return False
-    return True
+            return False, "запуск tg-bot не удался"
+    return True, ""
 
 
 # ── Миграции БД (run_db_migrations deploy.sh) ────────────────────────────────
@@ -558,13 +591,13 @@ def _aerich_ini_path() -> Path:
     return INSTALL_ROOT / "aerich.ini"
 
 
-def _run_migrations(mode: str) -> bool:
+def _run_migrations(mode: str) -> "tuple[bool, str]":
     """aerich init-db/upgrade + migrate.py — точно как deploy.sh (env через
-    set -a/source). secure: от пользователя tgbot; .env 600 + chown."""
+    set -a/source). secure: от пользователя tgbot; .env 600 + chown.
+    Тихая: (ok, сообщение об ошибке)."""
     aerich_bin = VENV_PATH / "bin" / "aerich"
     if not aerich_bin.is_file():
-        _warn("Aerich CLI не найден в venv — миграции пропущены")
-        return False
+        return False, "Aerich CLI не найден в venv — миграции пропущены"
     try:
         _aerich_ini_path().write_text(
             "[tool.aerich]\n"
@@ -593,28 +626,86 @@ def _run_migrations(mode: str) -> bool:
         cmd = ["bash", "-c", inner]
     r = _run(cmd, quiet=True)
     if r.returncode != 0:
-        _err("Миграции БД не удалась (см. journalctl или лог выше)")
-        return False
-    return True
+        return False, "миграции БД не удались (журнал: пункт 7 меню)"
+    return True, ""
 
 
 # ── CLI-обёртка tgcp-bot (install_systemd_logic deploy.sh) ───────────────────
-def _write_cli_wrapper() -> bool:
+def _write_cli_wrapper() -> "tuple[bool, str]":
     try:
         CLI_WRAPPER.write_text(
             "#!/bin/bash\n"
             f"cd {INSTALL_ROOT}\n"
             f"{VENV_PATH}/bin/python manage.py \"$@\"\n", encoding="utf-8")
         os.chmod(CLI_WRAPPER, 0o755)
-        return True
+        return True, ""
     except OSError as e:
-        _warn(f"tgcp-bot wrapper не записан: {e}")
-        return False
+        return False, f"tgcp-bot wrapper не записан: {e}"
+
+
+# ── ВЫБОР ПОРТА (канон triple_panel._ask_web_port: юзер выбирает порт,
+#    конфликты — через port_registry с exclude_service для своей записи) ─────
+def _port_conflicts(port: int, exclude_service: str) -> list:
+    """Конфликты порта: реестр + слушатели + ufw (port_registry API).
+    exclude_service — наш тег: своя прошлая регистрация конфликтом не считается."""
+    try:
+        from chimera.modules.port_registry import port_get_conflicts
+        return port_get_conflicts(port, proto="tcp",
+                                   exclude_service=exclude_service)
+    except Exception:
+        return []
+
+
+def _validate_port(port: int, exclude_service: str) -> "tuple[bool, list]":
+    """(валиден, список конфликтов). 1024-65535, вне занятых реестром/системой."""
+    if not isinstance(port, int) or port < 1024 or port > 65535:
+        return False, ["порт должен быть 1024-65535"]
+    conflicts = _port_conflicts(port, exclude_service)
+    return (len(conflicts) == 0), conflicts
+
+
+def _ask_port(title: str, default: int, exclude_service: str,
+              hint: str) -> "Optional[int]":
+    """Мини-бокс выбора порта (канон triple_panel._ask_web_port): приглашение
+    ВНУТРИ рамки, конфликты — строками бокса, повторный ввод — в том же
+    боксе, Q/Enter-Ctrl+C — отмена (None)."""
+    _box_top(f"🔌  ВЫБОР ПОРТА  •  {title}")
+    _box_row()
+    _box_row(f"  {DIM}{hint}{NC}")
+    _box_row(f"  {DIM}Enter = {default}. Проверю port_registry и слушателей{NC}")
+    _box_row(f"  {DIM}перед регистрацией.{NC}")
+    _box_row()
+    while True:
+        raw = _ask_box("Порт:", default=str(default))
+        if raw.lower() == "q":
+            _box_row()
+            _box_row(f"  {DIM}Отмена.{NC}")
+            _box_bottom(); print()
+            return None
+        try:
+            port = int(raw)
+        except ValueError:
+            _box_warn("Нужно число (или Q для отмены).")
+            continue
+        ok, conflicts = _validate_port(port, exclude_service)
+        if ok:
+            _box_row()
+            _box_ok(f"Порт {port} свободен.")
+            _box_bottom(); print()
+            return port
+        _box_row()
+        _box_warn(f"Порт {port} недоступен:")
+        for c in conflicts[:6]:
+            detail = c.get("detail", c) if isinstance(c, dict) else c
+            _box_row(f"    {RED}•{NC} {detail}")
+        _box_row(f"  {DIM}Выберите другой порт (или Q — отмена).{NC}")
+        _box_row()
 
 
 # ── nginx front (канон B4: panel_nginx_front + port_registry) ───────────────
-def _nginx_front_install_interactive(web_port: int) -> dict:
-    """TLS-фронт для WebUI бота. Возвращает {enabled,url,domain,https_port}."""
+def _nginx_front_install_interactive(web_port: int, front_port: int) -> dict:
+    """TLS-фронт для WebUI бота на выбранный при установке порт.
+    Возвращает {enabled,url,domain,https_port}."""
     from chimera.modules.panel_nginx_front import panel_nginx_front_install
     from chimera.modules.port_registry import SERVICE_VPSCP_NGINX
     core = _core_module()
@@ -625,7 +716,7 @@ def _nginx_front_install_interactive(web_port: int) -> dict:
     domain = (getattr(core, "PARAM_DOMAIN", "") or "").strip() or None
     ok, msg = panel_nginx_front_install(
         service_tag=SERVICE_VPSCP_NGINX,
-        port=FRONT_DEFAULT_PORT,
+        port=front_port,
         backend_port=web_port,
         site_name=NGINX_SITE_NAME,
         state_file=NGINX_STATE_FILE,
@@ -635,27 +726,31 @@ def _nginx_front_install_interactive(web_port: int) -> dict:
         long_timeouts=True,              # SSE-потоки (метрики, операции)
     )
     if not ok:
-        _warn(f"nginx front не установлен: {msg}")
-        return {"enabled": False, "url": "", "domain": "", "https_port": 443}
-    url, dom, port = "", "", FRONT_DEFAULT_PORT
+        return {"enabled": False, "url": "", "domain": "",
+                "https_port": front_port, "error": msg}
+    url, dom, port = "", "", front_port
     try:
         st = json.loads(NGINX_STATE_FILE.read_text(encoding="utf-8"))
         url = st.get("url", "")
         dom = st.get("domain", "") or ""
-        port = int(st.get("port", FRONT_DEFAULT_PORT))
+        port = int(st.get("port", front_port))
     except Exception:
         pass
     return {"enabled": True, "url": url, "domain": dom, "https_port": port}
 
 
-def _register_backend_port(web_port: int) -> None:
+def _register_backend_port(web_port: int) -> "tuple[bool, str]":
+    """Регистрация backend-порта в port_registry (bind 127.0.0.1 — loopback,
+    наружу его не видно; ufw не открываем). Канон triple_panel: регистрация
+    на установке с выводом результата в рамку."""
     try:
         from chimera.modules.port_registry import port_register, SERVICE_VPSCP_WEB
-        port_register(SERVICE_VPSCP_WEB, web_port,
-                      comment="VPS Manager TG Bot WebUI backend (loopback)",
-                      bind_ip="127.0.0.1")
+        ok, msg = port_register(SERVICE_VPSCP_WEB, web_port,
+                                comment="VPS Manager TG Bot WebUI backend (loopback)",
+                                bind_ip="127.0.0.1")
+        return ok, msg
     except Exception as e:
-        _warn(f"port_register backend: {e}")
+        return False, f"port_registry недоступен: {e}"
 
 
 # ── Смоук ────────────────────────────────────────────────────────────────────
@@ -694,43 +789,56 @@ def _ask(prompt: str, default: str = "") -> str:
 
 
 def _prompt_config() -> Optional[dict]:
-    state = vpscp_state()
-    print()
-    print(f"{BOLD}Конфигурация VPS Manager TG Bot{NC}")
-    print(f"{DIM}Токен и ID: @BotFather (/newbot), свой ID: @userinfobot{NC}")
-    token = ""
+    """Конфигурация Telegram-части (канон triple_panel: вводы — строкой
+    ВНУТРИ рамки через _ask_box, подсказки — строками бокса, без сырого
+    вывода). Порты НЕ здесь — их выбирает _ask_port отдельными мини-боксами.
+    None — отмена (5 пустых вводов подряд: EOF/пайп не зацикливают)."""
+    _box_top("🔑  КОНФИГУРАЦИЯ  •  VPS MANAGER TG BOT")
+    _box_row()
+    _box_row(f"  {DIM}Токен бота: @BotFather (/newbot) · свой ID: @userinfobot{NC}")
+    _box_row()
+    token, tries = "", 0
     while not re.match(r"^\d+:[\w-]{20,}$", token):
-        token = _ask("Токен бота (обязательно): ")
+        token = _ask_box("Токен бота (обязательно)")
         if not re.match(r"^\d+:[\w-]{20,}$", token):
-            _warn("Формат токена: <число>:<строка> — как выдаёт @BotFather")
-    admin_id = ""
-    while not admin_id.isdigit():
-        admin_id = _ask("ID администратора (обязательно, число): ")
-        if not admin_id.isdigit():
-            _warn("ID — это число (узнать: @userinfobot)")
-    admin_username = _ask("Имя пользователя администратора (необязательно): ")
-    bot_name = _ask("Имя бота [VPS Bot]: ", "VPS Bot")
-    client_id = _ask(f"Telegram Client ID (Login Widget) [{token.split(':')[0]}]: ",
-                     token.split(":")[0])
-    client_secret = _ask("Telegram Client Secret (необязательно): ")
-    web_port_s = ""
-    while not (web_port_s.isdigit() and 1 <= int(web_port_s) <= 65535):
-        web_port_s = _ask(f"Внутренний веб-порт [{state['web_port']}]: ",
-                          str(state["web_port"]))
-    sentry_dsn = _ask("Sentry DSN (необязательно): ")
+            tries += 1
+            if tries >= 5:
+                _box_warn("Слишком много попыток — отмена установки.")
+                _box_row(); _box_bottom()
+                return None
+            _box_warn("Формат токена: <число>:<строка> — как выдаёт @BotFather")
+    admin_id, tries = "", 0
+    while not (admin_id.isdigit() and admin_id):
+        admin_id = _ask_box("ID администратора (обязательно, число)")
+        if not (admin_id.isdigit() and admin_id):
+            tries += 1
+            if tries >= 5:
+                _box_warn("Слишком много попыток — отмена установки.")
+                _box_row(); _box_bottom()
+                return None
+            _box_warn("ID — это число (узнать: @userinfobot)")
+    admin_username = _ask_box("Имя пользователя администратора (необязательно)")
+    bot_name = _ask_box("Имя бота", default="VPS Bot")
+    client_id = _ask_box("Telegram Client ID (Login Widget)",
+                         default=token.split(":")[0])
+    client_secret = _ask_box("Telegram Client Secret (необязательно)")
+    sentry_dsn = _ask_box("Sentry DSN (необязательно)")
     mode = ""
     while mode not in ("1", "2"):
-        mode = _ask("Режим: 1 secure (user tgbot, рекоменд.) / 2 root: ", "1")
+        mode = _ask_box("Режим: 1 secure (user tgbot, рекоменд.) / 2 root",
+                        default="1")
     mode = "secure" if mode == "1" else "root"
     web = ""
     while web.lower() not in ("y", "n", "д", "н"):
-        web = _ask("Включить Web-UI c nginx front (TLS)? (y/n) [y]: ", "y")
+        web = _ask_box("Включить Web-UI c nginx front (TLS)? (y/n)", default="y")
     web_enabled = web.lower() in ("y", "д", "")
+    _box_row()
+    _box_bottom()
+    print()
     return {
         "token": token, "admin_id": admin_id, "admin_username": admin_username,
         "bot_name": bot_name, "client_id": client_id, "client_secret": client_secret,
-        "web_port": int(web_port_s), "sentry_dsn": sentry_dsn,
-        "mode": mode, "web_enabled": web_enabled,
+        "sentry_dsn": sentry_dsn, "mode": mode, "web_enabled": web_enabled,
     }
 
 
@@ -742,10 +850,20 @@ def _require_root() -> bool:
     return True
 
 
+def _pause() -> None:
+    """Enter — продолжить (канон triple_panel._pause)."""
+    try:
+        input(f"{CYAN}Enter — продолжить…{NC}")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 # ── Установка ────────────────────────────────────────────────────────────────
 def vpscp_install() -> bool:
     """Полная установка: вендор-код → /opt/tg-bot, venv, .env, миграции,
-    юниты, nginx front, смоук. Воспроизводит deploy.sh (systemd) 1:1."""
+    юниты, nginx front, смоук. Воспроизводит deploy.sh (systemd) 1:1.
+    Канон triple_panel: интро-бокс → конфиг → выбор портов → прогресс-бокс,
+    весь вывод — строками бокса, пароль WebUI показывается ОДИН раз."""
     if not _require_root():
         return False
     if vpscp_installed():
@@ -755,79 +873,141 @@ def vpscp_install() -> bool:
     if not (VENDOR_SRC / "bot.py").is_file():
         _err(f"Вендор-источник отсутствует: {VENDOR_SRC}")
         return False
+
+    # Бокс 1: интро
+    os.system("clear")
+    _box_top("🖥  УСТАНОВКА  •  VPS MANAGER TG BOT")
+    _box_row()
+    _box_row("  Telegram-бот + WebUI мониторинга серверов (jatixs, GPLv3).")
+    _box_row(f"  {DIM}Код апстрима 1:1 из vendor/tgbotvpscp → /opt/tg-bot, свой venv,{NC}")
+    _box_row(f"  {DIM}systemd-юниты tg-bot/tg-watchdog, WebUI за nginx front (TLS).{NC}")
+    _box_row()
+    _box_bottom()
+    print()
+
+    # Бокс 2: конфигурация (токен/админ/режим/WebUI)
     cfg = _prompt_config()
     if cfg is None:
         return False
-    web_port = cfg["web_port"]
+    state = vpscp_state()
+
+    # Бокс 3: порты (backend — всегда при WebUI; front — наружу)
+    web_port, front_port = state["web_port"], state["https_port"]
+    if cfg["web_enabled"]:
+        from chimera.modules.port_registry import SERVICE_VPSCP_NGINX, SERVICE_VPSCP_WEB
+        web_port = _ask_port(
+            "ВЕБ-ПОРТ БОТА (loopback)", web_port, SERVICE_VPSCP_WEB,
+            "Внутренний порт WebUI на 127.0.0.1 (апстримный дефолт 8080 занят"
+            " Telemt Panel).")
+        if web_port is None:
+            return False
+        front_port = _ask_port(
+            "HTTPS-ПОРТ NGINX FRONT", front_port, SERVICE_VPSCP_NGINX,
+            "Внешний порт панели с TLS (Let's Encrypt/self-signed).")
+        if front_port is None:
+            return False
+
+    # Бокс 4: прогресс — весь вывод строками бокса
+    _box_top("🖥  УСТАНОВКА  •  VPS MANAGER TG BOT")
+    _box_row()
 
     # 1. Код: staging-swap с сохранением state-каталогов
-    print()
-    _info("Развёртывание кода (vendor → /opt/tg-bot)…")
-    if not _deploy_source():
+    _box_info("Развёртывание кода (vendor → /opt/tg-bot)…")
+    ok, msg = _deploy_source()
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
+    _box_ok("Код развёрнут")
 
-    # 2. WebUI vendor-ассеты (chart.js/xterm.js/…) — провал фатален,
-    #    как в download_vendor_assets deploy.sh
-    _info("Web-ассеты (chart.js, xterm.js, telegram-login.js…)…")
-    if not _download_vendor_assets(INSTALL_ROOT / "core" / "static" / "vendor"):
+    # 2. WebUI vendor-ассеты — провал фатален, как в deploy.sh
+    _box_info("Web-ассеты (chart.js, xterm.js, telegram-login.js…)…")
+    ok, failed = _download_vendor_assets(
+        INSTALL_ROOT / "core" / "static" / "vendor")
+    if not ok:
+        _box_err(f"Web-ассеты не получены: {failed}")
+        _box_row(f"  {DIM}Проверьте сеть (jsdelivr/unpkg) и повторите.{NC}")
+        _box_row(); _box_bottom(); _pause()
         return False
+    _box_ok("Web-ассеты готовы")
 
     # 3. Пользователь (secure)
     as_user = cfg["mode"] == "secure"
-    if as_user and not _ensure_service_user():
-        return False
+    if as_user:
+        ok, msg = _ensure_service_user()
+        if not ok:
+            _box_err(msg); _box_row(); _box_bottom(); _pause()
+            return False
 
     # 4. venv + pip-зависимости апстрима
-    _info("venv + зависимости бота (aiogram, tortoise, aiohttp…) — это занимает 1-3 мин…")
-    if not _make_venv(as_user):
+    _box_info("venv + зависимости бота (aiogram, tortoise, aiohttp…) — 1-3 мин…")
+    ok, msg = _make_venv(as_user)
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
+    _box_ok("venv и зависимости готовы")
 
-    # 5. nginx front (TLS) для WebUI — ДО .env: его URL нужен в WEB_PUBLIC_URL
-    web = {"enabled": False, "url": "", "domain": "", "https_port": 443,
+    # 5. nginx front (TLS) — ДО .env: его URL нужен в WEB_PUBLIC_URL
+    web = {"enabled": False, "url": "", "domain": "", "https_port": front_port,
            "web_port": web_port}
     if cfg["web_enabled"]:
-        _info("nginx front (TLS) для WebUI…")
-        front = _nginx_front_install_interactive(web_port)
+        _box_info(f"nginx front (TLS), внешний порт {front_port}…")
+        front = _nginx_front_install_interactive(web_port, front_port)
         if front["enabled"]:
             web.update(front)
+            _box_ok(f"Фронт: {web['url'] or '(URL — в итоговом боксе)'}")
         else:
-            _warn("WebUI продолжит работать только на loopback (SSH-туннель)")
+            _box_warn(f"nginx front не установлен: {front.get('error', '')}")
+            _box_warn("WebUI продолжит работать только на loopback (SSH-туннель)")
     web["initial_password"] = _gen_password(12)
 
-    # 6. .env (600) + installstate
+    # 6. .env (600) + installstate + регистрация backend-порта
     cfg["data_key"] = _env_read().get("DATA_ENCRYPTION_KEY", "")  # прежний ключ шифрования НЕ теряем
     _env_write(cfg, web)
-    _register_backend_port(web_port)
+    if cfg["web_enabled"]:
+        ok, msg = _register_backend_port(web_port)
+        if not ok:
+            _box_warn(f"port_registry: {msg}")
 
     # 7. Миграции
-    _info("Миграции БД (aerich + migrate.py)…")
-    if not _run_migrations(cfg["mode"]):
+    _box_info("Миграции БД (aerich + migrate.py)…")
+    ok, msg = _run_migrations(cfg["mode"])
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
+    _box_ok("Миграции применены")
 
     # 8. Юниты + старт
     if as_user:
         _run(["chown", "-R", f"{SERVICE_USER}:{SERVICE_USER}", str(INSTALL_ROOT)], quiet=True)
-    _info("systemd-юниты (tg-bot + tg-watchdog)…")
-    if not _write_units(cfg["mode"], start=True):
+    _box_info("systemd-юниты (tg-bot + tg-watchdog)…")
+    ok, msg = _write_units(cfg["mode"], start=True)
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
-    _write_cli_wrapper()
+    _box_ok("Юниты tg-bot/tg-watchdog запущены")
+    ok, msg = _write_cli_wrapper()
+    if ok:
+        _box_ok("CLI-обёртка tgcp-bot готова")
 
-    # 9. Смоук
-    _info("Ожидание запуска бота…")
+    # 9. Смоук + итог
+    _box_info("Ожидание запуска бота (WebUI на loopback)…")
     if not _smoke_backend(web_port):
-        _warn("WebUI не ответил на loopback — проверьте 'Журнал' (пункт 7)")
-    print()
-    _ok(f"Готово. Версия: {_vendor_version()}, режим: {cfg['mode']}")
+        _box_warn("WebUI не ответил на loopback — журнал: пункт 7 меню")
+    _box_row()
+    _box_ok(f"Готово. Версия {_vendor_version()}, режим {cfg['mode']}")
     if web["enabled"] and web["url"]:
-        _ok(f"Панель: {web['url']}")
-        _ok(f"Пароль Web-панели: {BOLD}{web['initial_password']}{NC} "
-            f"{DIM}(логин — ваш Telegram){NC}")
-    _ok("Бот в Telegram: /start — меню администратора")
-    _info(f"Ноды: в TG-меню бота «Ноды → Добавить» — там же установочная "
-          f"команда для агентов (deploy.sh --agent {web.get('url') or '<WEB_PUBLIC_URL>'} --token …)")
+        _box_kv("Панель", web["url"])
+        _box_kv("Пароль Web-панели", web["initial_password"])
+        _box_row(f"  {DIM}Пароль показан один раз; логин — ваш Telegram.{NC}")
+    _box_kv("Бот в Telegram", "/start — меню администратора")
+    _box_row(f"  {DIM}Ноды: TG-меню бота «Ноды → Добавить» — там же установочная{NC}")
+    _box_row(f"  {DIM}команда для агентов (deploy.sh --agent {web.get('url') or '<URL>'} --token …){NC}")
+    _box_row()
+    _box_bottom()
+    _pause()
     _vpscp_edit(lambda s: {**s, "enabled": True, "mode": cfg["mode"],
                            "web_port": web_port, "web_enabled": web["enabled"],
-                           "https_port": web.get("https_port", 443),
+                           "https_port": front_port,
                            "domain": web.get("domain", ""), "url": web.get("url", ""),
                            "version": _vendor_version(),
                            "installed_at": datetime.now().isoformat(timespec="seconds")})
@@ -855,16 +1035,22 @@ def vpscp_status(verbose: bool = True) -> dict:
                                             attempts=1, pause=0)
     if verbose:
         print()
-        _box_top("🖥  VPS MANAGER TELEGRAM BOT — статус")
-        _box_row("  Установлен:     " + (f"{GREEN}ДА{NC}" if out["installed"] else f"{YELLOW}НЕТ{NC}"))
+        _box_top("🖥  VPS MANAGER TG BOT — СТАТУС")
+        _box_row()
+        _box_kv("Установлен", f"{GREEN}ДА{NC}" if out["installed"] else f"{YELLOW}НЕТ{NC}")
         if out["installed"]:
-            _box_row(f"  Версия:         {CYAN}{out['version']}{NC}   режим: {CYAN}{out['mode']}{NC}")
-            _box_row("  Сервис tg-bot:  " + (f"{GREEN}АКТИВЕН{NC}" if out["bot_active"] else f"{YELLOW}ОСТАНОВЛЕН{NC}"))
-            _box_row("  Watchdog:       " + (f"{GREEN}активен{NC}" if out["watchdog_active"] else f"{DIM}не активен{NC}"))
-            _box_row(f"  Uptime:         {DIM}{out['uptime']}{NC}")
-            _box_row("  WebUI backend:  127.0.0.1:" + str(out["web_port"]) + " — "
-                     + (f"{GREEN}отвечает{NC}" if out["backend_ok"] else f"{YELLOW}не отвечает{NC}"))
-            _box_row("  Публичный URL:  " + (f"{CYAN}{out['url']}{NC}" if out["url"] else f"{DIM}нет nginx front{NC}"))
+            _box_kv("Версия", f"{CYAN}{out['version']}{NC}")
+            _box_kv("Режим", out["mode"])
+            _box_kv("Сервис tg-bot",
+                    f"{GREEN}АКТИВЕН{NC}" if out["bot_active"] else f"{YELLOW}ОСТАНОВЛЕН{NC}")
+            _box_kv("Watchdog",
+                    f"{GREEN}активен{NC}" if out["watchdog_active"] else f"{DIM}не активен{NC}")
+            _box_kv("Uptime", f"{DIM}{out['uptime']}{NC}")
+            _box_kv("WebUI backend", f"127.0.0.1:{out['web_port']} — "
+                    + (f"{GREEN}отвечает{NC}" if out["backend_ok"] else f"{YELLOW}не отвечает{NC}"))
+            _box_kv("Публичный URL",
+                    f"{CYAN}{out['url']}{NC}" if out["url"] else f"{DIM}нет nginx front{NC}")
+        _box_row()
         _box_bottom()
     return out
 
@@ -873,7 +1059,7 @@ def vpscp_status(verbose: bool = True) -> dict:
 def vpscp_update() -> bool:
     """Обновление = повторное развёртывание vendor-версии с сохранением
     state-каталогов + pip + миграции + рестарт (эквивалент update_bot deploy.sh
-    для установки из репо Химеры)."""
+    для установки из репо Химеры). Прогресс — строками бокса (канон проекта)."""
     if not _require_root():
         return False
     if not vpscp_installed():
@@ -883,33 +1069,53 @@ def vpscp_update() -> bool:
     mode = env.get("INSTALL_MODE", "secure")
     as_user = mode == "secure"
     print()
-    _info(f"Обновление до версии {_vendor_version()} (vendor Химеры)…")
+    _box_top("🖥  ОБНОВЛЕНИЕ  •  VPS MANAGER TG BOT")
+    _box_row()
+    _box_info(f"Обновление до версии {_vendor_version()} (vendor Химеры)…")
     prev_vendor = INSTALL_ROOT / "core" / "static" / "vendor"
-    if not _deploy_source():
+    ok, msg = _deploy_source()
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
-    _info("Web-ассеты…")
-    if not _download_vendor_assets(prev_vendor):
+    _box_ok("Код обновлён (state-каталоги и venv сохранены)")
+    ok, failed = _download_vendor_assets(prev_vendor)
+    if not ok:
+        _box_err(f"Web-ассеты не получены: {failed}")
+        _box_row(); _box_bottom(); _pause()
         return False
-    _info("Зависимости (pip)…")
+    _box_ok("Web-ассеты готовы")
+    _box_info("Зависимости (pip)…")
     pip = str(VENV_PATH / "bin" / "pip")
     pip_cmd = (["sudo", "-u", SERVICE_USER] if as_user else []) + \
                [pip, "install", "-r", str(INSTALL_ROOT / "requirements.txt")]
     if _run(pip_cmd, quiet=True).returncode != 0:
-        _err("pip install не удался — отмена")
+        _box_err("pip install не удался — отмена")
+        _box_row(); _box_bottom(); _pause()
         return False
-    _info("Миграции БД…")
-    if not _run_migrations(mode):
+    _box_ok("Зависимости обновлены")
+    _box_info("Миграции БД…")
+    ok, msg = _run_migrations(mode)
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
+    _box_ok("Миграции применены")
     _env_update_field("INSTALLED_VERSION", _vendor_version())
     if as_user:
         _run(["chown", "-R", f"{SERVICE_USER}:{SERVICE_USER}", str(INSTALL_ROOT)], quiet=True)
-    _info("Юниты + рестарт…")
-    if not _write_units(mode, start=True):
+    _box_info("Юниты + рестарт…")
+    ok, msg = _write_units(mode, start=True)
+    if not ok:
+        _box_err(msg); _box_row(); _box_bottom(); _pause()
         return False
     web_port = int(env.get("WEB_SERVER_PORT", BACKEND_DEFAULT_PORT))
+    _box_info("Ожидание запуска (WebUI на loopback)…")
     if not _smoke_backend(web_port):
-        _warn("WebUI не ответил — проверьте журнал (пункт 7)")
-    _ok(f"Обновлено до {_vendor_version()}")
+        _box_warn("WebUI не ответил — журнал: пункт 7 меню")
+    _box_row()
+    _box_ok(f"Обновлено до {_vendor_version()}")
+    _box_row()
+    _box_bottom()
+    _pause()
     _vpscp_edit(lambda s: {**s, "version": _vendor_version()})
     return True
 
@@ -970,13 +1176,19 @@ def vpscp_uninstall() -> bool:
         _err("Бот не установлен")
         return False
     print()
-    _warn("Будут остановлены и удалены сервисы tg-bot / tg-watchdog, "
-          "CLI-обёртка и nginx front.")
-    ans = _ask("Удалить данные тоже (/opt/tg-bot: БД, бэкапы, конфиги)? (y/n) [n]: ", "n")
+    _box_top("🖥  УДАЛЕНИЕ  •  VPS MANAGER TG BOT")
+    _box_row()
+    _box_row(f"  Будут остановлены и удалены сервисы {YELLOW}tg-bot{NC}/{YELLOW}tg-watchdog{NC},")
+    _box_row(f"  CLI-обёртка tgcp-bot, nginx front и записи port_registry.")
+    _box_row()
+    ans = _ask_box("Удалить данные тоже (/opt/tg-bot: БД, бэкапы, конфиги)? (y/n)", default="n")
     wipe = ans.lower() in ("y", "д")
-    ans2 = _ask(f"{BOLD}Подтвердите удаление (yes): {NC}", "")
+    ans2 = _ask_box(f"{BOLD}Подтвердите удаление (yes){NC}")
+    _box_row()
     if ans2.strip().lower() != "yes":
-        _info("Отменено")
+        _box_row(f"  {DIM}Отменено.{NC}")
+        _box_row()
+        _box_bottom()
         return False
     for svc in ("tg-bot", "tg-watchdog"):
         _run(["systemctl", "stop", svc], quiet=True)
@@ -986,7 +1198,7 @@ def vpscp_uninstall() -> bool:
         WATCHDOG_UNIT.unlink(missing_ok=True)
         CLI_WRAPPER.unlink(missing_ok=True)
     except OSError as e:
-        _warn(f"Удаление файла: {e}")
+        _box_warn(f"Удаление файла: {e}")
     _run(["systemctl", "daemon-reload"], quiet=True)
     try:
         from chimera.modules.panel_nginx_front import panel_nginx_front_remove
@@ -997,14 +1209,17 @@ def vpscp_uninstall() -> bool:
                                  NGINX_STATE_FILE, title="VPS Manager TG Bot")
         port_unregister(SERVICE_VPSCP_WEB)
     except Exception as e:
-        _warn(f"Очистка nginx front/реестра портов: {e}")
+        _box_warn(f"Очистка nginx front/реестра портов: {e}")
     if wipe:
         shutil.rmtree(INSTALL_ROOT, ignore_errors=True)
-        _ok("/opt/tg-bot удалён вместе с данными")
+        _box_ok("/opt/tg-bot удалён вместе с данными")
     else:
-        _ok("Код и данные оставлены в /opt/tg-bot (сервисы удалены)")
+        _box_ok("Код и данные оставлены в /opt/tg-bot (сервисы удалены)")
+    _box_ok("VPS Manager TG Bot удалён")
+    _box_row()
+    _box_bottom()
+    _pause()
     _vpscp_edit(lambda s: {**s, "enabled": False})
-    _ok("VPS Manager TG Bot удалён")
     return True
 
 
@@ -1019,8 +1234,9 @@ def do_vpscp_menu() -> None:
         running = installed and _svc_active("tg-bot")
         ver = env.get("INSTALLED_VERSION", "") or st.get("version", "—")
         url = st.get("url", "")
+        web_port = env.get("WEB_SERVER_PORT", st["web_port"])
         print()
-        _box_top("🖥  VPS MANAGER — TG-бот + WebUI (tgbotvpscp)")
+        _box_top("🖥  VPS MANAGER — TG-БОТ + WEBUI (tgbotvpscp)")
         _box_desc(
             "Мониторинг и управление серверной инфраструктурой через Telegram и "
             "Web-панель: мульти-нода (агенты), метрики в реальном времени, веб-"
@@ -1030,18 +1246,19 @@ def do_vpscp_menu() -> None:
             "юниты tg-bot/tg-watchdog)."
         )
         _box_sep()
-        _box_row(f"  Установлен:     {GREEN if installed else YELLOW}{'ДА' if installed else 'НЕТ'}{NC}")
+        _box_kv("Установлен", f"{GREEN}ДА{NC}" if installed else f"{YELLOW}НЕТ{NC}")
         if installed:
-            _box_row(f"  Версия:         {CYAN}{ver}{NC}   режим: {CYAN}{env.get('INSTALL_MODE', 'secure')}{NC}")
-            _box_row(f"  Сервис tg-bot:  {GREEN if running else YELLOW}{'ЗАПУЩЕН' if running else 'ОСТАНОВЛЕН'}{NC}")
-            _box_row(f"  WebUI:          127.0.0.1:{env.get('WEB_SERVER_PORT', st['web_port'])}"
-                     f"  {DIM}front: {url if url else 'нет'}{NC}")
+            _box_kv("Версия", f"{CYAN}{ver}{NC} · режим: {env.get('INSTALL_MODE', 'secure')}")
+            _box_kv("Сервис tg-bot",
+                    f"{GREEN}ЗАПУЩЕН{NC}" if running else f"{YELLOW}ОСТАНОВЛЕН{NC}")
+            _box_kv("WebUI backend", f"127.0.0.1:{web_port}"
+                    + (f"  ·  front: {DIM}{url}{NC}" if url else f"  ·  {DIM}front: нет{NC}"))
         _box_sep()
         if not installed:
             _box_item("1", "Установить (TG-бот + WebUI + nginx TLS-front)")
         else:
             _box_item("1", "Статус и детали")
-            _box_item("2", "Пере-установить nginx front (TLS/домен)")
+            _box_item("2", "Пере-установить nginx front (порт/TLS/домен)")
             _box_item("3", "Обновить (vendor Химеры)")
             _box_item("4", "Перезапустить")
             _box_item("5", "Остановить")
@@ -1060,31 +1277,41 @@ def do_vpscp_menu() -> None:
             break
         if ch == "1" and not installed:
             vpscp_install()
-            input(f"{CYAN}Enter — продолжить…{NC}")
         elif ch == "1":
             vpscp_status()
-            input(f"{CYAN}Enter — продолжить…{NC}")
+            _pause()
         elif ch == "2" and installed:
             if _require_root():
-                web_port = int(env.get("WEB_SERVER_PORT", st["web_port"]))
-                front = _nginx_front_install_interactive(web_port)
-                if front["enabled"]:
-                    _env_update_field("WEB_PUBLIC_URL", front["url"])
-                    _env_update_field("WEB_DOMAIN", front["domain"])
-                    _env_update_field("HTTPS_PORT", str(front["https_port"]))
-                    _env_update_field("ENABLE_WEB_UI", "true")
-                    _env_update_field("WEB_TLS_MODE", "external")
-                    _vpscp_edit(lambda s: {**s, "web_enabled": True,
-                                           "url": front["url"],
-                                           "domain": front["domain"],
-                                           "https_port": front["https_port"]})
-                    if vpscp_installed():
-                        _info("Рестарт tg-bot для применения WEB_PUBLIC_URL…")
+                from chimera.modules.port_registry import SERVICE_VPSCP_NGINX
+                front_port = _ask_port(
+                    "HTTPS-ПОРТ NGINX FRONT", st["https_port"], SERVICE_VPSCP_NGINX,
+                    "Внешний порт панели с TLS (Let's Encrypt/self-signed).")
+                if front_port is not None:
+                    front = _nginx_front_install_interactive(
+                        int(env.get("WEB_SERVER_PORT", st["web_port"])), front_port)
+                    if front["enabled"]:
+                        _env_update_field("WEB_PUBLIC_URL", front["url"])
+                        _env_update_field("WEB_DOMAIN", front["domain"])
+                        _env_update_field("HTTPS_PORT", str(front["https_port"]))
+                        _env_update_field("ENABLE_WEB_UI", "true")
+                        _env_update_field("WEB_TLS_MODE", "external")
+                        _vpscp_edit(lambda s: {**s, "web_enabled": True,
+                                               "url": front["url"],
+                                               "domain": front["domain"],
+                                               "https_port": front["https_port"]})
+                        print()
+                        _box_top("🖥  NGINX FRONT  •  VPS MANAGER")
+                        _box_row()
+                        _box_kv("Панель", front["url"])
+                        _box_row(f"  {DIM}Рестарт tg-bot для применения WEB_PUBLIC_URL…{NC}")
+                        _box_row()
+                        _box_bottom()
                         vpscp_service_ctl("restart")
-                input(f"{CYAN}Enter — продолжить…{NC}")
+                    else:
+                        _warn(f"nginx front не установлен: {front.get('error', '')}")
+                        time.sleep(1.5)
         elif ch == "3" and installed:
             vpscp_update()
-            input(f"{CYAN}Enter — продолжить…{NC}")
         elif ch == "4" and installed:
             vpscp_service_ctl("restart")
             time.sleep(0.5)
@@ -1098,11 +1325,10 @@ def do_vpscp_menu() -> None:
             vpscp_logs()
         elif ch == "8" and installed:
             vpscp_webpass()
-            input(f"{CYAN}Enter — продолжить…{NC}")
+            _pause()
         elif ch == "9" and installed:
             vpscp_stats()
-            input(f"{CYAN}Enter — продолжить…{NC}")
+            _pause()
         elif ch.lower() == "u" and installed:
             vpscp_uninstall()
-            input(f"{CYAN}Enter — продолжить…{NC}")
 
