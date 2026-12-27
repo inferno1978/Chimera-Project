@@ -321,6 +321,10 @@ def tg_notify_event(event: str, detail: str = "") -> None:
         "node_down":     "📡",
         "port_blocked":  "🚫",
         "autoban":       "🚫",  # FIX-2 (2026-09-25): было 🛡️ — пользователь просил «перечёркнутый красный кружок»
+        # Fail2Ban-баны (кейс 27.12.2026: VPS Manager слал отчёты о банах,
+        # штатный монитор Химеры молчал — события не существовало; иконка 🛡️ —
+        # паритет с визуальным языком бан-отчётов VPS Manager)
+        "fail2ban_ban":  "🛡️",
         "port_hopping":  "⚡",
         # события переключений exit-нод/каскадов (до окт.2026 не имели
         # иконок — fallback ℹ️; кейс №8: уведы о переключениях пропали из
@@ -2845,6 +2849,9 @@ def do_manage_telegram() -> None:
             "node_down":    "Exit-нода недоступна",
             "port_blocked": "Порт недоступен (ТСПУ/firewall/knocking)",
             "autoban":      "AutoBan — IP забанен автоматически",
+            # кейс 27.12.2026: события fail2ban-банов не существовало —
+            # отправка через action chimera-telegram (меню [5]→[9])
+            "fail2ban_ban": "Fail2Ban: IP забанен (jail)",
             # mieru-каскад (mieru_cascade_monitor.py; добавляются в
             # telegram.json при первом toggle, отсутствующий = ВКЛ)
             "mieru_down":     "Mieru: mita упал",
@@ -2980,6 +2987,8 @@ def do_manage_telegram() -> None:
                      f"{DIM}(состав ротации / стратегии / IP){NC}")
         _box_item("7", "🧭 Наблюдатель трафика exit-нод  "
                      f"{DIM}(через какую ноду идёт трафик){NC}")
+        _box_item("9", "🛡️ Fail2Ban: уведомления о банах  "
+                     f"{DIM}(action + скрипт отправки){NC}")
         _box_item("5", f"{RED}Отключить уведомления{NC} (удалить конфиг)")
         _box_back()
         _box_bottom()
@@ -3049,6 +3058,7 @@ def do_manage_telegram() -> None:
         elif ch == "3":
             ev_keys = ["xray_down","xray_up","cert_expire","traffic_limit",
                        "health_report","node_down","port_blocked","autoban",
+                       "fail2ban_ban",
                        "mieru_down","mieru_up","mieru_exit_down",
                        "mieru_exit_up","mieru_no_exits","mieru_stalled",
                        "b4_down","b4_up","b4_degraded","b4_recovered",
@@ -3089,6 +3099,7 @@ def do_manage_telegram() -> None:
                 "Xray упал","Xray восстановился","Сертификат истекает",
                 "Лимит трафика","Daily health-отчёт","Exit-нода недоступна",
                 "Порт недоступен (ТСПУ/firewall/knocking)","AutoBan — IP забанен",
+                "Fail2Ban: IP забанен",
                 "Mieru: mita упал","Mieru: mita восстановился",
                 "Mieru: Exit недоступен","Mieru: Exit восстановился",
                 "Mieru: все Exit-ы недоступны","Mieru: health-tick не обновляется",
@@ -3198,6 +3209,17 @@ def do_manage_telegram() -> None:
                 do_traffic_watcher_menu()
             except Exception as _e:
                 _warn(f"Трафик-наблюдатель недоступен: {_e}")
+                time.sleep(1)
+
+        elif ch == "9":
+            # Fail2Ban-баны (кейс 27.12.2026): VPS Manager слал отчёты о банах,
+            # штатный монитор Химеры молчал — события не существовало.
+            # Тумблер события — пункт [3] этого меню, здесь — action-обвязка.
+            try:
+                from chimera.modules.fail2ban_setup import do_manage_f2b_notify
+                do_manage_f2b_notify()
+            except Exception as _e:
+                _warn(f"Меню недоступно: {_e}")
                 time.sleep(1)
 
         elif ch == "5":

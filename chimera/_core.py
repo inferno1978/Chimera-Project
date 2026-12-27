@@ -201,6 +201,8 @@ from chimera.modules.standalone_screens import (
 from chimera.modules.fail2ban_setup import (
     FAIL2BAN_CONF, _WATCHDOG_TIMER, _WATCHDOG_SERVICE, _WATCHDOG_SCRIPT,
     setup_fail2ban, _watchdog_install, _watchdog_remove, do_manage_watchdog,
+    install_f2b_notify, remove_f2b_notify, f2b_notify_status,
+    do_manage_f2b_notify,
 )
 # ── Tier-1 рефакторинг: SSH hardening ────────────────────────────────────────
 from chimera.modules.ssh_hardening import (

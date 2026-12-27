@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **380** (гейт-манифест: **380**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **381** (гейт-манифест: **381**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -420,6 +420,19 @@
 | [`test_xray_safe_apply.py`](../tests/test_xray_safe_apply.py) | Unit-тесты для chimera/modules/xray_safe_apply.py. | ✓ |
 | [`test_xray_safe_restart.py`](../tests/test_xray_safe_restart.py) | Unit-тесты для (start-limit-fix): | ✓ |
 
+## Безопасность и баны (8)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_autoban.py`](../tests/test_autoban.py) | Unit-тесты для chimera/modules/autoban.py. | ✓ |
+| [`test_cdn_ranges.py`](../tests/test_cdn_ranges.py) | CDN-защита авто-бана (инцидент 2026-10-29: 950 банов edge-IP Cloudflare). | ✓ |
+| [`test_fail2ban_manager.py`](../tests/test_fail2ban_manager.py) | Unit-тесты для chimera/modules/fail2ban_manager.py. | ✓ |
+| [`test_fail2ban_setup.py`](../tests/test_fail2ban_setup.py) | Unit-тесты для chimera/modules/fail2ban_setup.py (TG-уведомления о банах). | ✓ |
+| [`test_honeypot.py`](../tests/test_honeypot.py) | Unit-тесты для chimera/modules/honeypot.py. | ✓ |
+| [`test_icmp_gate.py`](../tests/test_icmp_gate.py) | Unit-тесты для chimera/modules/icmp_gate.py. | ✓ |
+| [`test_ip_mask.py`](../tests/test_ip_mask.py) | Unit-тесты wildcard-масок IP (фича ipmask-1): 176.9.*.* → 176.9.0.0/16. | ✓ |
+| [`test_ipban.py`](../tests/test_ipban.py) | Unit-тесты для chimera/modules/ipban.py. | ✓ |
+
 ## Зеркала и апстримы (8)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -445,18 +458,6 @@
 | [`test_subscription_nginx_front.py`](../tests/test_subscription_nginx_front.py) | Тесты для nginx front (прямой доступ по домену/IP с TLS) в подписке. | ✓ |
 | [`test_subscription_registry.py`](../tests/test_subscription_registry.py) | Тесты для реестра сателлитных протоколов в subscription.py: | ✓ |
 | [`test_subscription_uninstall.py`](../tests/test_subscription_uninstall.py) | Тесты для надёжного uninstall/stop сервиса vless-subscription. | ✓ |
-
-## Безопасность и баны (7)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_autoban.py`](../tests/test_autoban.py) | Unit-тесты для chimera/modules/autoban.py. | ✓ |
-| [`test_cdn_ranges.py`](../tests/test_cdn_ranges.py) | CDN-защита авто-бана (инцидент 2026-10-29: 950 банов edge-IP Cloudflare). | ✓ |
-| [`test_fail2ban_manager.py`](../tests/test_fail2ban_manager.py) | Unit-тесты для chimera/modules/fail2ban_manager.py. | ✓ |
-| [`test_honeypot.py`](../tests/test_honeypot.py) | Unit-тесты для chimera/modules/honeypot.py. | ✓ |
-| [`test_icmp_gate.py`](../tests/test_icmp_gate.py) | Unit-тесты для chimera/modules/icmp_gate.py. | ✓ |
-| [`test_ip_mask.py`](../tests/test_ip_mask.py) | Unit-тесты wildcard-масок IP (фича ipmask-1): 176.9.*.* → 176.9.0.0/16. | ✓ |
-| [`test_ipban.py`](../tests/test_ipban.py) | Unit-тесты для chimera/modules/ipban.py. | ✓ |
 
 ## DNS (DNSCrypt, правила, редирект) (7)
 

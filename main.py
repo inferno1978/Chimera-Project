@@ -364,6 +364,30 @@ if "--tg-event" in sys.argv:
         _tg_notify_event(sys.argv[idx + 1])
     sys.exit(0)
 
+# --- Fail2Ban: TG-уведомления о банах (кейс 27.12.2026; меню [5]→[9]) ---
+# on/off/status для action chimera-telegram + скрипта отправки.
+if "--f2b-notify" in sys.argv:
+    if os.geteuid() != 0:
+        print("ERROR: требуются права root", file=sys.stderr)
+        sys.exit(1)
+    from chimera.modules.fail2ban_setup import (
+        install_f2b_notify, remove_f2b_notify, f2b_notify_status)
+    _i = sys.argv.index("--f2b-notify")
+    _mode = sys.argv[_i + 1].strip().lower() if _i + 1 < len(sys.argv) else "status"
+    if _mode in ("on", "install"):
+        sys.exit(0 if install_f2b_notify() else 1)
+    if _mode in ("off", "remove"):
+        sys.exit(0 if remove_f2b_notify() else 1)
+    if _mode == "status":
+        _st = f2b_notify_status()
+        print("action_installed: %s" % _st["files"])
+        print("tg_configured:    %s" % _st["tg_configured"])
+        print("event_enabled:    %s" % _st["event_enabled"])
+        print("fail2ban_active:  %s" % _st["f2b_active"])
+        sys.exit(0)
+    print("Использование: --f2b-notify on|off|status", file=sys.stderr)
+    sys.exit(2)
+
 # --- Проверка TTL-пользователей (из cron каждые 30 мин) ---
 if "--ttl-check" in sys.argv:
     if os.geteuid() != 0:
