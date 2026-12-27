@@ -341,17 +341,31 @@ def managed_freedom_skip_tags() -> set:
       • кастомные outbound'ы (custom_outbounds.co_state_tags()) —
         например direct-v4/warp-v6 с осознанным пином стратегии;
       • YouTube→WARP (youtube_warp_route.py, тег «warp») — стратегию и
-        sendThrough пересчитывает сам модуль по состоянию туннеля.
+        sendThrough пересчитывает сам модуль по состоянию туннеля;
+      • WARP-pool (warp_pool.py, теги «warp-slot-*») — sequential-v6
+        egress «warp-slot-seq» (freedom с sendThrough=<warp_v6> и
+        UseIPv6: глобальная смена не должна переписывать стратегию при
+        живом v6-егрессе, баг-репорт 27.12.2026) + теги живых
+        параллельных слотов (freedom + fwmark).
 
-    Ленивый импорт — без цикла (custom_outbounds импортирует
-    domain_strategy на уровне модуля; на момент вызова оба загружены).
-    Ошибка чтения state → пустое множество (custom_outbounds недоступен
-    не должен ронять смену стратегии).
+    Ленивый импорт — без цикла (custom_outbounds и warp_pool не
+    импортируют domain_strategy на уровне модуля; на момент вызова все
+    загружены). Ошибка чтения state → пустое множество (недоступность
+    модуля не должна ронять смену стратегии).
     """
     tags: set = set()
     try:
         from chimera.modules.custom_outbounds import co_state_tags
         tags |= {t for t in co_state_tags() if t}
+    except Exception:
+        pass
+    try:
+        from chimera.modules import warp_pool
+        tags.add(warp_pool.SEQ_XRAY_TAG)
+        for ob in warp_pool.xray_outbound_entries():
+            _t = ob.get("tag")
+            if _t:
+                tags.add(_t)
     except Exception:
         pass
     tags.add("warp")

@@ -1317,9 +1317,12 @@ def install_warp() -> bool:
                 if patched != text:
                     WG_CONFIG.write_text(patched)
                     WG_CONFIG.chmod(0o600)
+                    # транспорт-aware (баг-репорт 27.12.2026): при активном
+                    # WARP-over-AmneziaWG нужны awg/awg-quick — vanilla
+                    # wg-quick strip спотыкается о Jc/S1/…
                     _run(["bash", "-c",
-                          f"wg syncconf {WG_INTERFACE} "
-                          f"<(wg-quick strip '{WG_CONFIG}')"],
+                          f"{_wg_bin()} syncconf {WG_INTERFACE} "
+                          f"<({_wg_quick_bin()} strip '{WG_CONFIG}')"],
                          capture=True, quiet=True, check=False)
                     info(f"PersistentKeepalive = {persistent_keepalive()} "
                          "добавлен в существующий конфиг (без рестарта).")
@@ -2501,6 +2504,21 @@ def _wg_bin() -> str:
         if _tool_on_path(cand):
             return cand
     return "wg"
+
+
+def _wg_quick_bin() -> str:
+    """Бинарь wg-quick для strip (syncconf/setconf живой конфиг без
+    wg-quick-ключей): 'awg-quick' при активном WARP-over-AmneziaWG —
+    vanilla wg-quick strip спотыкается о параметры обфускации (Jc/S1/…),
+    а vanilla wg syncconf не управляет amneziaawg-линками (баг-репорт
+    27.12.2026). Фолбэк 'wg-quick': вызывающий код деградирует по rc —
+    keepalive просто не применится до рестарта туннеля."""
+    if _awg_transport_state() is True:
+        return "awg-quick" if _tool_on_path("awg-quick") else "wg-quick"
+    for cand in ("wg-quick", "awg-quick"):
+        if _tool_on_path(cand):
+            return cand
+    return "wg-quick"
 
 
 def _wg_link_type(iface: Optional[str] = None) -> str:
@@ -5566,10 +5584,11 @@ def _menu_endpoint_manager() -> None:
                     WG_CONFIG.write_text(_ensure_persistent_keepalive(
                         WG_CONFIG.read_text(), new_val))
                     WG_CONFIG.chmod(0o600)
-                    # живая смена peer-настройки без рестарта туннеля
+                    # живая смена peer-настройки без рестарта туннеля;
+                    # транспорт-aware (баг-репорт 27.12.2026) — см. _wg_quick_bin
                     _run(["bash", "-c",
-                          f"wg syncconf {WG_INTERFACE} "
-                          f"<(wg-quick strip '{WG_CONFIG}')"],
+                          f"{_wg_bin()} syncconf {WG_INTERFACE} "
+                          f"<({_wg_quick_bin()} strip '{WG_CONFIG}')"],
                          capture=True, quiet=True, check=False)
                 except OSError as e:
                     warn(f"Конфиг не переписан: {e}")

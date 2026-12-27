@@ -197,11 +197,15 @@ def ai_probe_cfg() -> dict:
 
 
 def _effective_cfg(cfg: Optional[dict]) -> dict:
-    """cfg пробы: None → из state.json; частичный dict → поверх дефолтов
-    (проба всегда видит полный набор ключей и не падает на KeyError)."""
+    """cfg пробы: None → из state.json; частичный dict → ПОВЕРХ эффективного
+    конфига state.json (ai_probe_cfg), а не голых дефолтов — иначе
+    ip_version-переопределение из warp_pool._probe_services / CLI
+    (--ipv4/--ipv6) молча отключало пользовательские настройки state.json
+    (impersonate, deny_regions, таймауты, curl_bin; баг-репорт 27.12.2026).
+    Проба всегда видит полный набор ключей и не падает на KeyError."""
     if cfg is None:
         return ai_probe_cfg()
-    merged = dict(DEFAULT_CFG)
+    merged = ai_probe_cfg()
     merged.update(cfg)
     return merged
 

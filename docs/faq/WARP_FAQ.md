@@ -2441,6 +2441,21 @@ trace после restore (вкл/выкл + таймаут + URL) · транз�
 dry-run (полный цикл с логом «что бы сделал», без действий) · лимит
 журнала · уведомления TG (fallback/restore/ремайндеры + тест).
 
+CLI на ноде:
+```bash
+python3 chimera/modules/warp_exit_guard.py --status    # статус-бокс + события
+python3 chimera/modules/warp_exit_guard.py --check     # один цикл вручную
+python3 chimera/modules/warp_exit_guard.py --install   # cron + включить
+python3 chimera/modules/warp_exit_guard.py --selftest  # smoke чистых функций
+tail -f /var/log/warp-guard.log                        # журнал циклов
+```
+
+Артефакты: cron `/etc/cron.d/warp-guard` + wrapper
+`/usr/local/bin/warp-guard-check.sh` (flock -n — медленный scout не
+накладывается на следующий цикл) · конфиг+runtime
+`/var/lib/xray-installer/warp-guard.json` · журнал
+`/var/log/warp-guard.log` + события в конфиге (TUI: G → 4).
+
 ---
 
 ## 35. Ссылки
@@ -2496,18 +2511,3 @@ warp.py`, `warp_endpoint_health.py`, `warp_awg.py`, `warp_pool.py`,
 `warp_scan_pools.py`, `warp_subnet_table.py`, `warp_curated_lists.py`,
 `warp_telegram_probe.py`, `youtube_warp_route.py`, `telemt_warp_route.py`
 и `chimera/scripts/warp-tls/`. Если нашли неточность — откройте issue.*
-
-CLI на ноде:
-```bash
-python3 chimera/modules/warp_exit_guard.py --status    # статус-бокс + события
-python3 chimera/modules/warp_exit_guard.py --check     # один цикл вручную
-python3 chimera/modules/warp_exit_guard.py --install   # cron + включить
-python3 chimera/modules/warp_exit_guard.py --selftest  # smoke чистых функций
-tail -f /var/log/warp-guard.log                        # журнал циклов
-```
-
-Артефакты: cron `/etc/cron.d/warp-guard` + wrapper
-`/usr/local/bin/warp-guard-check.sh` (flock -n — медленный scout не
-накладывается на следующий цикл) · конфиг+runtime
-`/var/lib/xray-installer/warp-guard.json` · журнал
-`/var/log/warp-guard.log` + события в конфиге (TUI: G → 4).

@@ -1220,6 +1220,20 @@ def health_check_once(reason: str = "manual") -> dict:
     first_ip: Optional[str] = None
     # v6-режим: trace по пути пакета пула (ip_version, пр. 1 баг-репорта)
     ipv = "6" if pool["cfg"].get("ip_version") == "6" else "4"
+    # Дэдлок после ребута (баг-репорт 27.12.2026): wg-warp.conf — Table=off,
+    # таблицу 309/pref 135 поднимает только apply_to_xray(); после рестарта
+    # ноды правил нет → шаг 4 (trace_exit_ip «6», curl -6 --interface
+    # wg-warp) получает ENETUNREACH и возвращает endpoint_dead, НЕ доезжая
+    # до drift-heal на шаге 8 — навсегда. Восстанавливаем policy-routing ДО
+    # первой пробы (идемпотентно; правилу from <warp_v6> → 309 нужны и сами
+    # пробы пула — даже без назначенных групп Xray).
+    if ipv == "6" and pool.get("mode") == MODE_SEQUENTIAL:
+        try:
+            _v6_boot = _seq_warp_v6()
+            if _v6_boot:
+                _seq_v6_policy_sync(_v6_boot)
+        except Exception as e:      # noqa: BLE001 — health не падает
+            warn(f"warp_pool: восстановление policy v6 не удалось: {e}")
     for attempt in (1, 2):
         # 4. Выходной IP.
         ip = trace_exit_ip(ip_version=ipv)
@@ -1691,7 +1705,11 @@ def _seq_v6_policy_sync(warp_v6: str) -> str:
             if rd.returncode == 0:
                 detail.append(f"-rule: {spec}")
     if not have_current:
-        ra = _run(["ip", "-6", "rule", "add", f"from {warp_v6}/128",
+        # «from» и адрес — РАЗНЫЕ токены списка: _run выполняется без shell,
+        # склеенный «from <addr>/128» одним элементом ломал утилиту ip и
+        # правило pref 135 не вставало (баг-репорт 27.12.2026; юнит-тест
+        # проверял " ".join(cmd) и баг не видел — строки совпадают).
+        ra = _run(["ip", "-6", "rule", "add", "from", f"{warp_v6}/128",
                    "lookup", str(SEQ_V6_TABLE), "pref", str(SEQ_V6_PREF)],
                   capture=True, check=False)
         if ra.returncode == 0:
@@ -1861,11 +1879,23 @@ def apply_to_xray(restart: bool = True) -> dict:
 
     # policy-routing v6 sequential-егресса: держим синхронным с группами
     # ДОБРОТИВА (сразу и при «изменений нет»: правила могли потеряться
-    # после ребута, а конфиг Xray при этом не менялся)
-    if any(o.get("tag") == SEQ_XRAY_TAG for o in outbounds):
+    # после ребута, а конфиг Xray при этом не менялся).
+    # Баг-репорт 27.12.2026: ip_version=6 БЕЗ назначенных групп — таблицу
+    # 309 НЕ сносим: сами пробы пула (trace/ai_probe по wg-warp при
+    # Table=off) ходят по правилу from <warp_v6> → 309, teardown оставлял
+    # их без маршрута (ENETUNREACH).
+    seq_v6_egress = any(o.get("tag") == SEQ_XRAY_TAG for o in outbounds)
+    seq_v6_mode = (pool.get("mode") == MODE_SEQUENTIAL
+                   and (pool.get("cfg") or {}).get("ip_version") == "6")
+    if seq_v6_egress or seq_v6_mode:
         _v6 = _seq_warp_v6()
         if _v6:
             _seq_v6_policy_sync(_v6)
+        elif not seq_v6_egress:
+            # probes-режим, но v6 нет в живом конфиге (v4-аккаунт):
+            # снимаем хвосты прошлых аккаунтов; egress без v6 не трогаем
+            # (warn уже был в xray_outbound_entries, ротация оживит)
+            _seq_v6_policy_teardown()
     else:
         _seq_v6_policy_teardown()
 

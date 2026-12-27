@@ -1135,6 +1135,41 @@ class TestHealth(_PoolCase):
             wp.health_check_once("cron")     # cooldown истёк — повтор допустим
             self.assertEqual(m_tg.call_count, 2)
 
+    def test_seq_v6_policy_presync_before_first_trace(self):
+        """Ребут-дэдлок (баг-репорт 27.12.2026): wg-warp.conf — Table=off,
+        таблицу 309/pref 135 поднимает только apply_to_xray(); после
+        рестарта ноды их нет и trace_exit_ip(«6») ловит ENETUNREACH →
+        endpoint_dead навсегда, drift-heal на шаге 8 недостижим.
+        health_check_once обязан восстановить policy ДО первой пробы."""
+        pool = self.base_pool()
+        pool["cfg"]["ip_version"] = "6"
+        self._run_health(pool=pool)
+        order = []
+
+        def _sync(_v):
+            order.append("sync")
+
+        def _trace(**kw):
+            order.append("trace")
+            return "192.0.2.10"
+
+        with patch.object(wp, "_seq_warp_v6", return_value=SEQ_V6), \
+             patch.object(wp, "_seq_v6_policy_sync", side_effect=_sync), \
+             patch.object(wp, "trace_exit_ip", side_effect=_trace):
+            report = wp.health_check_once("cron")
+        self.assertEqual(report["class"], "ok", report)
+        self.assertEqual(order[:2], ["sync", "trace"], order)
+
+    def test_seq_v4_no_presync(self):
+        """IPv4-режим policy-v6 не трогает (пре-синк только у ip_version=6)."""
+        counters = self._run_health()          # base_pool: ip_version=4
+        with patch.object(wp, "_seq_v6_policy_sync") as m_sync, \
+             patch.object(wp, "_seq_warp_v6") as m_v6:
+            report = wp.health_check_once("cron")
+        self.assertEqual(report["class"], "ok")
+        m_sync.assert_not_called()
+        m_v6.assert_not_called()
+
 
 # ═════════════════════════════════════════════════════════════════════════
 # 7. Параллельный режим
@@ -1668,6 +1703,30 @@ class TestSeqV6Egress(_PoolCase):
         self.assertIn("ip -6 route flush table 309", joined)
         self.assertFalse(any("ip -6 rule add" in j for j in joined))
 
+    def test_apply_to_xray_keeps_table_309_without_groups(self):
+        """ip_version=6 БЕЗ назначенных групп: таблица 309 НЕ сносится —
+        сами пробы пула (trace/ai_probe по wg-warp при Table=off) ходят
+        по правилу from <warp_v6> → 309; teardown оставлял их без
+        маршрута ENETUNREACH (баг-репорт 27.12.2026)."""
+        self.xray_cfg.write_text(json.dumps(XRAY_CONFIG_FIXTURE, indent=2))
+        pool = self._seq_pool()
+        pool["groups"] = {"google_ai": None, "youtube": None,
+                          "custom": None}
+        self.write_state(pool)
+        self._write_wg_conf()
+        runner = _IpRun()
+        with patch.object(wp, "_run", runner), \
+             patch.object(wp, "_reload_xray", return_value=True):
+            res = wp.apply_to_xray()
+        self.assertTrue(res["ok"], res)
+        joined = [" ".join(c) for c in runner.cmds]
+        self.assertIn("ip -6 route replace default dev wg-warp table 309",
+                      joined)
+        self.assertIn(f"ip -6 rule add from {SEQ_V6}/128 lookup 309 pref 135",
+                      joined)
+        self.assertFalse(any("route flush table 309" in j for j in joined),
+                        joined)
+
     def test_policy_sync_stale_rule_swapped_on_rotation(self):
         """Ротация сменила warp_v6: правило старого аккаунта снимается,
         нового добавляется; при неизменном — ничего не делаем."""
@@ -1689,6 +1748,11 @@ class TestSeqV6Egress(_PoolCase):
                       joined2)
         self.assertIn(f"ip -6 rule add from {SEQ_V6}/128 lookup 309 pref 135",
                       joined2)
+        # ТОКЕНЫ, а не склеенная строка: _run выполняется без shell,
+        # «from <addr>/128» одним элементом проходил строковый ассерт,
+        # но ломал утилиту ip (баг-репорт 27.12.2026)
+        self.assertIn(["ip", "-6", "rule", "add", "from", f"{SEQ_V6}/128",
+                       "lookup", "309", "pref", "135"], runner2.cmds)
         self.assertIn("-rule", detail)
         self.assertIn("+rule", detail)
 

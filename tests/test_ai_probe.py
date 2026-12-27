@@ -994,10 +994,25 @@ class TestIpVersion(_FakeCurlCase):
         self.assertEqual(res["region"], "DE")
         self.assertEqual(res["ip_version"], "6")
 
-    def test_partial_cfg_merged_over_defaults(self):
-        merged = ap._effective_cfg({"ip_version": "6"})
+    def test_partial_cfg_merged_over_state(self):
+        """Частичный cfg — ПОВЕРХ state.json, а не голых дефолтов:
+        ip_version-переопределение из warp_pool/CLI не должно молча
+        отключать пользовательские настройки (impersonate, таймауты;
+        баг-репорт 27.12.2026)."""
+        saved = {"ai_probe": {"model_timeout": 240,
+                              "impersonate_enabled": True}}
+        with patch.object(ap, "_state_read", return_value=saved):
+            merged = ap._effective_cfg({"ip_version": "6"})
         self.assertEqual(merged["ip_version"], "6")
+        self.assertEqual(merged["model_timeout"], 240)
+        self.assertTrue(merged["impersonate_enabled"])
+        # не указанные ни в state, ни в cfg — дефолты
         self.assertEqual(merged["page_timeout"], ap.DEFAULT_CFG["page_timeout"])
+        # явный ключ cfg сильнее state.json
+        with patch.object(ap, "_state_read", return_value=saved):
+            merged2 = ap._effective_cfg({"ip_version": "6",
+                                         "model_timeout": 60})
+        self.assertEqual(merged2["model_timeout"], 60)
 
     def test_cfg_value_ok_table(self):
         self.assertTrue(ap._cfg_value_ok("ip_version", "4"))

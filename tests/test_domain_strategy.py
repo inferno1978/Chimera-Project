@@ -379,19 +379,36 @@ class TestManagedFreedomSkipTags(unittest.TestCase):
         from unittest.mock import patch, MagicMock
         from chimera.modules.domain_strategy import managed_freedom_skip_tags
         with patch("chimera.modules.custom_outbounds.co_state_tags",
-                   MagicMock(return_value={"direct-v4", "warp-v6"})):
+                   MagicMock(return_value={"direct-v4", "warp-v6"})), \
+             patch("chimera.modules.warp_pool.xray_outbound_entries",
+                   MagicMock(return_value=[])):
             self.assertEqual(managed_freedom_skip_tags(),
-                             {"direct-v4", "warp-v6", "warp"})
-        # пустой state → только warp (тег youtube_warp_route)
+                             {"direct-v4", "warp-v6", "warp", "warp-slot-seq"})
+        # пустой state → warp (youtube_warp_route) + seq-тег пула
         with patch("chimera.modules.custom_outbounds.co_state_tags",
-                   MagicMock(return_value=set())):
-            self.assertEqual(managed_freedom_skip_tags(), {"warp"})
+                   MagicMock(return_value=set())), \
+             patch("chimera.modules.warp_pool.xray_outbound_entries",
+                   MagicMock(return_value=[])):
+            self.assertEqual(managed_freedom_skip_tags(),
+                             {"warp", "warp-slot-seq"})
+
+    def test_managed_skip_tags_warp_pool_entries(self):
+        # живые слоты пула (parallel) тоже в skip-наборе
+        from unittest.mock import patch, MagicMock
+        from chimera.modules.domain_strategy import managed_freedom_skip_tags
+        with patch("chimera.modules.custom_outbounds.co_state_tags",
+                   MagicMock(return_value=set())), \
+             patch("chimera.modules.warp_pool.xray_outbound_entries",
+                   MagicMock(return_value=[
+                       {"tag": "warp-slot-wg-warp2", "protocol": "freedom"}])):
+            self.assertEqual(managed_freedom_skip_tags(),
+                             {"warp", "warp-slot-seq", "warp-slot-wg-warp2"})
 
     def test_managed_skip_tags_survives_import_error(self):
         # custom_outbounds недоступен → пустой набор кастомных тегов,
         # warp остаётся: смена стратегии не должна падать
         import builtins
-        from unittest.mock import patch
+        from unittest.mock import patch, MagicMock
         from chimera.modules.domain_strategy import managed_freedom_skip_tags
         real_import = builtins.__import__
 
@@ -400,8 +417,11 @@ class TestManagedFreedomSkipTags(unittest.TestCase):
                 raise ImportError("simulated")
             return real_import(name, *a, **k)
 
-        with patch("builtins.__import__", side_effect=_broken):
-            self.assertEqual(managed_freedom_skip_tags(), {"warp"})
+        with patch("builtins.__import__", side_effect=_broken), \
+             patch("chimera.modules.warp_pool.xray_outbound_entries",
+                   MagicMock(return_value=[])):
+            self.assertEqual(managed_freedom_skip_tags(),
+                             {"warp", "warp-slot-seq"})
 
 
 class TestResolveOutboundStrategy(unittest.TestCase):
