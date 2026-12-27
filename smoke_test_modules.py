@@ -82,6 +82,9 @@ TEST_CASES = [
     ("mtu_tuning", "do_mtu_tuning", "MTU/MSS тюнинг"),
     ("ssh_hardening", "do_ssh_hardening", "SSH hardening"),
     ("fail2ban_setup", "do_manage_watchdog", "watchdog"),
+    # дайджест-меню (кейс 28.12): ловит класс NameError вида _box_back —
+    # латентный баг e11ce59 был ровно таким и жил бы до первого клика
+    ("fail2ban_setup", "do_manage_f2b_digest", "меню дайджеста банов"),
     ("autoban", "do_manage_autoban", "авто-бан"),
     ("failover", "do_failover_status", "failover статус"),
     ("failover", "do_manage_auto_fallback", "авто-фолбэк"),

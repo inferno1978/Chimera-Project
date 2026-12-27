@@ -366,26 +366,55 @@ if "--tg-event" in sys.argv:
 
 # --- Fail2Ban: TG-уведомления о банах (кейс 27.12.2026; меню [5]→[9]) ---
 # on/off/status для action chimera-telegram + скрипта отправки.
+# digest-on/digest-off/digest-send — дайджест-режим (кейс 28.12.2026:
+# 60+ уведов за 40 минут от сканер-подсетей): баны копятся в журнал,
+# одно агрегированное сообщение раз в сутки (время/формат — меню [5]→[9]→[4]).
 if "--f2b-notify" in sys.argv:
     if os.geteuid() != 0:
         print("ERROR: требуются права root", file=sys.stderr)
         sys.exit(1)
     from chimera.modules.fail2ban_setup import (
-        install_f2b_notify, remove_f2b_notify, f2b_notify_status)
+        install_f2b_notify, remove_f2b_notify, f2b_notify_status,
+        f2b_digest_set_mode, _F2B_DIGEST_SCRIPT)
     _i = sys.argv.index("--f2b-notify")
     _mode = sys.argv[_i + 1].strip().lower() if _i + 1 < len(sys.argv) else "status"
     if _mode in ("on", "install"):
         sys.exit(0 if install_f2b_notify() else 1)
     if _mode in ("off", "remove"):
         sys.exit(0 if remove_f2b_notify() else 1)
+    if _mode == "digest-on":
+        sys.exit(0 if f2b_digest_set_mode("digest") else 1)
+    if _mode == "digest-off":
+        sys.exit(0 if f2b_digest_set_mode("instant") else 1)
+    if _mode == "digest-send":
+        # --force: расписание игнорируется (тест дайджеста в чат)
+        if not _F2B_DIGEST_SCRIPT.exists():
+            print("ERROR: дайджест не установлен "
+                  "(сначала --f2b-notify on)", file=sys.stderr)
+            sys.exit(1)
+        import subprocess as _sp
+        sys.exit(_sp.run([str(_F2B_DIGEST_SCRIPT), "--force"]).returncode)
     if _mode == "status":
         _st = f2b_notify_status()
         print("action_installed: %s" % _st["files"])
         print("tg_configured:    %s" % _st["tg_configured"])
         print("event_enabled:    %s" % _st["event_enabled"])
         print("fail2ban_active:  %s" % _st["f2b_active"])
+        print("mode:             %s (%s)" % (
+            _st["mode"], "дайджест раз в сутки" if _st["mode"] == "digest"
+            else "мгновенные уведы"))
+        print("digest_time:      %s" % _st["digest_time"])
+        print("digest_installed: %s" % _st["digest_installed"])
+        print("digest_journal:   %s bans" % _st["digest_journal"])
+        _dl = _st.get("digest_last")
+        if _dl and _dl.get("ts"):
+            import time as _t
+            print("digest_last:      %s — %s bans (%s)" % (
+                _t.strftime("%d.%m %H:%M", _t.localtime(_dl["ts"])),
+                _dl.get("count"), _dl.get("status")))
         sys.exit(0)
-    print("Использование: --f2b-notify on|off|status", file=sys.stderr)
+    print("Использование: --f2b-notify on|off|status|digest-on|digest-off|digest-send",
+          file=sys.stderr)
     sys.exit(2)
 
 # --- Проверка TTL-пользователей (из cron каждые 30 мин) ---

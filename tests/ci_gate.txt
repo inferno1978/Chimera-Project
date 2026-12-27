@@ -838,6 +838,7 @@ tests.test_entry_mirrors_ui_smoke
 tests.test_env_isolation
 tests.test_exit_switch_watcher
 tests.test_exit_traffic_watcher
+tests.test_fail2ban_digest
 tests.test_fail2ban_manager
 tests.test_fail2ban_setup
 tests.test_failover

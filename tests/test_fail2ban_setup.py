@@ -257,12 +257,25 @@ class _InstallBase(unittest.TestCase):
         self._script = self._tmpdir / "bin" / "xray-f2b-notify.sh"
         self._geo = self._tmpdir / "geo.json"
         self._tg = self._tmpdir / "telegram.json"
+        self._digest_script = self._tmpdir / "bin" / "xray-f2b-digest.sh"
+        self._digest_cron = self._tmpdir / "cron.d" / "chimera-f2b-digest"
+        self._digest_journal = self._tmpdir / "f2b_digest_journal.jsonl"
+        self._digest_state = self._tmpdir / "f2b_digest_state.json"
         self._patches = [
             patch("chimera.modules.fail2ban_setup._F2B_ACTION_CONF", self._action),
             patch("chimera.modules.fail2ban_setup._F2B_JAIL_OVERRIDE", self._jail),
             patch("chimera.modules.fail2ban_setup._F2B_NOTIFY_SCRIPT", self._script),
             patch("chimera.modules.fail2ban_setup._F2B_GEO_CACHE", self._geo),
             patch("chimera.modules.fail2ban_setup._TG_NOTIF_FILE", self._tg),
+            # digest-артефакты (install_f2b_notify ставит связкой, кейс 28.12)
+            patch("chimera.modules.fail2ban_setup._F2B_DIGEST_SCRIPT",
+                  self._digest_script),
+            patch("chimera.modules.fail2ban_setup._F2B_DIGEST_CRON",
+                  self._digest_cron),
+            patch("chimera.modules.fail2ban_setup._F2B_DIGEST_JOURNAL",
+                  self._digest_journal),
+            patch("chimera.modules.fail2ban_setup._F2B_DIGEST_STATE",
+                  self._digest_state),
         ]
         for p in self._patches:
             p.start()
