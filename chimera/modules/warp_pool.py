@@ -14,7 +14,9 @@ chimera/modules/warp_pool.py
 перерегистрация часто даёт ТОТ ЖЕ выходной IP. Пул решает иначе:
   • vault — заранее зарегистрированные аккаунты (/etc/wireguard/warp-pool);
   • sequential-режим — активный аккаунт на интерфейсе wg-warp, смена «на
-    лету» через `wg syncconf` (без рестарта сервиса и без касания маршрутов);
+    лету» через живой syncconf (без рестарта сервиса и без касания
+    маршрутов; бинари — транспорт-aware: awg/awg-quick при активном
+    WARP-over-AmneziaWG, AWG-директивы прода при ротации сохраняются);
   • parallel-режим (экспериментальный) — до max_slots независимых туннелей
     wg-warp2..wg-warpN, каждый со своей таблицей маршрутизации, fwmark и
     freedom-outbound'ом в Xray (sockopt.mark → ip rule fwmark → таблица
@@ -28,8 +30,11 @@ chimera/modules/warp_pool.py
   _wgcf_register (429-ретраи уже внутри), _wgcf_arch, _get_latest_wgcf_url,
   _inject_table_off, _wg_iface_exists, _wg_runtime_endpoint,
   _wg_latest_handshake, _tunnel_handshake_fresh, _warp_service_active,
-  _warp_is_installed, _load_original_route, константы WG_INTERFACE /
-  WG_CONFIG / WG_SERVICE. Легаси-аккаунт хоста (/etc/wireguard/
+  _warp_is_installed, _load_original_route, транспорт-хелперы _wg_bin /
+  _wg_quick_bin / _warp_service_name / _wg_link_type / _awg_transport_state
+  (баг-репорт 27.12.2026: warp_pool был пропущен при транспорт-aware
+  фиксе warp.py), константы WG_INTERFACE / WG_CONFIG / WG_SERVICE.
+  Легаси-аккаунт хоста (/etc/wireguard/
   wgcf-account.toml) НЕ трогается НИКОГДА — пул живёт в своём каталоге.
 
 ПАРТНЁРЫ (параллельные модули, только ленивые импорты):
@@ -659,9 +664,15 @@ def _wg_config_path(iface: str) -> Path:
 
 
 def _wg_service_name(iface: str) -> str:
+    """Юнит интерфейса: для wg-warp — транспорт-aware канон
+    warp._warp_service_name() (chimera-warp-awg.service при активном
+    WARP-over-AmneziaWG — warp_awg глушит wg-quick@wg-warp и ставит
+    отдельный юнит с ЯВНЫМ путём к конфигу; рестарт «не того» юнита
+    поднимал бы второй, vanilla-линк поверх живого amneziaawg), для
+    слотов — wg-quick@<iface> (слоты — vanilla-wg домен)."""
     from chimera.modules import warp as warp_mod
     if iface == warp_mod.WG_INTERFACE:
-        return warp_mod.WG_SERVICE
+        return warp_mod._warp_service_name()
     return f"wg-quick@{iface}"
 
 
@@ -687,13 +698,21 @@ def _backup_wg_config(conf_path: Path) -> Optional[Path]:
 
 
 def _syncconf_cmd(iface: str, conf_path: Path, verb: str = "syncconf") -> list:
-    """bash -c 'wg <verb> <iface> <(wg-quick strip <conf>)' — живая смена
+    """bash -c '<wg> <verb> <iface> <(<wg-quick> strip <conf>)' — живая смена
     ключей БЕЗ рестарта сервиса и БЕЗ касания маршрутизации.
+    Бинари — транспорт-aware (warp._wg_bin / warp._wg_quick_bin, канон
+    фикса из баг-репорта 27.12.2026 в warp.py install_warp: при активном
+    WARP-over-AmneziaWG нужны awg/awg-quick — vanilla wg не управляет
+    amneziaawg-линками, а vanilla wg-quick strip спотыкается о Jc/I1-I5).
+    Для параллельных слотов (vanilla-линки) awg тоже годится — это
+    superset-бинарь и управляет vanilla-линками (см. _wg_bin).
     verb: syncconf — sequential-активация (бережная, маршруты живы);
     setconf — параллельные слоты (полная замена конфига интерфейса)."""
+    from chimera.modules import warp as warp_mod
     q = shlex.quote(str(conf_path))
     return ["bash", "-c",
-            f"wg {verb} {shlex.quote(iface)} <(wg-quick strip {q})"]
+            f"{warp_mod._wg_bin()} {verb} {shlex.quote(iface)} "
+            f"<({warp_mod._wg_quick_bin()} strip {q})"]
 
 
 def _syncconf_addresses(iface: str, conf_path: Path) -> str:
@@ -798,6 +817,29 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
         warn(f"warp_pool: сборка конфига для {account_file} не удалась: {detail}")
         return out
 
+    # Ротация под WARP-over-AmneziaWG (баг-репорт 27.12.2026: warp_pool
+    # пропущен при транспорт-aware фиксе warp.py). Прод wg-warp — ТОТ ЖЕ
+    # туннель, что маскирует warp_awg, а _build_conf_from_account собирает
+    # чистый vanilla-конфиг wgcf. Без реинъекции AWG-директив (Jc/Jmin/Jmax/
+    # I1-I5): (а) конфиг на диске терял бы обфускацию навсегда — первый же
+    # рестарт юнита поднимал бы vanilla-WG, и в сетях wg_udp_blocked
+    # (ради которых транспорт и включали) туннель молча умирал; (б) ground
+    # truth _awg_transport_state (сниф конфига) отваливался ещё ДО
+    # syncconf, и бинари _syncconf_cmd разрезолвились бы в wg — отказ по
+    # amneziaawg-линку. Параметры — из state/текущего конфига ДО
+    # перезаписи: отпечаток обфускации не меняется, DPI не видит ротацию.
+    if iface == warp_mod.WG_INTERFACE \
+            and warp_mod._awg_transport_state() is True:
+        from chimera.modules import warp_awg
+        params = warp_awg.awg_params_current()
+        if not params:
+            out["detail"] = ("AWG-параметры не читаются — ротация прервана "
+                             "(конфиг лишился бы обфускации Jc/I1-I5)")
+            warn(f"warp_pool: {out['detail']}")
+            return out
+        conf = warp_awg.config_add_awg(conf, params)
+        detail += ", AWG-директивы сохранены"
+
     conf_path = _wg_config_path(iface)
     service = _wg_service_name(iface)
     conf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -816,7 +858,7 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
         r = _run(_syncconf_cmd(iface, conf_path), capture=True, check=False)
         if r.returncode != 0:
             _rollback_conf(conf_path, backup, iface, iface_existed, service)
-            out["detail"] = f"wg syncconf отказ: {(r.stderr or '').strip()[:200]}"
+            out["detail"] = f"syncconf отказ: {(r.stderr or '').strip()[:200]}"
             return out
         # syncconf не переносит Address-строки (территория wg-quick при
         # поднятии сервиса): живая ротация сама синхронизирует адреса —
@@ -1401,14 +1443,28 @@ def parallel_apply() -> dict:
     слота свой дефолтный) → защитный маршрут до endpoint'а слота
     (ip route replace <host>/32 via <orig_gw>...; нет оригинального
     маршрута → слот пропускается с warning, остальные живут) → запись
-    /etc/wireguard/<iface>.conf → `ip link add <iface> type wireguard`
-    (если нет) → `wg setconf <iface> <(wg-quick strip ...)` → link up →
+    /etc/wireguard/<iface>.conf → `ip link add <iface> type <link_type>`
+    (link_type — транспорт-aware warp._wg_link_type, если линка нет) →
+    `wg setconf <iface> <(wg-quick strip ...)` → link up →
     адреса из Address= → `ip route replace default dev <iface> table
     <table>` → fwmark-правило (идемпотентно)."""
     from chimera.modules import warp as warp_mod
     pool = pool_state()
     results = {"applied": [], "skipped": [], "failed": []}
     orig = warp_mod._load_original_route()
+
+    # Архитектурная граница (осознанная): слоты пула — vanilla-wg домен,
+    # AWG-обфускация (Jc/I1-I5) есть ТОЛЬКО у прода wg-warp (warp_awg
+    # маскирует тот же туннель, а слотам нужны свои параметры/стейт —
+    # отдельный проект). В сетях, где DPI режет vanilla-WireGuard UDP
+    # (ветка wg_udp_blocked — та, ради которой транспорт и включают),
+    # handshake слотов не пройдёт: честно предупреждаем, прод не затронут
+    # (seq-ротация wg-warp AWG-директивы сохраняет — см. slot_activate).
+    if warp_mod._awg_transport_state() is True:
+        warn("warp_pool: активен WARP-over-AmneziaWG — параллельные слоты "
+             "остаются vanilla-WG (без Jc-обфускации): в сетях с блокировкой "
+             "vanilla-WireGuard UDP handshake слотов не пройдёт "
+             "(архитектурное ограничение пула, прод wg-warp не затронут)")
 
     for entry in pool.get("parallel") or []:
         iface = entry.get("iface") or slot_iface(entry.get("slot", 2))
@@ -1451,14 +1507,22 @@ def parallel_apply() -> dict:
             continue
 
         if not warp_mod._wg_iface_exists(iface):
-            _run(["ip", "link", "add", iface, "type", "wireguard"], check=False)
+            # Тип линка — транспорт-aware (warp._wg_link_type): при активном
+            # WARP-over-AmneziaWG vanilla-модуля wireguard в ядре может не
+            # быть — amneziaawg-линк поднимает и vanilla-конфиг слота (без
+            # Jc-директив ведёт себя как чистый vanilla-WG). «unknown» —
+            # транспорт не определён: канон слотов — wireguard (как было).
+            link_type = warp_mod._wg_link_type(iface)
+            if link_type == "unknown":
+                link_type = "wireguard"
+            _run(["ip", "link", "add", iface, "type", link_type], check=False)
         r = _run(_syncconf_cmd(iface, conf_path, verb="setconf"),
                  capture=True, check=False)
         if r.returncode != 0:
-            warn(f"warp_pool: {iface}: wg setconf отказ: "
+            warn(f"warp_pool: {iface}: setconf отказ: "
                  f"{(r.stderr or '').strip()[:200]}")
             entry["status"] = "down"
-            results["failed"].append({"iface": iface, "reason": "wg setconf"})
+            results["failed"].append({"iface": iface, "reason": "setconf"})
             continue
         _run(["ip", "link", "set", iface, "up"], check=False)
         for addr in _conf_addresses(conf):
