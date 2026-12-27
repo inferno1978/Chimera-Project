@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ web_terminal_title }} | {{ web_brand_name }}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
+    <meta name="theme-color" content="#111827">
+    
+    <link rel="icon" type="image/png" sizes="32x32" href="/static/favicons/favicon-32x32.png">
+    <link rel="icon" type="image/x-icon" href="/static/favicons/favicon.ico">
+    
+    <link rel="stylesheet" href="/static/css/main.css?v={{ asset_ver }}">
+    <link rel="stylesheet" href="/static/css/icons.css?v={{ asset_ver }}">
+    <script src="/static/vendor/crypto-js.min.js?v={{ asset_ver }}"></script>
+    <script src="/static/js/theme_init.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/screenshot_mode.js?v={{ asset_ver }}"></script>
+
+    <link rel="stylesheet" href="/static/vendor/xterm.css?v={{ asset_ver }}" />
+    <script src="/static/vendor/xterm.js?v={{ asset_ver }}"></script>
+    <script src="/static/vendor/xterm-addon-fit.js?v={{ asset_ver }}"></script>
+    <script src="/static/vendor/xterm-addon-web-links.js?v={{ asset_ver }}"></script>
+    
+    <link rel="stylesheet" href="/static/css/terminal.css?v={{ asset_ver }}">
+    <link rel="stylesheet" href="/static/css/style.css?v={{ asset_ver }}">
+    <script src="/static/vendor/dompurify.min.js?v={{ asset_ver }}"></script>
+</head>
+<body class="terminal-shell bg-gray-900 flex flex-col font-sans" style="height: 100vh; height: 100dvh; position: fixed; inset: 0; overflow: hidden; margin: 0; padding: 0;">
+    
+    <div class="terminal-topbar h-[50px] bg-gray-800 flex items-center justify-between px-3 sm:px-4 shrink-0 shadow-lg z-10 w-full overflow-hidden">
+        <div class="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
+            <span class="font-bold text-[15px] sm:text-lg text-blue-400 whitespace-nowrap truncate min-w-0">
+                {{ web_terminal_title }}
+            </span>
+            <span id="statusBadge" class="px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] uppercase font-bold bg-gray-700 text-gray-300 shrink-0">
+                {{ web_terminal_status_disconnected }}
+            </span>
+        </div>
+        
+        <div class="flex items-center gap-1.5 sm:gap-3 ml-auto shrink-0">
+            <!-- Stats Bar -->
+            <div class="hidden md:flex items-center gap-3 text-[10px] uppercase font-mono text-gray-400 bg-black/40 px-3 h-8 rounded-lg shadow-inner">
+                <div class="flex items-center gap-1"><span class="tracking-wide">CPU</span><span id="statCpu" class="text-white font-medium min-w-[2.2rem] text-right">--%</span></div>
+                <div class="w-px h-3 bg-gray-700"></div>
+                <div class="flex items-center gap-1"><span class="tracking-wide">RAM</span><span id="statRam" class="text-white font-medium min-w-[2.2rem] text-right">--%</span></div>
+                <div class="w-px h-3 bg-gray-700"></div>
+                <div class="flex items-center gap-1"><span class="tracking-wide">ROM</span><span id="statRom" class="text-white font-medium min-w-[2.2rem] text-right">--%</span></div>
+                <div class="w-px h-3 bg-gray-700"></div>
+                <div class="flex items-center gap-1"><span class="tracking-wide">UP</span><span id="statUptime" class="text-white font-medium min-w-[3rem] text-right">--</span></div>
+                <div class="w-px h-3 bg-gray-700"></div>
+                <div class="flex items-center gap-1"><span class="tracking-wide text-yellow-500/80">PING</span><span id="statPing" class="text-yellow-400 font-medium min-w-[2.5rem] text-right">--ms</span></div>
+            </div>
+            
+            <!-- Tools and Actions -->
+            <div class="flex items-center gap-1.5 sm:gap-2">
+                <button onclick="document.getElementById('helpModal').classList.remove('hidden')" class="w-7 h-7 sm:w-8 sm:h-8 bg-gray-700 hover:bg-gray-600 rounded-lg text-white transition flex items-center justify-center shadow-sm shrink-0" title="{{ web_help_hotkeys }}">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                </button>
+                <button id="btnSettings" onclick="document.getElementById('connectModal').classList.remove('hidden')" class="h-7 sm:h-8 px-2 sm:px-3 bg-gray-700 hover:bg-gray-600 rounded-lg text-[10px] sm:text-sm text-white font-medium transition flex items-center gap-1.5 shadow-sm shrink-0">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 sm:h-4 sm:w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                    </svg>
+                    <span class="hidden sm:inline">{{ web_settings_button }}</span>
+                </button>
+                <button id="btnDisconnect" onclick="disconnect()" class="hidden h-7 sm:h-8 px-2 sm:px-3 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[10px] sm:text-sm font-bold transition shadow-sm shrink-0 items-center justify-center gap-1">
+                    <span class="hidden sm:inline">{{ web_terminal_disconnect }}</span>
+                    <svg class="w-3.5 h-3.5 sm:hidden" stroke="currentColor" fill="none" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path></svg>
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <div id="terminal-container" class="flex-1 w-full relative">
+        <div id="termDiv" class="w-full h-full"></div>
+    </div>
+
+    <!-- Mobile Termius Keyboard -->
+    <div id="mobileKeyboard" class="flex bg-gray-800 border-t border-gray-700 w-full overflow-x-auto custom-scrollbar items-center shrink-0 z-20" style="height: 44px; min-height: 44px;">
+        <button onmousedown="event.preventDefault(); term.focus();" class="px-4 h-full text-sm font-bold text-gray-400 hover:bg-gray-700 border-r border-gray-700 shrink-0"><i class="icon icon-terminal icon-md"></i></button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x1b');" class="px-5 h-full text-[13px] font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">ESC</button>
+        <button id="btnCtrl" onmousedown="event.preventDefault(); toggleCtrlMode();" class="px-5 h-full text-[13px] font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">CTRL</button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x09');" class="px-5 h-full text-[13px] font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">TAB</button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('-');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">-</button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('/');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">/</button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('|');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0">|</button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x1b[A');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0"><i class="icon icon-arrow-up icon-sm"></i></button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x1b[B');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0"><i class="icon icon-arrow-down icon-sm"></i></button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x1b[D');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 border-r border-gray-700 shrink-0"><i class="icon icon-arrow-left icon-sm"></i></button>
+        <button onmousedown="event.preventDefault(); ws&&ws.send('\x1b[C');" class="px-5 h-full text-base font-bold text-gray-300 hover:text-white hover:bg-gray-700 shrink-0"><i class="icon icon-arrow-right icon-sm"></i></button>
+    </div>
+    
+    <div id="connectModal" class="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4">
+        <div class="bg-gray-800 rounded-2xl shadow-2xl w-full max-w-sm flex flex-col relative overflow-hidden">
+            <div class="absolute top-0 right-0 p-3 sm:p-4">
+                <button onclick="document.getElementById('connectModal').classList.add('hidden')" class="text-gray-400 hover:text-white transition cursor-pointer">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+            
+            <div class="p-4 sm:p-6">
+                <h3 class="text-xl font-bold text-white mb-4 flex items-center gap-2">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    <span>{{ web_terminal_title }}</span>
+                </h3>
+                
+                <form id="connectForm" onsubmit="event.preventDefault(); connect();">
+                    <div class="space-y-4">
+                        <div class="flex gap-2">
+                            <div class="flex-[3]">
+                                <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1">{{ web_terminal_ip }}</label>
+                                <input type="text" id="inpIp" required value="{{ prefill_ip }}" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-sm leading-tight transition">
+                            </div>
+                            <div class="flex-1">
+                                <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1">{{ web_terminal_port }}</label>
+                                <input type="number" id="inpPort" placeholder="22" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-sm leading-tight transition">
+                            </div>
+                        </div>
+                        
+                        <div>
+                            <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1">{{ web_terminal_user }}</label>
+                            <input type="text" id="inpUser" required value="root" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-sm leading-tight transition">
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1">{{ web_terminal_auth_method }}</label>
+                            <select id="inpAuthMethod" onchange="toggleAuthFields()" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-sans text-sm transition cursor-pointer">
+                                <option value="password">{{ web_terminal_password_auth }}</option>
+                                <option value="key">{{ web_terminal_key_auth }}</option>
+                            </select>
+                        </div>
+
+                        <div id="fieldPassword">
+                            <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1">{{ web_terminal_pass }}</label>
+                            <input type="password" id="inpPass" placeholder="***" onfocus="if(this.value === '*** SAVED PASSWORD ***') this.value = '';" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-sm leading-tight transition">
+                        </div>
+                        
+                        <div id="fieldKey" class="hidden">
+                            <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1 flex justify-between">
+                                <span>{{ web_terminal_key }}</span>
+                                <label for="inpKeyFile" class="text-blue-400 hover:text-blue-300 cursor-pointer text-[10px]"><i class="icon icon-folder icon-md text-gray-400"></i> {{ web_terminal_key_select }}</label>
+                                <input type="file" id="inpKeyFile" class="hidden" accept=".pem,.key,.*" onchange="loadKeyFile(event)">
+                            </label>
+                            <textarea id="inpKey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" onfocus="if(this.value === '*** SAVED SECURE KEY ***') { this.value = ''; clearPassphrase(); }" class="w-full bg-gray-900 rounded-lg px-3 py-2 text-white outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-[10px] leading-tight resize-none transition custom-scrollbar"></textarea>
+                            
+                            <!-- Hidden passphrase storage (populated by modal) -->
+                            <input type="hidden" id="inpKeyPassphrase" value="">
+
+                            <!-- Passphrase badge — shown after user enters passphrase via modal -->
+                            <div id="passphraseBadge" class="hidden mt-2 flex items-center gap-2 bg-green-900/30 border border-green-700/40 rounded-lg px-3 py-1.5 transition-all duration-300">
+                                <svg class="w-3.5 h-3.5 text-green-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                                <span class="text-[10px] text-green-300 font-medium">{{ web_terminal_passphrase_set }}</span>
+                                <button type="button" onclick="clearPassphrase()" class="ml-auto text-gray-400 hover:text-red-400 transition p-0.5 rounded" title="{{ web_terminal_passphrase_clear }}">
+                                    <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="flex items-center gap-2 mt-2">
+                            <input type="checkbox" id="inpRemember" class="w-4 h-4 rounded border-gray-700 bg-gray-900 text-blue-500 focus:ring-blue-500 focus:ring-offset-gray-800 transition cursor-pointer">
+                            <label for="inpRemember" class="text-xs text-gray-300 cursor-pointer select-none">{{ web_terminal_remember }}</label>
+                        </div>
+                        
+                        <div id="connError" class="hidden bg-red-900/40 text-red-400 text-xs p-3 rounded-lg border border-red-800/50 mt-2">
+                        </div>
+                        
+                        <div class="mt-4 pt-2">
+                            <button type="submit" id="btnConnect" class="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-2.5 rounded-lg shadow-lg shadow-blue-500/20 transition-all flex justify-center items-center gap-2">
+                                <span>{{ web_terminal_connect }}</span>
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Animated Passphrase Modal -->
+    <div id="passphraseModal" onclick="if(event.target === this) closePassphraseModal()" class="fixed inset-0 hidden items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-4 modal-closed">
+        <div id="passphraseCard" class="bg-gray-800 rounded-2xl shadow-2xl w-full max-w-sm flex flex-col relative overflow-hidden">
+            <div class="absolute top-0 right-0 p-3 sm:p-4">
+                <button type="button" onclick="closePassphraseModal()" class="text-gray-400 hover:text-white transition cursor-pointer p-1 rounded-lg hover:bg-gray-700/50">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+            
+            <div class="p-5 sm:p-6">
+                <div class="flex items-center gap-3 mb-4">
+                    <div class="w-10 h-10 rounded-xl bg-blue-500/20 flex items-center justify-center text-blue-400 shrink-0 shadow-inner">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                        </svg>
+                    </div>
+                    <div>
+                        <h3 class="text-base sm:text-lg font-bold text-white leading-snug">
+                            {{ web_terminal_passphrase_title }}
+                        </h3>
+                        <p class="text-xs text-gray-400 leading-tight mt-0.5">
+                            {{ web_terminal_passphrase_desc }}
+                        </p>
+                    </div>
+                </div>
+
+                <form id="passphraseForm" onsubmit="event.preventDefault(); submitPassphrase();">
+                    <div class="space-y-3.5">
+                        <div>
+                            <label class="block text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-1.5">
+                                {{ web_terminal_passphrase }}
+                            </label>
+                            <div class="relative flex items-center" style="position: relative;">
+                                <input type="password" id="inpPassphrase" autocomplete="current-password" placeholder="{{ web_terminal_passphrase_placeholder }}"
+                                    style="padding-right: 44px;"
+                                    class="w-full bg-gray-900 rounded-lg px-3 py-2.5 text-white placeholder-gray-500 outline-none focus:ring-2 focus:ring-blue-500/50 focus:bg-gray-800 font-mono text-sm leading-tight transition">
+                                <button type="button" onclick="togglePassphraseVisibility()" style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center;" class="text-gray-400 hover:text-gray-200 transition p-1" title="{{ web_toggle_visibility }}">
+                                    <svg id="eyeIconOpen" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>
+                                    <svg id="eyeIconClosed" class="w-4 h-4 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8a10.645 10.645 0 0 0 20 0"/><path d="m4 15 1.726-2.05"/><path d="m9 18 .722-3.25"/><path d="m15 18-.722-3.25"/><path d="m20 15-1.726-2.05"/></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div id="passphraseError" class="hidden bg-red-900/40 text-red-400 text-xs p-2.5 rounded-lg leading-relaxed font-sans">
+                        </div>
+
+                        <div class="flex items-center gap-2 pt-2">
+                            <button type="button" onclick="closePassphraseModal()" class="flex-1 py-2.5 px-3 bg-gray-700/80 hover:bg-gray-700 text-gray-300 hover:text-white font-medium text-sm rounded-xl transition cursor-pointer">
+                                {{ modal_btn_cancel }}
+                            </button>
+                            <button type="submit" id="btnSubmitPassphrase" class="flex-[1.6] py-2.5 px-4 bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm rounded-xl shadow-lg shadow-blue-500/20 transition flex items-center justify-center gap-2 cursor-pointer">
+                                <span>{{ web_terminal_passphrase_submit }}</span>
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    
+    <div id="termCtxMenu" class="fixed hidden z-[200] bg-gray-800 border border-gray-700 rounded-lg shadow-xl overflow-hidden min-w-[120px] text-sm py-1">
+        <button onclick="termCopy()" class="w-full text-left px-4 py-2 text-gray-200 hover:bg-gray-700 transition">{{ web_terminal_copy }}</button>
+        <button onclick="termCut()" class="w-full text-left px-4 py-2 text-gray-200 hover:bg-gray-700 transition">{{ web_terminal_cut }}</button>
+        <button onclick="termPaste()" class="w-full text-left px-4 py-2 text-gray-200 hover:bg-gray-700 transition">{{ web_terminal_paste }}</button>
+    </div>
+
+    <div id="helpModal" class="fixed inset-0 z-[150] hidden flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4 text-white" onclick="if(event.target === this) document.getElementById('helpModal').classList.add('hidden')">
+        <div class="bg-gray-800 rounded-2xl shadow-2xl w-full max-w-sm p-4 sm:p-6 relative">
+            <h3 class="text-lg sm:text-xl font-bold mb-4 border-b border-gray-700 pb-2 flex items-center gap-2">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+                {{ web_help_hotkeys }}
+            </h3>
+            <ul class="space-y-3 text-sm text-gray-300">
+                <li class="flex justify-between items-center"><span class="bg-gray-700 px-2 py-1 flex items-center justify-center rounded border-b-2 border-gray-900 font-mono shadow-sm">{{ web_hotkey_rmb }}</span><span>{{ web_hotkey_context_menu }}</span></li>
+                <li class="flex justify-between items-center"><span class="bg-gray-700 px-2 py-1 flex items-center justify-center rounded border-b-2 border-gray-900 font-mono shadow-sm">Shift + Insert</span><span>{{ web_terminal_paste }}</span></li>
+                <li class="flex justify-between items-center"><span class="bg-gray-700 px-2 py-1 flex items-center justify-center rounded border-b-2 border-gray-900 font-mono shadow-sm">Ctrl + Shift + C</span><span>{{ web_terminal_copy }}</span></li>
+                <li class="flex justify-between items-center"><span class="bg-gray-700 px-2 py-1 flex items-center justify-center rounded border-b-2 border-gray-900 font-mono shadow-sm">Ctrl + Shift + V</span><span>{{ web_terminal_paste }}</span></li>
+            </ul>
+            <button onclick="document.getElementById('helpModal').classList.add('hidden')" class="mt-6 w-full py-2 bg-gray-700 hover:bg-gray-600 font-bold rounded-lg transition">{{ web_btn_got_it }}</button>
+        </div>
+    </div>
+    
+    <script>
+        window.I18N = {
+            disconnected: {{ web_terminal_status_disconnected | tojson }},
+            connecting: {{ web_terminal_status_connecting | tojson }},
+            connected: {{ web_terminal_status_connected | tojson }},
+            error: {{ web_terminal_error | tojson }},
+            banner: {{ web_terminal_banner | tojson }},
+            welcomeHint: {{ web_terminal_welcome_hint | tojson }},
+            connectingTo: {{ web_terminal_connecting_to | tojson }},
+            connectionClosed: {{ web_terminal_connection_closed | tojson }},
+            errWs: {{ web_terminal_err_ws | tojson }},
+            errWsShort: {{ web_terminal_err_ws_short | tojson }},
+            errInvalidIp: {{ web_terminal_err_invalid_ip | tojson }},
+            errInvalidUser: {{ web_terminal_err_invalid_user | tojson }},
+            passphraseRequired: {{ web_terminal_err_passphrase_required | tojson }},
+            unitH: {{ web_terminal_unit_hour | tojson }},
+            unitM: {{ web_terminal_unit_min | tojson }}
+        };
+    </script>
+    <script src="/static/js/terminal.js?v={{ asset_ver }}"></script>
+</body>
+</html>

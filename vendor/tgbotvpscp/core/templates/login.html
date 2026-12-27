@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="{{ current_lang }}">
+	<head>
+        <meta charset="UTF-8">
+        <title>{{ web_title }}</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0, viewport-fit=cover">
+        <meta name="mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="default">
+        <meta name="apple-mobile-web-app-title" content="TG Bot Panel">
+        <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)">
+        <meta name="theme-color" content="#111827" media="(prefers-color-scheme: dark)">
+        <link rel="apple-touch-icon" sizes="180x180" href="/static/favicons/apple-touch-icon.png?v={{ cache_ver }}">
+        <link rel="icon" type="image/png" sizes="32x32" href="/static/favicons/favicon-32x32.png?v={{ cache_ver }}">
+        <link rel="icon" type="image/png" sizes="16x16" href="/static/favicons/favicon-16x16.png?v={{ cache_ver }}">
+        <link rel="manifest" href="/site.webmanifest?v={{ pwa_version }}">
+        <link rel="icon" type="image/x-icon" href="/static/favicons/favicon.ico?v={{ cache_ver }}">
+        <meta name="description" content="{{ web_meta_desc }}">
+        <meta name="keywords" content="{{ web_meta_keywords }}">
+		<link rel="stylesheet" href="/static/css/main.css?v={{ asset_ver }}">
+        <script src="/static/vendor/crypto-js.min.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/theme_init.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/screenshot_mode.js?v={{ asset_ver }}"></script>
+        <script>
+        var I18N = JSON.parse({{ i18n_json | tojson }});
+        if (typeof I18N === 'string') { try { I18N = JSON.parse(I18N); } catch {} }
+        window.I18N = Object.assign({}, window.I18N || {}, I18N);
+        const I18N_ALL = {{ all_locales | default({}) | tojson }};
+        window.I18N_ALL = I18N_ALL;
+        const BOT_USERNAME = {{ bot_username | default('') | tojson }};
+        window.BOT_USERNAME = BOT_USERNAME;
+        const TG_CLIENT_ID = {{ tg_client_id | default('') | tojson }};
+        window.TG_CLIENT_ID = TG_CLIENT_ID;
+        const CURRENT_LANG = {{ current_lang | default('') | tojson }};
+        window.CURRENT_LANG = CURRENT_LANG;
+        const TELEGRAM_ONLY_MODE = {{ 'true' if telegram_only_mode else 'false' }};
+        window.TELEGRAM_ONLY_MODE = TELEGRAM_ONLY_MODE;
+        {{ web_key_js | safe }}
+        </script>
+        {% if tg_client_id %}
+        <script async src="/static/vendor/telegram-login.js?v={{ asset_ver }}" data-client-id="{{ tg_client_id }}" data-onauth="onTelegramAuth(data)" data-request-access="write"></script>
+        {% endif %}
+    <link rel="stylesheet" href="/static/css/icons.css?v={{ asset_ver }}">
+        <link rel="stylesheet" href="/static/css/login.css?v={{ asset_ver }}">
+        <link rel="stylesheet" href="/static/css/style.css?v={{ asset_ver }}">
+        <script src="/static/vendor/telegram-web-app.js?v={{ asset_ver }}"></script>
+        <script src="/static/vendor/dompurify.min.js?v={{ asset_ver }}"></script>
+    </head>
+    <body class="auth-shell bg-gray-100 text-gray-900 dark:bg-gray-900 dark:text-gray-100 font-sans selection:bg-blue-500/30 overflow-x-hidden relative">
+        <div class="ambient-bg" aria-hidden="true"></div>
+        <div class="absolute top-6 left-6 z-50 flex items-center gap-2">
+            <button data-action="toggle-perf-mode" title="{{ web_toggle_perf_mode }}" aria-label="{{ web_toggle_perf_mode }}" class="p-2.5 rounded-full bg-white/30 dark:bg-black/30 backdrop-blur-md border border-white/20 dark:border-white/10 shadow-xl text-yellow-500 hover:text-yellow-600 dark:hover:text-yellow-400 hover:scale-110 focus:ring-2 focus:ring-yellow-500 focus:outline-none transition-all">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+            </button>
+            <button data-action="toggle-a11y-mode" title="{{ web_toggle_a11y_mode }}" aria-label="{{ web_toggle_a11y_mode }}" class="p-2.5 rounded-full bg-white/30 dark:bg-black/30 backdrop-blur-md border border-white/20 dark:border-white/10 shadow-xl text-blue-500 hover:text-blue-600 dark:hover:text-blue-400 hover:scale-110 focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+            </button>
+        </div>
+        <div class="absolute top-6 right-6 z-50 flex items-center gap-3">
+            <div class="relative bg-white/30 dark:bg-black/30 backdrop-blur-md border border-white/20 dark:border-white/10 rounded-full p-1 shadow-xl flex items-center w-[140px] h-[46px] select-none transition-transform hover:scale-105">
+                <div id="lang-slider-bg"
+                     class="absolute left-1 top-1 bottom-1 w-[calc(50%-4px)] bg-white dark:bg-gray-700 rounded-full shadow-md transform transition-transform duration-300 ease-out will-change-transform">
+                </div>
+                <button onclick="setLoginLanguage('ru')"
+                        id="btn-ru"
+                        class="relative z-10 w-1/2 h-full flex items-center justify-center gap-2 rounded-full focus:outline-none transition-colors duration-200 group">
+                    <i class="icon icon-flag-ru w-5 h-4" aria-hidden="true"></i>
+                    <span class="text-xs font-bold tracking-wider uppercase font-mono mt-0.5 group-hover:opacity-100 opacity-80 transition-opacity">RU</span>
+                </button>
+                <button onclick="setLoginLanguage('en')"
+                        id="btn-en"
+                        class="relative z-10 w-1/2 h-full flex items-center justify-center gap-2 rounded-full focus:outline-none transition-colors duration-200 group">
+                    <i class="icon icon-flag-gb w-5 h-4" aria-hidden="true"></i>
+                    <span class="text-xs font-bold tracking-wider uppercase font-mono mt-0.5 group-hover:opacity-100 opacity-80 transition-opacity">EN</span>
+                </button>
+            </div>
+        </div>
+        <div class="fixed inset-0 overflow-hidden pointer-events-none">
+            <div class="absolute top-[-10%] left-[-10%] w-[500px] h-[500px] rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-3xl animate-float opacity-30 dark:opacity-20 bg-blue-300 dark:bg-blue-600/30">
+            </div>
+            <div class="absolute bottom-[-10%] right-[-10%] w-[500px] h-[500px] rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-3xl animate-float delay-2000 opacity-30 dark:opacity-20 bg-purple-300 dark:bg-purple-600/30">
+            </div>
+        </div>
+        <template id="welcome-template">
+            <div class="login-welcome" role="status">
+                <div class="welcome-avatar" data-sensitive aria-hidden="true"><span></span></div>
+                <div><span class="welcome-hello"></span>, <bdi data-sensitive></bdi>!</div>
+            </div>
+        </template>
+        <div class="login-content min-h-screen flex flex-col items-center justify-center p-4 relative z-10">
+            <div class="auth-glass-card w-full max-w-md bg-white/70 dark:bg-gray-800/60 backdrop-blur-xl border border-white/20 dark:border-white/10 rounded-3xl shadow-2xl p-8 transform transition-all hover:scale-[1.01] duration-500 animate-fade-in-up relative"
+                 id="main-card"{% if welcome %} data-welcome="{{ welcome | tojson | forceescape }}"{% endif %}>
+                <button id="back-arrow"
+                        class="absolute top-6 left-6 p-2.5 rounded-full text-gray-400 hover:text-gray-700 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition hidden z-20 group"
+                        aria-label="Back">
+                    <svg xmlns="http://www.w3.org/2000/svg"
+                         class="h-5 w-5 transform group-hover:-translate-x-1 transition-transform"
+                         fill="none"
+                         viewBox="0 0 24 24"
+                         stroke="currentColor"
+                         stroke-width="2"
+                         stroke-linecap="round"
+                         stroke-linejoin="round">
+                        <path d="M17 12H7m0 0l5-5m-5 5l5 5" />
+                    </svg>
+                </button>
+                <div class="text-center mb-8">
+                    <div id="login-brand-badge" class="w-20 h-20 {% if login_logo_icon %}bg-white/60 dark:bg-white/10 border border-white/20 dark:border-white/10{% else %}bg-gradient-to-tr from-blue-500 to-purple-600{% endif %} rounded-2xl mx-auto flex items-center justify-center shadow-lg mb-4 overflow-hidden">
+                        {% if login_logo_icon %}
+                        <img id="login-brand-favicon"
+                             src="{{ login_logo_icon }}"
+                             alt="{{ web_brand_name }}"
+                             class="w-full h-full object-contain rounded-2xl">
+                        {% endif %}
+                        <svg id="login-brand-fallback"
+                             xmlns="http://www.w3.org/2000/svg"
+                             class="h-10 w-10 text-white {% if login_logo_icon %}hidden{% endif %}"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z">
+                            </path>
+                        </svg>
+                    </div>
+                    <h1 class="text-3xl font-bold text-gray-900 dark:text-white tracking-tight"
+                        data-i18n="web_brand_name">{{ web_brand_name }}</h1>
+                    <div class="flex items-center justify-center gap-1.5 mt-2 text-sm text-gray-500 dark:text-gray-400">
+                        <svg id="gateway-icon" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+                        <span id="gateway-text" data-i18n="login_secure_gateway">Secure Gateway</span>
+                    </div>
+                </div>
+                {% if is_default_pass %}
+                <div class="mb-4 p-3 bg-yellow-500/20 border border-yellow-500/50 rounded-xl flex items-start gap-3">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-yellow-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                    </svg>
+                    <span class="text-xs text-yellow-200 font-medium" data-i18n="web_default_pass_alert">{{ web_default_pass_alert }}</span>
+                </div>
+                {% endif %}
+                <div id="forms-container">
+                    <div id="magic-form">
+                        <div id="telegram-widget-container" data-widget-src="/static/vendor/telegram-widget.js?v={{ asset_ver }}"
+                             class="{% if not tg_client_id %}hidden{% endif %} mb-6 flex flex-col items-center justify-center">
+                            <button type="button" class="tg-auth-button shadow-lg shadow-blue-500/20" data-i18n="login_via_telegram_btn">
+                                {{ login_via_telegram_btn }}
+                            </button>
+                        </div>
+                        <form id="magic-link-form"
+                              action="/api/login/request"
+                              method="POST"
+                              class="{% if tg_client_id or telegram_only_mode %}hidden{% endif %} space-y-5">
+                            <div>
+                                <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1" data-i18n="login_telegram_id_label">
+                                    {{ login_telegram_id_label }}
+                                </label>
+                                <div class="relative">
+                                    <input type="number"
+                                           name="user_id"
+                                           class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 pl-11 outline-none focus:ring-2 focus:ring-blue-500/50 transition-all font-mono text-gray-900 dark:text-white placeholder-gray-400 text-center"
+                                           placeholder="123456789"
+                                           required
+                                           inputmode="numeric">
+                                    <div class="absolute left-3 top-3.5 text-gray-400">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z">
+                                            </path>
+                                        </svg>
+                                    </div>
+                                </div>
+                            </div>
+                            <button type="submit"
+                                    class="w-full py-3.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all transform active:scale-[0.98] flex items-center justify-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path d="M20.665 3.717l-17.73 6.837c-1.21.486-1.203 1.161-.222 1.462l4.552 1.42 10.532-6.645c.498-.303.953-.14.579.192l-8.533 7.701h-.002l.002.001-.314 4.692c.46 0 .663-.211.921-.46l2.211-2.15 4.599 3.397c.848.467 1.457.227 1.668-.785l3.019-14.228c.309-1.239-.473-1.8-1.282-1.434z"></path>
+                                </svg>
+                                <span data-i18n="login_via_telegram_btn">{{ login_via_telegram_btn }}</span>
+                            </button>
+                        </form>
+                        <div id="login-or-separator" class="{% if telegram_only_mode %}hidden{% endif %} relative flex py-6 items-center">
+                            <div class="flex-grow border-t border-gray-200 dark:border-white/10"></div>
+                            <span class="flex-shrink-0 mx-4 text-gray-400 text-[10px] uppercase tracking-widest"
+                                  data-i18n="login_or">OR</span>
+                            <div class="flex-grow border-t border-gray-200 dark:border-white/10"></div>
+                        </div>
+                        <div class="space-y-3">
+                            <button type="button" id="switch-to-id-btn" onclick="toggleTelegramLoginMode('id')" class="{% if not tg_client_id or telegram_only_mode %}hidden {% endif %}w-full py-3.5 bg-white dark:bg-white/5 border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 rounded-xl font-bold transition-all text-sm flex items-center justify-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" />
+                                </svg>
+                                <span data-i18n="login_or_id_link">{{ login_or_id_link }}</span>
+                            </button>
+                            <button id="password-login-toggle-btn" onclick="toggleForms('password')"
+                                    class="{% if telegram_only_mode %}hidden {% endif %}w-full py-3.5 bg-white dark:bg-white/5 border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 rounded-xl font-bold transition-all text-sm flex items-center justify-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
+                                </svg>
+                                <span data-i18n="login_pass_btn">Password Login</span>
+                            </button>
+                        </div>
+                    </div>
+                    <div id="password-form" class="hidden">
+                        <form id="credentials-form" action="/api/login/password" method="POST" class="space-y-5">
+                            <div>
+                                <label for="login-user-id" class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1" data-i18n="login_telegram_id_label">
+                                    {{ login_telegram_id_label }}
+                                </label>
+                                <div class="relative">
+                                    <input type="text" id="login-user-id" autocomplete="username" pattern="[0-9]+" aria-describedby="credentials-error"
+                                           name="user_id"
+                                           class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 pl-11 outline-none focus:ring-2 focus:ring-blue-500/50 transition-all font-mono text-gray-900 dark:text-white placeholder-gray-400"
+                                           placeholder="123456789"
+                                           required
+                                           inputmode="numeric">
+                                    <div class="absolute left-3 top-3.5 text-gray-400">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z">
+                                            </path>
+                                        </svg>
+                                    </div>
+                                </div>
+                            </div>
+                            <div>
+                                <label for="login-password" class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1"
+                                       data-i18n="login_password_label">Password</label>
+                                <div class="relative">
+                                    <input type="password" id="login-password" autocomplete="current-password" aria-describedby="credentials-error"
+                                           name="password"
+                                           class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 pl-11 outline-none focus:ring-2 focus:ring-blue-500/50 transition-all text-gray-900 dark:text-white placeholder-gray-400"
+                                           placeholder="••••••••"
+                                           required>
+                                    <div class="absolute left-3 top-3.5 text-gray-400">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z">
+                                            </path>
+                                        </svg>
+                                    </div>
+                                </div>
+                                <div class="text-right mt-2">
+                                    <button type="button"
+                                            onclick="toggleForms('reset')"
+                                            class="text-xs font-medium text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 transition"
+                                            data-i18n="login_forgot_pass">Forgot?</button>
+                                </div>
+                            </div>
+                            <p id="credentials-error" role="alert" class="hidden text-sm font-medium"></p>
+                            <button type="submit"
+                                    class="w-full py-3.5 bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all transform active:scale-[0.98] flex items-center justify-center gap-2">
+                                <svg aria-hidden="true" class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M14 3h5a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-5M3 12h12m-5-5 5 5-5 5"/>
+                                </svg>
+                                <span data-i18n="web_login_btn">Sign in</span>
+                            </button>
+                        </form>
+                    </div>
+                    <div id="reset-form" class="hidden">
+                        <div class="text-center mb-6">
+                            <h3 class="text-lg font-bold text-gray-900 dark:text-white"
+                                data-i18n="login_reset_title">Reset Password</h3>
+                            <p class="text-xs text-gray-500 dark:text-gray-400 mt-1"
+                               data-i18n="login_reset_desc">Enter your Telegram ID to receive a reset link</p>
+                        </div>
+                        <div class="space-y-5">
+                            <div>
+                                <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1" data-i18n="login_telegram_id_label">
+                                    {{ login_telegram_id_label }}
+                                </label>
+                                <div class="relative">
+                                    <input type="number"
+                                           id="reset_user_id"
+                                           class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 pl-11 outline-none focus:ring-2 focus:ring-yellow-500/50 transition-all font-mono text-gray-900 dark:text-white placeholder-gray-400 text-center"
+                                           placeholder="123456789"
+                                           required
+                                           inputmode="numeric">
+                                    <div class="absolute left-3 top-3.5 text-gray-400">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z">
+                                            </path>
+                                        </svg>
+                                    </div>
+                                </div>
+                            </div>
+                            <button onclick="requestPasswordReset()"
+                                    id="btn-reset-send"
+                                    class="w-full py-3.5 bg-gradient-to-r from-yellow-500 to-orange-600 hover:from-yellow-400 hover:to-orange-500 text-white rounded-xl font-bold shadow-lg shadow-yellow-500/20 transition-all transform active:scale-[0.98] flex items-center justify-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                                </svg>
+                                <span data-i18n="login_btn_send_link">Send Link</span>
+                            </button>
+                        </div>
+                        <div id="reset-error-block"
+                             class="hidden mt-4 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-xl text-center">
+                            <p class="text-xs font-bold text-red-600 dark:text-red-400 mb-2"
+                               data-i18n="login_error_user_not_found">User not found.</p>
+                            <a href="#"
+                               id="admin-link-btn"
+                               target="_blank"
+                               class="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-white transition">
+                                <span data-i18n="login_btn_contact_admin">Contact Admin</span>
+                                <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                                </svg>
+                            </a>
+                        </div>
+                    </div>
+                    <div id="set-password-form" class="hidden">
+                        <div class="text-center mb-6">
+                            <h3 class="text-lg font-bold text-gray-900 dark:text-white"
+                                data-i18n="web_new_password">New Password</h3>
+                        </div>
+                        <div class="space-y-5">
+                            <div>
+                                <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1"
+                                       data-i18n="web_new_password">Password</label>
+                                <input type="password"
+                                       id="new_pass"
+                                       class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-green-500/50 transition-all text-gray-900 dark:text-white"
+                                       required>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 ml-1"
+                                       data-i18n="web_confirm_password">Confirm</label>
+                                <input type="password"
+                                       id="confirm_pass"
+                                       class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-green-500/50 transition-all text-gray-900 dark:text-white"
+                                       required>
+                            </div>
+                            <button onclick="submitNewPassword()"
+                                    id="btn-save-pass"
+                                    class="w-full py-3.5 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-white rounded-xl font-bold shadow-lg shadow-green-500/20 transition-all transform active:scale-[0.98] flex items-center justify-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                                </svg>
+                                <span data-i18n="web_save_btn">Save Password</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                {{ error_block | safe }}
+            </div>
+            <div class="mt-8 flex gap-4">
+                <a href="https://github.com/jatixs/tgbotvpscp"
+                   target="_blank"
+                   title="GitHub"
+                   class="group p-3 bg-white/70 dark:bg-gray-800/60 backdrop-blur-md rounded-full shadow-lg border border-white/20 dark:border-white/10 hover:scale-110 transition-transform">
+                    <svg class="h-6 w-6 text-gray-700 dark:text-gray-300 group-hover:text-black dark:group-hover:text-white transition-colors"
+                         viewBox="0 0 24 24"
+                         fill="currentColor">
+                        <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z" />
+                    </svg>
+                </a>
+                <button onclick="openSupportModal()"
+                        title="Support"
+                        class="group p-3 bg-white/70 dark:bg-gray-800/60 backdrop-blur-md rounded-full shadow-lg border border-white/20 dark:border-white/10 hover:scale-110 transition-transform">
+                    <svg class="h-6 w-6 text-pink-500 group-hover:text-red-600 transition-colors group-hover:animate-pulse"
+                         xmlns="http://www.w3.org/2000/svg"
+                         fill="currentColor"
+                         viewBox="0 0 24 24">
+                        <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z">
+                        </path>
+                    </svg>
+                </button>
+            </div>
+        </div>
+        <div id="cookieConsent"
+             class="fixed bottom-0 inset-x-0 z-[100] transform transition-transform duration-500 translate-y-full pointer-events-none">
+            <div class="max-w-4xl mx-auto p-4 m-4 bg-white/90 dark:bg-gray-900/90 backdrop-blur-lg border border-gray-200 dark:border-white/10 rounded-2xl shadow-2xl flex flex-col sm:flex-row items-center justify-between gap-4 pointer-events-auto">
+                <div class="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-300 leading-snug">
+                    <svg aria-hidden="true" class="w-6 h-6 shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a10 10 0 1 0 10 10 5 5 0 0 1-5-5 5 5 0 0 1-5-5Z"/>
+                        <path d="M8 9h.01M7 15h.01M12 12h.01M14 17h.01"/>
+                    </svg>
+                    <span data-i18n="login_cookie_text">Cookie preferences</span>
+                </div>
+                <button onclick="acceptCookies()"
+                        class="shrink-0 px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white text-sm font-bold rounded-xl shadow-lg shadow-blue-500/20 transition active:scale-95"
+                        data-i18n="login_cookie_btn">OK</button>
+            </div>
+        </div>
+        <div id="support-modal"
+             class="fixed inset-0 z-[150] hidden items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+             onclick="if(event.target === this) closeSupportModal()">
+            <div class="bg-white dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-sm relative flex flex-col backdrop-blur-xl p-6">
+                <div class="flex justify-between items-center mb-6">
+                    <h3 class="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <span class="text-red-500"><i class="icon icon-heart icon-sm text-red-500"></i></span> <span data-i18n="login_support_title">Support</span>
+                    </h3>
+                    <button onclick="closeSupportModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-1">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                        </svg>
+                    </button>
+                </div>
+                <p class="text-sm text-gray-600 dark:text-gray-300 mb-6 leading-relaxed"
+                   data-i18n="login_support_desc">If you like the bot, you can support the author via YooMoney.</p>
+                <a href="https://yoomoney.ru/to/410011639584793"
+                   target="_blank"
+                   class="w-full py-3.5 bg-gradient-to-r from-pink-500 to-red-600 hover:from-pink-400 hover:to-red-500 text-white rounded-xl font-bold shadow-lg shadow-red-500/20 transition-all transform active:scale-[0.98] text-center flex items-center justify-center gap-2">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z">
+                        </path>
+                    </svg>
+                    <span data-i18n="login_support_btn_pay">Go to support (YooMoney)</span>
+                </a>
+            </div>
+        </div>
+        
+        <div id="systemModal"
+             class="fixed inset-0 z-[200] hidden items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+             onclick="if(event.target === this) closeSystemModal(null)">
+            <div class="bg-white dark:bg-gray-800 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-sm transform transition-all scale-100">
+                <div class="p-6">
+                    <h3 id="sysModalTitle"
+                        class="text-lg font-bold text-gray-900 dark:text-white mb-2">Title</h3>
+                    <p id="sysModalMessage"
+                       class="text-sm text-gray-600 dark:text-gray-300 mb-4 whitespace-pre-wrap break-words">Message</p>
+                    
+                    <input type="text"
+                           id="sysModalInput"
+                           class="hidden w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900 dark:text-white mb-4">
+                    
+                    <div class="flex justify-end gap-3">
+                        <button id="sysModalCancel"
+                                class="hidden px-4 py-2 rounded-lg text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 transition"
+                                data-i18n="modal_btn_cancel">
+                            Cancel
+                        </button>
+                        <button id="sysModalOk"
+                                class="px-4 py-2 rounded-lg text-sm font-bold bg-blue-600 text-white hover:bg-blue-500 transition shadow-lg shadow-blue-500/20"
+                                data-i18n="modal_btn_ok">
+                            OK
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <script src="/static/js/browser_utils.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/common.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/login.js?v={{ asset_ver }}"></script>
+        <script>
+            document.addEventListener("DOMContentLoaded", () => {
+                const isSecure = window.location.protocol === 'https:';
+                const iconPath = document.getElementById('gateway-icon');
+                const textEl = document.getElementById('gateway-text');
+                
+                if (isSecure) {
+                    iconPath.innerHTML = '<path d="M12 2L4 5v6c0 5.25 3.4 9.75 8 11 4.6-1.25 8-5.75 8-11V5l-8-3z" /><path d="M9 12l2 2 4-4" />';
+                    iconPath.classList.add('text-green-500');
+                    textEl.setAttribute('data-i18n', 'login_secure_gateway');
+                } else {
+                    iconPath.innerHTML = '<path d="M12 2L4 5v6c0 5.25 3.4 9.75 8 11 4.6-1.25 8-5.75 8-11V5l-8-3z" /><path d="M9.5 9.5l5 5m0-5l-5 5" />';
+                    iconPath.classList.add('text-red-500');
+                    textEl.setAttribute('data-i18n', 'login_insecure_gateway');
+                }
+                
+                if(typeof I18N !== 'undefined' && typeof CURRENT_LANG !== 'undefined') {
+                    const key = textEl.getAttribute('data-i18n');
+                    if (I18N[key]) {
+                        textEl.textContent = I18N[key];
+                    }
+                }
+            });
+        </script>
+    </body>
+</html>

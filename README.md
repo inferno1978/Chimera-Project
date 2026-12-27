@@ -418,11 +418,12 @@ sudo python3 /opt/chimera/main.py --scheduled-backup
 ## 🔗 Связанные проекты
 
 - [amneziawg-installer](https://github.com/bivlked/amneziawg-installer) (bivlked) — апстрим нашего standalone-стека AmneziaWG 2.0: полный порт инсталлятора автора (13 модулей `awg_*.py`, carrier-пресеты, QR/`vpn://`, каскад RU→зарубеж); его `cascade/ru.zone` — fallback-источник РФ-подсетей для AWG-каскада (`AWGS_RU_ZONE_FALLBACK_GH`, тег снимка согласован с автором). Отдельное спасибо автору за актуальные теги снимков. Синк-волны переносим портом (bash→Python) с маркером `AWGS_UPSTREAM_SYNCED_TAG` (сейчас v6.3.9); автотрекинг новых релизов — `python3 chimera/scripts/upstream_awg_sync.py` (отчёт «что изменилось и в какие модули переносить», `--apply-ru-zone` для обновления снимка).
+- [VPS Manager Telegram Bot / tgbotvpscp](https://github.com/jatixs/tgbotvpscp) (jatixs, GPLv3) — вендорен целиком в `vendor/tgbotvpscp` (1.29.0): мониторинг и управление серверной инфраструктурой через Telegram-бота и WebUI/PWA (мульти-нода, метрики в реальном времени, веб-SSH-терминал, менеджер сервисов, бэкапы, speedtest, fail2ban, биллинг). Интеграция — модуль `chimera/modules/vpscp.py` (пункт 19 главного меню): установка/обновление/статус/удаление, systemd-юниты `tg-bot`/`tg-watchdog` 1:1 установщика апстрима, WebUI наружу через nginx front (канон B4). Код бота работает как в оригинале — в собственном venv со своими зависимостями.
 - [HYDRA-ULTIMATE](https://github.com/gr33nimax/HYDRA-ULTIMATE) — форк на базе Sing-Box как единого оркестратора трафика, с плагинной архитектурой и собственным набором транспортов.
 
 ## 📄 Лицензия
 
-MIT — см. [LICENSE](https://git.chimeraprodvpn.online/inferno1978/chimera/src/branch/main/LICENSE)
+GNU GPL v3 — см. [LICENSE](https://git.chimeraprodvpn.online/inferno1978/chimera/src/branch/main/LICENSE). Собственный код Chimera (всё вне `vendor/tgbotvpscp`) по праву единственного правообладателя дополнительно доступен под MIT (двойная лицензия); `vendor/tgbotvpscp` — GPLv3, Copyright © jatixs and contributors.
 
 ## ✍️ Автор
 

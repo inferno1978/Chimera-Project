@@ -327,10 +327,16 @@ SKIP_EXT = {
 }
 
 # Vendored сторонние деревья (публичные апстрим-проекты, не наша инфра):
-# полный аудит их не сканирует; хуки --staged/--diff на новые строки работают везде.
+# полный аудит их не сканирует; хуки --staged/--diff на новые строки
+# следуют той же политике ПО ПУТИ ФАЙЛА (секции diff из этих префиксов
+# пропускаются); добавленные строки ЛЮБОГО другого файла сканируются всегда.
 PATH_ALLOW_PREFIXES = (
     "vendor/b4/",
     "chimera/modules/_vendor/",
+    "vendor/tgbotvpscp/",  # VPS Manager TG Bot (jatixs, GPLv3, upstream 1.29.0 @ caa2d2b) —
+                           # публичный апстрим-проект: README/ARCHITECTURE/CHANGELOG несут
+                           # публичные домены/URL (jsdelivr, telegram.org, ipinfo.io и т.п.);
+                           # наша инфраструктура в vendor-дереве отсутствует.
     "vless_installer/",  # легаси-копия установщика (сверяется отдельными аудитами)
     # Публичные дата-ассеты (не секреты): fallback-снимок ru.zone — 11482
     # документированных сетей RIPE-реестра (коммит 08e6aad, awg-cascade RU-сплит);
@@ -418,13 +424,32 @@ def tracked_files() -> list:
     return [REPO_ROOT / f for f in out if f]
 
 
+def _diff_added_lines(diff: str) -> str:
+    """Добавленные строки diff с учётом ПУТИ файла: строки из файлов под
+    PATH_ALLOW_PREFIXES (публичные vendor-деревья) не попадают в выдачу —
+    политика полного аудита распространена и на хуки; все остальные
+    добавленные строки сканируются как раньше (origin STAGED/DIFF).
+    Секции отслеживаются по заголовкам '+++ b/<path>'."""
+    out = []
+    skip = False
+    for l in diff.splitlines():
+        if l.startswith("+++"):
+            path = l[3:].strip().split("\t", 1)[0]
+            if path.startswith("b/"):
+                path = path[2:]
+            skip = any(path.startswith(p) for p in PATH_ALLOW_PREFIXES)
+            continue
+        if l.startswith("+") and not skip:
+            out.append(l[1:])
+    return "\n".join(out)
+
+
 def added_lines(ref: str) -> str:
     # text=True с errors=replace: бинарные файлы (напр. *.sig) не валят аудит
     diff = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "diff", ref, "--no-color", "-U0"],
         capture_output=True).stdout.decode("utf-8", "replace")
-    return "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+")
-                     and not l.startswith("+++"))
+    return _diff_added_lines(diff)
 
 
 def staged_lines() -> str:
@@ -432,8 +457,7 @@ def staged_lines() -> str:
     diff = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "diff", "--cached", "--no-color", "-U0"],
         capture_output=True).stdout.decode("utf-8", "replace")
-    return "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+")
-                     and not l.startswith("+++"))
+    return _diff_added_lines(diff)
 
 
 def main() -> int:

@@ -203,6 +203,12 @@ SERVICE_SMARTDNS_ENGINE  = "smartdns_engine"    # DNS-движок loopback 5353
 SERVICE_SMARTDNS_DOHLOC  = "smartdns_doh_local" # DNS-движок DoH loopback 8053/tcp
 SERVICE_SMARTDNS_DOTHERM = "smartdns_dot_term"  # nginx stream DoT-терминатор loopback 8853/tcp
 SERVICE_SMARTDNS_STEALTH = "smartdns_stealth"   # nginx stealth-фронт loopback 9444/tcp (proxy_protocol)
+# VPS Manager Telegram Bot (vendor/tgbotvpscp, jatixs): master-бот (aiogram) +
+# WebUI/PWA на aiohttp. Бэкенд systemd-режима слушает 127.0.0.1 (по умолч.
+# 8180), наружу — nginx front с LE/self-signed TLS (канон B4/WPP/LibreChat);
+# агенты удалённых нод ходят на публичный HTTPS origin WEB_PUBLIC_URL.
+SERVICE_VPSCP_WEB   = "vpscp_web"     # WebUI backend бота (loopback, 8180)
+SERVICE_VPSCP_NGINX = "chimera-vpscp-nginx"  # nginx front для WebUI бота (TLS)
 
 
 def _bind_scopes_overlap(bind_a: "Optional[str]", bind_b: "Optional[str]",

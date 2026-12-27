@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **379** (гейт-манифест: **379**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **380** (гейт-манифест: **380**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -251,6 +251,25 @@
 | [`test_warp_subnet_table.py`](../tests/test_warp_subnet_table.py) | Unit-тесты «таблицы подсетей» — warpscout-дашборда Chimera | ✓ |
 | [`test_warp_telegram_probe.py`](../tests/test_warp_telegram_probe.py) | Unit-тесты интеграции идей warpscout / warpscout-tg в WARP-модуль Chimera. | ✓ |
 
+## Прочее (14)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_ai_probe.py`](../tests/test_ai_probe.py) | Unit-тесты анонимных AI/Google-проб (chimera/modules/ai_probe.py). | ✓ |
+| [`test_custom_outbounds.py`](../tests/test_custom_outbounds.py) | Unit-тесты для chimera/modules/custom_outbounds.py. | ✓ |
+| [`test_custom_outbounds_freedom.py`](../tests/test_custom_outbounds_freedom.py) | Unit-тесты freedom-ветки кастомных outbound'ов (chimera/modules/custom_outbounds.py). | ✓ |
+| [`test_entry_balancer.py`](../tests/test_entry_balancer.py) | Unit-тесты для chimera/modules/entry_balancer.py — балансир входов | ✓ |
+| [`test_exit_traffic_watcher.py`](../tests/test_exit_traffic_watcher.py) | Unit-тесты для chimera/modules/exit_traffic_watcher.py. | ✓ |
+| [`test_rkn_guard.py`](../tests/test_rkn_guard.py) | Unit-тесты для chimera/modules/rkn_guard.py — UFW-jump авторековери. | ✓ |
+| [`test_routing_rules.py`](../tests/test_routing_rules.py) | Unit-тесты для chimera/modules/routing_rules.py. | ✓ |
+| [`test_smartdns_firewall.py`](../tests/test_smartdns_firewall.py) | Unit-тесты для chimera/modules/smartdns_firewall.py — firewall-слоя | ✓ |
+| [`test_smartdns_module.py`](../tests/test_smartdns_module.py) | Unit-тесты для chimera/modules/smartdns.py — оркестратора SmartDNS-ноды. | ✓ |
+| [`test_smartdns_port_registry.py`](../tests/test_smartdns_port_registry.py) | Unit-тесты для bind_ip-расширения port_registry (режим companion SmartDNS: | ✓ |
+| [`test_smartdns_stack.py`](../tests/test_smartdns_stack.py) | Unit-тесты для chimera/modules/smartdns_stack.py — компонентного слоя | ✓ |
+| [`test_update_scheduler.py`](../tests/test_update_scheduler.py) | Unit-тесты авто-апдейтера Chimera (chimera/modules/update_scheduler.py) — | ✓ |
+| [`test_v6_adaptive.py`](../tests/test_v6_adaptive.py) | Unit-тесты v6-adaptive watcher (chimera/modules/v6_adaptive.py). | ✓ |
+| [`test_vpscp.py`](../tests/test_vpscp.py) | Тесты модуля chimera/modules/vpscp.py — интеграции VPS Manager Telegram Bot | ✓ |
+
 ## Hysteria2 (14)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -288,24 +307,6 @@
 | [`test_singbox_vless_ws_cdn_fix.py`](../tests/test_singbox_vless_ws_cdn_fix.py) | Тесты для v4.23.1 — фиксы двух багов из v4.23: | ✓ |
 | [`test_singbox_vless_ws_cdn_fix2.py`](../tests/test_singbox_vless_ws_cdn_fix2.py) | Тесты для v4.23.2 — 4 продакшн-фикса из v4.23.1: | ✓ |
 | [`test_singbox_vless_ws_cdn_fix3.py`](../tests/test_singbox_vless_ws_cdn_fix3.py) | Тесты для v4.23.3 — 2 фикса порядка операций: | ✓ |
-
-## Прочее (13)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_ai_probe.py`](../tests/test_ai_probe.py) | Unit-тесты анонимных AI/Google-проб (chimera/modules/ai_probe.py). | ✓ |
-| [`test_custom_outbounds.py`](../tests/test_custom_outbounds.py) | Unit-тесты для chimera/modules/custom_outbounds.py. | ✓ |
-| [`test_custom_outbounds_freedom.py`](../tests/test_custom_outbounds_freedom.py) | Unit-тесты freedom-ветки кастомных outbound'ов (chimera/modules/custom_outbounds.py). | ✓ |
-| [`test_entry_balancer.py`](../tests/test_entry_balancer.py) | Unit-тесты для chimera/modules/entry_balancer.py — балансир входов | ✓ |
-| [`test_exit_traffic_watcher.py`](../tests/test_exit_traffic_watcher.py) | Unit-тесты для chimera/modules/exit_traffic_watcher.py. | ✓ |
-| [`test_rkn_guard.py`](../tests/test_rkn_guard.py) | Unit-тесты для chimera/modules/rkn_guard.py — UFW-jump авторековери. | ✓ |
-| [`test_routing_rules.py`](../tests/test_routing_rules.py) | Unit-тесты для chimera/modules/routing_rules.py. | ✓ |
-| [`test_smartdns_firewall.py`](../tests/test_smartdns_firewall.py) | Unit-тесты для chimera/modules/smartdns_firewall.py — firewall-слоя | ✓ |
-| [`test_smartdns_module.py`](../tests/test_smartdns_module.py) | Unit-тесты для chimera/modules/smartdns.py — оркестратора SmartDNS-ноды. | ✓ |
-| [`test_smartdns_port_registry.py`](../tests/test_smartdns_port_registry.py) | Unit-тесты для bind_ip-расширения port_registry (режим companion SmartDNS: | ✓ |
-| [`test_smartdns_stack.py`](../tests/test_smartdns_stack.py) | Unit-тесты для chimera/modules/smartdns_stack.py — компонентного слоя | ✓ |
-| [`test_update_scheduler.py`](../tests/test_update_scheduler.py) | Unit-тесты авто-апдейтера Chimera (chimera/modules/update_scheduler.py) — | ✓ |
-| [`test_v6_adaptive.py`](../tests/test_v6_adaptive.py) | Unit-тесты v6-adaptive watcher (chimera/modules/v6_adaptive.py). | ✓ |
 
 ## Фрагментация TLS (fragment-стек) (13)
 

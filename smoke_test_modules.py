@@ -101,6 +101,10 @@ TEST_CASES = [
     # TrustTunnel
     ("trusttunnel", "do_trusttunnel_menu", "меню TrustTunnel"),
     ("trusttunnel_health", "trusttunnel_health_check", "health-check TrustTunnel"),
+    # VPS Manager TG Bot (vendor/tgbotvpscp): меню безопасно — input='q'
+    # выходит сразу; install/update/uninstall НЕ вызываем — инсталляционные
+    # (как xray_install выше: venv, pip, systemd, nginx).
+    ("vpscp", "do_vpscp_menu", "меню VPS Manager TG Bot"),
     # Инсталляционные (НЕ вызываем — слишком опасно, но проверяем callable)
     # ("install_prompts", "prompt_parameters", "параметры установки"),
     # ("xray_install", "install_xray", "установка Xray"),

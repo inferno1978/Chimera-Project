@@ -1,0 +1,27 @@
+name: Security Scan (Bandit)
+
+on:
+  push:
+    branches: [ "main", "develop", "release/*", "feature/*", "hotfix/*" ]
+  pull_request:
+    branches: [ "main", "develop", "release/*", "feature/*", "hotfix/*" ]
+  workflow_dispatch:
+
+jobs:
+  bandit:
+    name: Run Bandit Security Scanner
+    runs-on: ubuntu-latest
+    steps:
+      - name: ⬇️ Checkout code
+        uses: actions/checkout@v7
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11' # Ensure matching Python version
+
+      - name: 📦 Install Bandit
+        run: pip install bandit
+
+      - name: 🛡️ Run Bandit Scan
+        run: bandit -r . -ll # -r . scans recursively, -ll reports medium severity and higher

@@ -1,0 +1,1373 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+    <head>
+        <meta charset="UTF-8">
+        <title>{{ web_title }}</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0, viewport-fit=cover">
+        <meta name="mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="default">
+        <meta name="apple-mobile-web-app-title" content="TG Bot Panel">
+        <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)">
+        <meta name="theme-color" content="#111827" media="(prefers-color-scheme: dark)">
+        <link rel="apple-touch-icon" sizes="180x180" href="/static/favicons/apple-touch-icon.png?v={{ cache_ver }}">
+        <link rel="icon" type="image/png" sizes="32x32" href="/static/favicons/favicon-32x32.png?v={{ cache_ver }}">
+        <link rel="icon" type="image/png" sizes="16x16" href="/static/favicons/favicon-16x16.png?v={{ cache_ver }}">
+        <link rel="manifest" href="/site.webmanifest?v={{ pwa_version }}">
+        <link rel="icon" type="image/x-icon" href="/static/favicons/favicon.ico?v={{ cache_ver }}">
+        <meta name="description" content="{{ web_meta_desc }}">
+        <meta name="keywords" content="{{ web_meta_keywords }}">
+        <link rel="stylesheet" href="/static/css/main.css?v={{ asset_ver }}">
+        <script src="/static/vendor/crypto-js.min.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/theme_init.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/screenshot_mode.js?v={{ asset_ver }}"></script>
+        <script>
+        var I18N = JSON.parse({{ i18n_json | tojson }});
+        if (typeof I18N === 'string') { try { I18N = JSON.parse(I18N); } catch {} }
+        window.I18N = Object.assign({}, window.I18N || {}, I18N);
+        window.master_billing_json = JSON.parse({{ master_billing_json | default('null', true) | tojson }});
+        window.USERS_DATA = JSON.parse({{ users_data_json | tojson }});
+        window.NODES_DATA = JSON.parse({{ nodes_data_json | tojson }});
+        window.HAS_ACTIVE_NODES = {{ val_has_active_nodes }};
+        window.KEYBOARD_CONFIG = JSON.parse({{ keyboard_config_json | tojson }});
+        window.PLUGINS_LIST = JSON.parse({{ plugins_list_json | tojson }});
+        window.PLUGINS_CONFIG = JSON.parse({{ plugins_config_json | tojson }});
+        window.USER_ALERTS = JSON.parse({{ user_alerts_json | tojson }});
+        {{ user_role_js | safe }}
+        </script>
+        <script src="/static/vendor/chart.js?v={{ asset_ver }}"></script>
+        <script src="/static/vendor/chartjs-plugin-zoom.min.js?v={{ asset_ver }}"></script>
+        <script src="/static/vendor/sortable.min.js?v={{ asset_ver }}"></script>
+        {% if user_is_admin %}<link rel="stylesheet" href="/static/css/operations.css?v={{ asset_ver }}">{% endif %}
+        <link rel="stylesheet" href="/static/css/icons.css?v={{ asset_ver }}">
+        <link rel="stylesheet" href="/static/css/style.css?v={{ asset_ver }}">
+        <script src="/static/vendor/dompurify.min.js?v={{ asset_ver }}"></script>
+    </head>
+    <body class="panel-shell bg-gray-100 text-gray-900 dark:bg-gray-900 dark:text-gray-100 font-sans selection:bg-blue-500/30 pb-10 overflow-x-hidden">
+        <div class="ambient-bg" aria-hidden="true"></div>
+        {% set active_page = 'settings' %}
+        {% include '_panel_nav.html' %}
+        <main data-panel-page="settings" data-panel-i18n="{{ i18n_json | forceescape }}" data-panel-key="{{ panel_web_key }}"
+              data-panel-role="{{ panel_role }}" data-panel-role-level="{{ user_role_level }}" data-panel-owner="{{ panel_owner }}"
+              data-panel-billing="{{ master_billing_json | default('null', true) | forceescape }}"
+              data-panel-users="{{ users_data_json | forceescape }}"
+              data-panel-nodes="{{ nodes_data_json | forceescape }}"
+              data-panel-keyboard="{{ keyboard_config_json | forceescape }}"
+              data-panel-plugins="{{ plugins_list_json | forceescape }}"
+              data-panel-plugins-config="{{ plugins_config_json | forceescape }}"
+              data-panel-user-alerts="{{ user_alerts_json | forceescape }}"
+              data-panel-has-active-nodes="{{ val_has_active_nodes }}"
+              class="max-w-4xl mx-auto px-4 mt-6 sm:mt-8 relative z-10">
+            <div id="settingsBlocksContainer" class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div class="flex flex-col gap-6">
+                    <div data-setting="thresholds" class="settings-controls bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-6 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-blue-500 dark:text-blue-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                            </svg>
+                            {{ web_thresholds_title }}
+                        </h2>
+                        <div class="settings-fields space-y-6">
+                            <div>
+                                <div class="flex justify-between text-sm mb-2">
+                                    <div class="flex items-center gap-1">
+                                        <span class="text-gray-700 dark:text-gray-300 font-medium">{{ web_cpu_threshold }}</span>
+                                        <div class="relative inline-block">
+                                            <button onclick="toggleHint(event, 'hint-cpu-set')"
+                                                    type="button"
+                                                    class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-blue-500/50">
+                                                <svg xmlns="http://www.w3.org/2000/svg"
+                                                     class="h-3 w-3 text-gray-400 cursor-help"
+                                                     fill="none"
+                                                     viewBox="0 0 24 24"
+                                                     stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                </svg>
+                                            </button>
+                                            <div id="hint-cpu-set" class="hidden">{{ web_hint_cpu_threshold }}</div>
+                                        </div>
+                                    </div>
+                                    <span class="font-mono text-blue-600 dark:text-blue-400 font-bold"
+                                          id="val_cpu_display">{{ val_cpu }}%</span>
+                                </div>
+                                <input type="range"
+                                       id="conf_cpu"
+                                       min="50"
+                                       max="99"
+                                       value="{{ val_cpu }}"
+                                       class="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500">
+                            </div>
+                            <div>
+                                <div class="flex justify-between text-sm mb-2">
+                                    <div class="flex items-center gap-1">
+                                        <span class="text-gray-700 dark:text-gray-300 font-medium">{{ web_ram_threshold }}</span>
+                                        <div class="relative inline-block">
+                                            <button onclick="toggleHint(event, 'hint-ram-set')"
+                                                    type="button"
+                                                    class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-purple-500/50">
+                                                <svg xmlns="http://www.w3.org/2000/svg"
+                                                     class="h-3 w-3 text-gray-400 cursor-help"
+                                                     fill="none"
+                                                     viewBox="0 0 24 24"
+                                                     stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                </svg>
+                                            </button>
+                                            <div id="hint-ram-set" class="hidden">{{ web_hint_ram_threshold }}</div>
+                                        </div>
+                                    </div>
+                                    <span class="font-mono text-purple-600 dark:text-purple-400 font-bold"
+                                          id="val_ram_display">{{ val_ram }}%</span>
+                                </div>
+                                <input type="range"
+                                       id="conf_ram"
+                                       min="50"
+                                       max="99"
+                                       value="{{ val_ram }}"
+                                       class="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-purple-500">
+                            </div>
+                            <div>
+                                <div class="flex justify-between text-sm mb-2">
+                                    <div class="flex items-center gap-1">
+                                        <span class="text-gray-700 dark:text-gray-300 font-medium">{{ web_disk_threshold }}</span>
+                                        <div class="relative inline-block">
+                                            <button onclick="toggleHint(event, 'hint-disk-set')"
+                                                    type="button"
+                                                    class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-green-500/50">
+                                                <svg xmlns="http://www.w3.org/2000/svg"
+                                                     class="h-3 w-3 text-gray-400 cursor-help"
+                                                     fill="none"
+                                                     viewBox="0 0 24 24"
+                                                     stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                </svg>
+                                            </button>
+                                            <div id="hint-disk-set" class="hidden">{{ web_hint_disk_threshold }}</div>
+                                        </div>
+                                    </div>
+                                    <span class="font-mono text-green-600 dark:text-green-400 font-bold"
+                                          id="val_disk_display">{{ val_disk }}%</span>
+                                </div>
+                                <input type="range"
+                                       id="conf_disk"
+                                       min="50"
+                                       max="99"
+                                       value="{{ val_disk }}"
+                                       class="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-green-500">
+                            </div>
+                        </div>
+                        <div class="mt-6 pt-4 border-t border-gray-200 dark:border-white/5">
+                            <button onclick="saveSystemConfig('thresholds')"
+                                    id="saveThresholdsBtn"
+                                    disabled
+                                    class="w-full px-4 py-2.5 bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 rounded-xl font-bold transition transform cursor-not-allowed flex items-center justify-center gap-2 shadow-sm">
+                                {{ web_save_btn }}
+                            </button>
+                        </div>
+                    </div>
+                    <div data-setting="intervals" class="settings-controls bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-6 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-indigo-500 dark:text-indigo-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            </svg>
+                            {{ web_intervals_title }}
+                        </h2>
+                        <div class="settings-fields space-y-4">
+                            <div>
+                                <div class="flex items-center gap-1 mb-1.5">
+                                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ web_traffic_interval }}</label>
+                                    <div class="relative inline-block">
+                                        <button onclick="toggleHint(event, 'hint-traffic-set')"
+                                                type="button"
+                                                class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-blue-500/50">
+                                            <svg xmlns="http://www.w3.org/2000/svg"
+                                                 class="h-3 w-3 text-gray-400 cursor-help"
+                                                 fill="none"
+                                                 viewBox="0 0 24 24"
+                                                 stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                            </svg>
+                                        </button>
+                                        <div id="hint-traffic-set" class="hidden">{{ web_hint_traffic_interval }}</div>
+                                    </div>
+                                </div>
+                                <input type="number"
+                                       id="conf_traffic"
+                                       value="{{ val_traffic }}"
+                                       class="w-full bg-white dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50 text-gray-900 dark:text-white transition-all">
+                                <div class="text-red-500 text-xs mt-1 hidden" id="error_conf_traffic"></div>
+                            </div>
+                            <div>
+                                <div class="flex items-center gap-1 mb-1.5">
+                                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ web_services_interval }}</label>
+                                    <div class="relative inline-block">
+                                        <button onclick="toggleHint(event, 'hint-services-set')"
+                                                type="button"
+                                                class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-blue-500/50">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 text-gray-400 cursor-help" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                                        </button>
+                                        <div id="hint-services-set" class="hidden">{{ web_hint_services_interval }}</div>
+                                    </div>
+                                </div>
+                                <input type="number"
+                                       id="conf_services"
+                                       value="{{ val_services }}"
+                                       class="w-full bg-white dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50 text-gray-900 dark:text-white transition-all">
+                                <div class="text-red-500 text-xs mt-1 hidden" id="error_conf_services"></div>
+                            </div>
+                            <div>
+                                <div class="flex items-center gap-1 mb-1.5">
+                                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ web_ping_interval }}</label>
+                                    <div class="relative inline-block">
+                                        <button onclick="toggleHint(event, 'hint-ping-set')"
+                                                type="button"
+                                                class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-blue-500/50">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 text-gray-400 cursor-help" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                                        </button>
+                                        <div id="hint-ping-set" class="hidden">{{ web_hint_ping_interval }}</div>
+                                    </div>
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <input type="number"
+                                           id="conf_ping"
+                                           value="{{ val_ping }}"
+                                           class="w-16 flex-grow shrink-0 bg-white dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50 text-gray-900 dark:text-white transition-all">
+                                    
+                                    <div class="flex bg-gray-100 dark:bg-black/40 p-1 rounded-xl shrink-0" id="conf_ping_mode_group">
+                                        <button type="button" data-mode="http" class="px-2 py-1.5 text-xs font-medium rounded-lg transition-colors {{ 'bg-white dark:bg-gray-800 shadow text-gray-900 dark:text-white' if val_ping_mode == 'http' else 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200' }}">HTTP</button>
+                                        <button type="button" data-mode="tcp" class="px-2 py-1.5 text-xs font-medium rounded-lg transition-colors {{ 'bg-white dark:bg-gray-800 shadow text-gray-900 dark:text-white' if val_ping_mode == 'tcp' else 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200' }}">TCP</button>
+                                        <button type="button" data-mode="icmp" class="px-2 py-1.5 text-xs font-medium rounded-lg transition-colors {{ 'bg-white dark:bg-gray-800 shadow text-gray-900 dark:text-white' if val_ping_mode == 'icmp' else 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200' }}">ICMP</button>
+                                        <input type="hidden" id="conf_ping_mode" value="{{ val_ping_mode }}">
+                                    </div>
+                                    <button type="button" onclick="window.openPingTargetModal()" class="flex min-w-0 items-center gap-1 bg-white dark:bg-black/20 border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/5 rounded-xl px-2 py-2 text-sm font-medium transition-colors text-gray-700 dark:text-gray-300">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 shrink-0 text-gray-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                                        <span id="label_ping_server" class="truncate whitespace-nowrap"{% if val_ping_target == 'internal' %} title="{{ web_ping_target_internal }}"{% endif %}>{% if val_ping_target == 'cloudflare' %}Cloudflare{% elif val_ping_target == 'internal' %}{{ web_ping_target_internal_short }}{% else %}Google{% endif %}</span>
+                                    </button>
+                                    <input type="hidden" id="conf_ping_target" value="{{ val_ping_target }}">
+                                </div>
+                                <div class="text-red-500 text-xs mt-1 hidden" id="error_conf_ping"></div>
+                            </div>
+                            <div>
+                                <div class="flex items-center gap-1 mb-1.5">
+                                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ web_node_timeout }}</label>
+                                    <div class="relative inline-block">
+                                        <button onclick="toggleHint(event, 'hint-node-timeout-set')"
+                                                type="button"
+                                                class="p-0.5 -m-0.5 rounded-full focus:outline-none focus:ring-1 focus:ring-blue-500/50">
+                                            <svg xmlns="http://www.w3.org/2000/svg"
+                                                 class="h-3 w-3 text-gray-400 cursor-help"
+                                                 fill="none"
+                                                 viewBox="0 0 24 24"
+                                                 stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                            </svg>
+                                        </button>
+                                        <div id="hint-node-timeout-set" class="hidden">{{ web_hint_node_timeout }}</div>
+                                    </div>
+                                </div>
+                                <input type="number"
+                                       id="conf_timeout"
+                                       value="{{ val_timeout }}"
+                                       class="w-full bg-white dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50 text-gray-900 dark:text-white transition-all">
+                                <div class="text-red-500 text-xs mt-1 hidden" id="error_conf_timeout"></div>
+                            </div>
+                        </div>
+                        <div class="mt-6 pt-4 border-t border-gray-200 dark:border-white/5">
+                            <button onclick="saveSystemConfig('intervals')"
+                                    id="saveIntervalsBtn"
+                                    disabled
+                                    class="w-full px-4 py-2.5 bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 rounded-xl font-bold transition transform cursor-not-allowed flex items-center justify-center gap-2 shadow-sm sys-save-btn">
+                                {{ web_save_btn }}
+                            </button>
+                        </div>
+                    </div>
+                    <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block"
+                         data-setting="sessions" id="sessionsSection">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-6 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-green-500 dark:text-green-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                            </svg>
+                            {{ web_sessions_title }}
+                        </h2>
+                        <div id="sessionsList" class="space-y-4 mb-4">
+                            <div class="text-center py-4">
+                                <svg class="animate-spin h-6 w-6 text-gray-400 mx-auto"
+                                     xmlns="http://www.w3.org/2000/svg"
+                                     fill="none"
+                                     viewBox="0 0 24 24">
+                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z">
+                                    </path>
+                                </svg>
+                            </div>
+                        </div>
+                        <button onclick="openSessionsModal()"
+                                class="w-full py-2.5 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-600 dark:text-green-400 hover:bg-green-100 dark:hover:bg-green-900/40 rounded-xl font-bold transition flex items-center justify-center gap-2 mt-auto">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-5 w-5"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 10h16M4 14h16M4 18h16" />
+                            </svg>
+                            {{ web_sessions_view_all }}
+                        </button>
+                    </div>
+                    <div data-setting="logs" class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none flex flex-col md:flex-row items-center justify-between gap-4 overflow-hidden lazy-block">
+                        
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2 whitespace-nowrap min-w-0 flex-1 truncate self-start md:self-auto">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-gray-500 dark:text-gray-400 flex-shrink-0"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                            </svg>
+                            <span class="truncate">{{ web_logs_mgmt_title }}</span>
+                        </h2>
+                        
+                        <div class="flex items-center gap-2 shrink-0 w-full md:w-auto">
+                            <button onclick="handleSettingsBtnClick(this, clearLogs)"
+                                    id="clearLogsBtn" data-fixed-size="true"
+                                    class="group relative flex items-center justify-center overflow-hidden select-none
+                                           bg-red-50 dark:bg-red-900/10 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 
+                                           rounded-xl transition-all duration-300
+                                           active:scale-95 active:bg-red-100 dark:active:bg-red-900/30
+                                           /* RESPONSIVE SIZING: */
+                                           flex-1 py-2 px-1.5 sm:py-3 sm:px-2 md:flex-none md:py-2 md:px-3 
+                                           md:hover:pr-4 md:hover:bg-red-100 md:dark:hover:bg-red-900/30">
+                                <div class="flex items-center whitespace-nowrap justify-center">
+                                    <svg xmlns="http://www.w3.org/2000/svg"
+                                         class="h-4 w-4 sm:h-5 sm:w-5 flex-shrink-0 transition-transform duration-300 md:group-hover:scale-110"
+                                         fill="none"
+                                         viewBox="0 0 24 24"
+                                         stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                    </svg>
+                                    
+                                    <span class="btn-text font-bold uppercase tracking-wider
+                                                 transition-all duration-500 ease-in-out
+                                                 text-[10px] ml-1.5 sm:text-xs sm:ml-2
+                                                 md:text-[9px] md:ml-0 md:max-w-0 md:opacity-0 
+                                                 md:group-hover:max-w-[200px] md:group-hover:opacity-100 md:group-hover:ml-2">
+                                        {{ web_clear_logs_btn }}
+                                    </span>
+                                </div>
+                            </button>
+
+                            {% if reset_allowed %}
+                            <button onclick="handleSettingsBtnClick(this, resetTrafficSettings)"
+                                    id="resetTrafficBtn" data-fixed-size="true"
+                                    class="group relative flex items-center justify-center overflow-hidden select-none
+                                           bg-red-50 dark:bg-red-900/10 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 
+                                           rounded-xl transition-all duration-300
+                                           active:scale-95 active:bg-red-100 dark:active:bg-red-900/30
+                                           /* RESPONSIVE SIZING: */
+                                           flex-1 py-2 px-1.5 sm:py-3 sm:px-2 md:flex-none md:py-2 md:px-3 
+                                           md:hover:pr-4 md:hover:bg-red-100 md:dark:hover:bg-red-900/30">
+                                <div class="flex items-center whitespace-nowrap justify-center">
+                                    <svg xmlns="http://www.w3.org/2000/svg"
+                                         class="h-4 w-4 sm:h-5 sm:w-5 flex-shrink-0 transition-transform duration-300 md:group-hover:scale-110"
+                                         fill="none"
+                                         viewBox="0 0 24 24"
+                                         stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                    </svg>
+                                    
+                                    <span class="btn-text font-bold uppercase tracking-wider
+                                                 transition-all duration-500 ease-in-out
+                                                 text-[10px] ml-1.5 sm:text-xs sm:ml-2
+                                                 md:text-[9px] md:ml-0 md:max-w-0 md:opacity-0 
+                                                 md:group-hover:max-w-[200px] md:group-hover:opacity-100 md:group-hover:ml-2">
+                                        {{ web_reset_traffic_btn }}
+                                    </span>
+                                </div>
+                            </button>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                <div class="flex flex-col gap-6 h-full">
+                    <div data-setting="updates" class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-6 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-blue-500 dark:text-blue-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                            </svg>
+                            {{ web_update_section }}
+                        </h2>
+                        <div class="flex flex-col gap-4">
+                            <div id="update-status-area"
+                                 class="bg-gray-50 dark:bg-black/20 px-4 py-3 rounded-xl border border-gray-200 dark:border-white/5 flex items-center">
+                                <p class="mb-0 text-sm text-gray-500 dark:text-gray-400 leading-snug"
+                                   id="update-text-placeholder">
+                                    <span data-i18n="web_update_placeholder">{{ web_update_placeholder }}</span>
+                                </p>
+                            </div>
+                            <div id="update-progress"
+                                 class="hidden w-full bg-gray-200 rounded-full h-1.5 dark:bg-gray-700 mb-1 overflow-hidden">
+                                <div class="bg-blue-600 h-1.5 rounded-full animate-pulse"
+                                     style="width: 100%"></div>
+                            </div>
+                            <div class="flex gap-3">
+                                <button class="flex-1 px-4 py-2.5 bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-xl font-bold hover:bg-blue-100 dark:hover:bg-blue-900/40 transition flex items-center justify-center gap-2"
+                                        id="btn-check-update">
+                                    <svg xmlns="http://www.w3.org/2000/svg"
+                                         class="h-5 w-5"
+                                         fill="none"
+                                         viewBox="0 0 24 24"
+                                         stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                                    </svg>
+                                    <span data-i18n="web_update_check_btn">{{ web_update_check_btn }}</span>
+                                </button>
+                                <button class="hidden flex-1 px-4 py-2.5 bg-green-600 text-white rounded-xl font-bold hover:bg-green-500 transition shadow-lg shadow-green-500/20 flex items-center justify-center gap-2"
+                                        id="btn-do-update">
+                                    <svg xmlns="http://www.w3.org/2000/svg"
+                                         class="h-5 w-5"
+                                         fill="none"
+                                         viewBox="0 0 24 24"
+                                         stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                                    </svg>
+                                    <span data-i18n="web_update_do_btn">{{ web_update_do_btn }}</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none flex flex-col min-h-[300px] lazy-block" data-setting="notifications" id="notificationsSection">
+                        <div class="mb-6">
+                            <div class="flex min-w-0 items-start gap-2 sm:items-center">
+                                <button id="notifHeaderBackBtn" onclick="notifGoBack()" class="hidden items-center justify-center p-1 sm:p-1.5 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 rounded-lg transition-colors" title="{{ web_back }}">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
+                                </button>
+                                <h2 class="min-w-0 flex items-center gap-2 pr-2 text-lg sm:text-xl font-bold text-gray-900 dark:text-white leading-tight">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 sm:h-6 sm:w-6 text-yellow-500 dark:text-yellow-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                                    </svg>
+                                    <span class="sm:whitespace-nowrap">{{ web_notif_section }}</span>
+                                </h2>
+                            </div>
+                        </div>
+
+                        <div id="notifViewMenu" class="animate-fade-in-up flex flex-col">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                <button onclick="switchNotifView('global')" class="flex flex-col items-center justify-center bg-gray-50 dark:bg-black/20 p-6 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer group">
+                                    <span class="text-4xl mb-3 group-hover:scale-110 transition-transform"><svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 inline-block" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" /></svg></span>
+                                    <span class="text-sm font-bold text-gray-900 dark:text-white">{{ web_notif_btn_global }}</span>
+                                    <span class="text-[10px] text-gray-500 mt-1.5 text-center uppercase tracking-wider font-bold" data-i18n="web_notif_btn_global_subtitle">{{ web_notif_btn_global_subtitle }}</span>
+                                </button>
+                                <button onclick="switchNotifView('nodes')" class="flex flex-col items-center justify-center bg-gray-50 dark:bg-black/20 p-6 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer group">
+                                    <span class="text-4xl mb-3 group-hover:scale-110 transition-transform"><svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 inline-block" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" /></svg></span>
+                                    <span class="text-sm font-bold text-gray-900 dark:text-white">{{ web_notif_btn_nodes }}</span>
+                                    <span class="text-[10px] text-gray-500 mt-1.5 text-center uppercase tracking-wider font-bold" data-i18n="web_notif_btn_nodes_subtitle">{{ web_notif_btn_nodes_subtitle }}</span>
+                                </button>
+                            </div>
+
+                            <!-- Web Push Section -->
+                            <div class="mt-4 pt-4">
+                                <div class="p-4 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/5 transition-all flex flex-col justify-between">
+                                    <div class="flex items-center justify-between gap-3 mb-2.5">
+                                        <div class="flex items-center gap-2.5 min-w-0 flex-nowrap overflow-hidden">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                <path stroke-linecap="round" stroke-linejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                                            </svg>
+                                            <span class="text-sm font-bold text-gray-900 dark:text-white whitespace-nowrap shrink-0" data-i18n="web_push_title">{{ web_push_title }}</span>
+                                            <span id="pushStatusBadge" class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-300 shrink-0 whitespace-nowrap">...</span>
+                                        </div>
+                                        <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                                            <input type="checkbox" id="pushNotificationToggle" class="sr-only peer" onchange="togglePushNotifications(this)">
+                                            <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-blue-600"></div>
+                                            <div id="pushToggleSpinner" class="hidden absolute top-[4px] left-[4px] w-4 h-4 peer-checked:translate-x-[20px] transition-transform duration-200 flex items-center justify-center pointer-events-none z-10">
+                                                <svg class="animate-spin h-3.5 w-3.5 text-blue-600 dark:text-blue-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                                </svg>
+                                            </div>
+                                        </label>
+                                    </div>
+                                    <p class="text-xs text-gray-600 dark:text-gray-400 leading-relaxed mb-3" data-i18n="web_push_desc">{{ web_push_desc }}</p>
+                                    <div class="pt-3 border-t border-gray-200/60 dark:border-white/5 flex flex-col sm:flex-row gap-2 sm:gap-3.5 w-full">
+                                        <button id="revokePushBtn"
+                                                onclick="revokeAllPushSubscriptions(this)"
+                                                class="flex-1 w-full sm:w-auto min-h-[38px] py-2 px-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/40 rounded-xl text-xs font-semibold sm:font-bold transition flex items-center justify-center gap-1.5 shadow-xs cursor-pointer active:scale-[0.98] select-none text-center"
+                                                title="{{ web_push_btn_revoke }}">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                            </svg>
+                                            <span class="leading-tight break-words whitespace-normal sm:whitespace-nowrap" data-i18n="web_push_btn_revoke">{{ web_push_btn_revoke }}</span>
+                                        </button>
+                                        <button id="sendTestPushBtn"
+                                                onclick="sendTestPushNotification(this)"
+                                                class="flex-1 w-full sm:w-auto min-h-[38px] py-2 px-3 bg-gray-100 dark:bg-white/5 border border-gray-200 dark:border-white/10 text-gray-400 dark:text-gray-500 hover:bg-gray-200/60 dark:hover:bg-white/10 rounded-xl text-xs font-semibold sm:font-bold transition flex items-center justify-center gap-1.5 shadow-xs cursor-pointer active:scale-[0.98] select-none text-center"
+                                                title="{{ web_push_btn_test }}">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0 text-gray-400 dark:text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                                            </svg>
+                                            <span class="leading-tight break-words whitespace-normal sm:whitespace-nowrap" data-i18n="web_push_btn_test">{{ web_push_btn_test }}</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="notifViewGlobal" class="hidden animate-fade-in-up">
+                            <div class="flex items-center justify-between mb-4 pr-1 min-h-[28px]">
+                                <h3 class="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1" data-i18n="web_notif_global_group_agent">{{ web_notif_global_group_agent }}</h3>
+                                <div id="notifStatusAgent" class="flex items-center justify-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider opacity-0 transition-opacity duration-300 pointer-events-none"></div>
+                            </div>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-6">
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_resources').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_res }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_resources" class="sr-only peer" onchange="triggerAutoSave('agent')" {{ check_resources }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_logins').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_logins }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_logins" class="sr-only peer" onchange="triggerAutoSave('agent')" {{ check_logins }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_bans').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_bans }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_bans" class="sr-only peer" onchange="triggerAutoSave('agent')" {{ check_bans }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_master_billing').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ billing_toggle_reminder }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_master_billing" class="sr-only peer" onchange="triggerAutoSave('agent')" {{ check_master_billing }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <div class="flex items-center justify-between mb-4 pr-1 min-h-[28px]">
+                                <h3 class="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1" data-i18n="web_notif_global_group_nodes">{{ web_notif_global_group_nodes }}</h3>
+                                <div id="notifStatusNodesGlobal" class="flex items-center justify-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider opacity-0 transition-opacity duration-300 pointer-events-none"></div>
+                            </div>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_downtime').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_downtime }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_downtime" class="sr-only peer" onchange="triggerAutoSave('nodes_global')" {{ check_downtime }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_node_resources').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_res }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_node_resources" class="sr-only peer" onchange="triggerAutoSave('nodes_global')" {{ check_node_resources }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                                <div class="flex items-center justify-between bg-gray-50 dark:bg-black/20 p-3 rounded-xl hover:bg-gray-100 dark:hover:bg-black/30 transition border border-gray-200 dark:border-white/5 cursor-pointer" onclick="document.getElementById('alert_node_logins').click()">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-white">{{ notifications_alert_name_logins }}</span>
+                                    <label class="relative inline-flex items-center cursor-pointer" onclick="event.stopPropagation()">
+                                        <input type="checkbox" id="alert_node_logins" class="sr-only peer" onchange="triggerAutoSave('nodes_global')" {{ check_node_logins }}>
+                                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-green-500"></div>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="notifViewNodes" class="hidden animate-fade-in-up">
+                            <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">{{ web_notif_nodes_list_title }}</p>
+                            <div class="flex flex-col gap-2 max-h-[400px] overflow-y-auto custom-scrollbar pr-1" id="notifNodesListContainer">
+                                </div>
+                        </div>
+
+                        <div id="notifViewNodeDetail" class="hidden animate-fade-in-up">
+                            <div class="flex items-center justify-between mb-4 min-h-[32px]">
+                                <span class="inline-flex items-center gap-2 text-sm font-bold bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-200 px-3 py-1.5 rounded-xl truncate max-w-[180px] sm:max-w-none" id="notifDetailNodeName">
+                                    <span class="text-base"><svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 inline-block" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" /></svg></span>
+                                    <span class="truncate">{{ web_notif_node_label }}</span>
+                                </span>
+                                <div id="notifStatusNodeDetail" class="flex items-center justify-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider opacity-0 transition-opacity duration-300 pointer-events-none"></div>
+                            </div>
+                            <p class="text-sm text-gray-500 dark:text-gray-400 mb-4 font-medium leading-relaxed" id="notifNodeSettingsTitle"></p>
+                            
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" id="notifNodeDetailContainer">
+                                </div>
+                        </div>
+
+                    </div>
+                    <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block"
+                         data-setting="security" id="securitySection">
+                        <div class="flex justify-between items-center mb-6">
+                            <h2 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                <svg xmlns="http://www.w3.org/2000/svg"
+                                     class="h-6 w-6 text-red-500 dark:text-red-400"
+                                     fill="none"
+                                     viewBox="0 0 24 24"
+                                     stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                                </svg>
+                                {{ web_security_section }}
+                            </h2>
+                            <button id="telegramOnlyBtn" 
+                                    onclick="toggleTelegramOnlyMode()"
+                                    class="relative p-2 rounded-lg transition-all duration-200 hover:bg-gray-100 dark:hover:bg-white/10"
+                                    title="{{ web_telegram_only_tooltip }}">
+                                <span id="lockIcon" class="telegram-css-icon h-6 w-6 text-gray-400 transition-all duration-200" aria-hidden="true"></span>
+                            </button>
+                        </div>
+                        <div class="w-full relative">
+                            <div class="w-full" id="passwordChangeSection">
+                                <h3 class="text-sm font-bold text-gray-500 dark:text-gray-400 uppercase mb-4 tracking-wider">
+                                    {{ web_change_password_title }}
+                                </h3>
+                                <div class="space-y-4">
+                                    <div>
+                                        <input type="password"
+                                               id="pass_current"
+                                               placeholder="{{ web_current_password }}"
+                                               class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-red-500 text-gray-900 dark:text-white">
+                                    </div>
+                                    <div class="grid grid-cols-2 gap-2">
+                                        <input type="password"
+                                               id="pass_new"
+                                               placeholder="{{ web_new_password }}"
+                                               class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-red-500 text-gray-900 dark:text-white">
+                                        <input type="password"
+                                               id="pass_confirm"
+                                               placeholder="{{ web_confirm_password }}"
+                                               class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-red-500 text-gray-900 dark:text-white">
+                                    </div>
+                                    <button onclick="changePassword()"
+                                            id="btnChangePass"
+                                            class="w-full px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg font-bold transition shadow-lg shadow-red-500/20">
+                                        {{ web_change_btn }}
+                                    </button>
+                                </div>
+                            </div>
+                            <div id="passwordChangeOverlay" class="telegram-only-overlay hidden">
+                                <div class="telegram-only-overlay-badge">
+                                    <span class="telegram-css-icon h-5 w-5" aria-hidden="true"></span>
+                                    <span>{{ web_telegram_only_notice }}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="settings-bot-pair-wrap">
+                        <div class="settings-bot-pair{% if user_is_admin %} has-plugins{% endif %}">
+                            <div data-setting="keyboard" class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block flex flex-col justify-between min-w-0">
+                                <div>
+                                    <div class="flex justify-between items-center mb-4">
+                                        <h2 class="text-lg font-bold text-gray-900 dark:text-white flex items-center justify-between gap-2 w-full min-w-0">
+                                            <div class="flex items-center gap-2 min-w-0">
+                                                <svg xmlns="http://www.w3.org/2000/svg"
+                                                     class="h-5 w-5 text-gray-500 shrink-0"
+                                                     fill="none"
+                                                     viewBox="0 0 24 24"
+                                                     stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+                                                </svg>
+                                                <span class="truncate">{{ web_keyboard_title }}</span>
+                                            </div>
+                                            <span id="keyboardPreview" class="inline-flex items-center shrink-0"></span>
+                                        </h2>
+                                        <span id="keyboardStatus"
+                                              class="text-xs font-medium text-gray-500 dark:text-gray-400 transition-opacity opacity-0"></span>
+                                    </div>
+                                    <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">{{ web_kb_desc }}</p>
+                                </div>
+                                <div>
+                                    <button onclick="openKeyboardModal()"
+                                            class="w-full py-2.5 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 rounded-xl font-bold transition flex items-center justify-center gap-2 mb-3">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5 shrink-0"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                        </svg>
+                                        <span class="truncate">{{ web_kb_btn_config }}</span>
+                                    </button>
+                                    <div class="grid grid-cols-2 gap-3">
+                                        <button id="btnEnableAllKb"
+                                                onclick="enableAllKeyboard()"
+                                                class="px-3 py-2 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-600 dark:text-green-400 rounded-xl text-xs sm:text-sm font-bold hover:bg-green-100 dark:hover:bg-green-900/30 transition flex items-center justify-center gap-2 min-w-0">
+                                            <span class="truncate" data-i18n="web_kb_enable_all">{{ web_kb_enable_all }}</span>
+                                        </button>
+                                        <button id="btnDisableAllKb"
+                                                onclick="disableAllKeyboard()"
+                                                class="px-3 py-2 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 rounded-xl text-xs sm:text-sm font-bold hover:bg-red-100 dark:hover:bg-red-900/30 transition flex items-center justify-center gap-2 min-w-0">
+                                            <span class="truncate" data-i18n="web_kb_disable_all">{{ web_kb_disable_all }}</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                            {% if user_is_admin %}
+                            <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block flex flex-col justify-between min-w-0"
+                                 data-setting="plugins" id="pluginsSection">
+                                <div>
+                                    <div class="flex justify-between items-center mb-4">
+                                        <h2 class="text-lg font-bold text-gray-900 dark:text-white flex items-center justify-between gap-2 w-full min-w-0">
+                                            <div class="flex items-center gap-2 min-w-0">
+                                                <svg xmlns="http://www.w3.org/2000/svg"
+                                                     class="h-5 w-5 plugins-accent-icon shrink-0"
+                                                     fill="none"
+                                                     viewBox="0 0 24 24"
+                                                     stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z" />
+                                                </svg>
+                                                <span class="truncate">{{ web_plugins_title }}</span>
+                                            </div>
+                                            <span id="pluginsPreview" class="inline-flex items-center shrink-0"></span>
+                                        </h2>
+                                        <span id="pluginsStatus"
+                                              class="text-xs font-medium text-gray-500 dark:text-gray-400 transition-opacity opacity-0"></span>
+                                    </div>
+                                    <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">{{ web_plugins_desc }}</p>
+                                </div>
+                                <div>
+                                    <button onclick="openPluginsModal()"
+                                            class="plugins-config-btn w-full py-2.5 rounded-xl font-bold transition flex items-center justify-center gap-2 mb-3">
+                                        <svg xmlns="http://www.w3.org/2000/svg"
+                                             class="h-5 w-5 shrink-0"
+                                             fill="none"
+                                             viewBox="0 0 24 24"
+                                             stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z" />
+                                        </svg>
+                                        <span class="truncate">{{ web_plugins_btn_config }}</span>
+                                    </button>
+                                    <div class="grid grid-cols-2 gap-3">
+                                        <button id="btnEnableAllPlugins"
+                                                onclick="enableAllPlugins()"
+                                                class="px-3 py-2 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-600 dark:text-green-400 rounded-xl text-xs sm:text-sm font-bold hover:bg-green-100 dark:hover:bg-green-900/30 transition flex items-center justify-center gap-2 min-w-0">
+                                            <span class="truncate" data-i18n="web_plugins_enable_all">{{ web_plugins_enable_all }}</span>
+                                        </button>
+                                        <button id="btnDisableAllPlugins"
+                                                onclick="disableAllPlugins()"
+                                                class="px-3 py-2 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 rounded-xl text-xs sm:text-sm font-bold hover:bg-red-100 dark:hover:bg-red-900/30 transition flex items-center justify-center gap-2 min-w-0">
+                                            <span class="truncate" data-i18n="web_plugins_disable_all">{{ web_plugins_disable_all }}</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                <div class="md:col-span-2 space-y-6">
+                    <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block"
+                         data-setting="users" id="usersSection">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-orange-500 dark:text-orange-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
+                            </svg>
+                            {{ web_users_section }}
+                            <button onclick="openAddUserModal()"
+                                    class="ml-auto flex items-center justify-center w-8 h-8 rounded-full text-orange-600 dark:text-orange-400 bg-orange-100/50 dark:bg-orange-500/20 hover:bg-orange-100 dark:hover:bg-orange-500/30 transition">
+                                <svg xmlns="http://www.w3.org/2000/svg"
+                                     class="h-5 w-5"
+                                     fill="none"
+                                     viewBox="0 0 24 24"
+                                     stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
+                                </svg>
+                            </button>
+                        </h2>
+                        <div class="overflow-x-auto -mx-4 sm:mx-0">
+                            <div class="inline-block min-w-full align-middle">
+                                <table class="min-w-full divide-y divide-gray-200 dark:divide-white/5">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_id }}
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_name }}
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_role }}
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-right text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_action }}
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="usersTableBody"
+                                           class="divide-y divide-gray-200 dark:divide-white/5">
+                                        <tr>
+                                            <td colspan="4" class="px-4 py-3 text-center text-gray-500 text-xs">{{ web_no_users }}</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-white/60 dark:bg-white/5 backdrop-blur-md border border-white/40 dark:border-white/10 rounded-2xl p-6 shadow-lg dark:shadow-none lazy-block"
+                         data-setting="nodes" id="nodesSection">
+                        <h2 class="text-xl font-bold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                 class="h-6 w-6 text-purple-500 dark:text-purple-400"
+                                 fill="none"
+                                 viewBox="0 0 24 24"
+                                 stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+                            </svg>
+                            {{ web_node_mgmt_title }}
+                            <button onclick="openAddNodeModal()"
+                                    class="ml-auto flex items-center justify-center w-8 h-8 rounded-full text-purple-600 dark:text-purple-400 bg-purple-100/50 dark:bg-purple-500/20 hover:bg-purple-100 dark:hover:bg-purple-500/30 transition">
+                                <svg xmlns="http://www.w3.org/2000/svg"
+                                     class="h-5 w-5"
+                                     fill="none"
+                                     viewBox="0 0 24 24"
+                                     stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
+                                </svg>
+                            </button>
+                        </h2>
+                        <div class="overflow-x-auto -mx-4 sm:mx-0">
+                            <div class="inline-block min-w-full align-middle">
+                                <table class="min-w-full divide-y divide-gray-200 dark:divide-white/5">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                ID
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_name }}
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-left text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                IP
+                                            </th>
+                                            <th scope="col"
+                                                class="px-2 sm:px-4 py-2 text-right text-[10px] sm:text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                                {{ web_user_action }}
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="nodesTableBody"
+                                           class="divide-y divide-gray-200 dark:divide-white/5">
+                                        <tr>
+                                            <td colspan="4" class="px-4 py-3 text-center text-gray-500 text-xs">{{ web_no_nodes }}</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+        <div id="settingsPageModals">
+        <div id="genericHintModal"
+             class="fixed inset-0 z-[100] hidden items-center justify-center bg-black/50 dark:bg-black/80 backdrop-blur-sm p-4"
+             onclick="if(event.target === this) closeHintModal()">
+            <div class="bg-white dark:bg-gray-800 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-md relative flex flex-col backdrop-blur-xl">
+                <div class="p-4 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl">
+                    <h3 id="hintModalTitle"
+                        class="text-lg font-bold text-gray-900 dark:text-white">{{ modal_title_info }}</h3>
+                    <button onclick="closeHintModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-1">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div id="hintModalContent"
+                     class="p-4 text-sm text-gray-700 dark:text-gray-300"></div>
+            </div>
+        </div>
+        <div id="keyboardModal"
+             onclick="if(event.target === this) closeKeyboardModal()"
+             class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4">
+            <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl relative flex flex-col max-h-[85vh] backdrop-blur-xl">
+                <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+                    <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6 text-blue-500"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16m-7 6h7" />
+                        </svg>
+                        {{ web_kb_modal_title }}
+                    </h3>
+                    <button onclick="closeKeyboardModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-6 overflow-y-auto no-scrollbar space-y-6"
+                     id="keyboardModalContent"></div>
+                <div class="p-4 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+                    <button id="keyboardModalDoneBtn"
+                            onclick="closeKeyboardModal()"
+                            class="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                    </button>
+                </div>
+            </div>
+        </div>
+        {% if user_is_admin %}
+        <div id="pluginsModal"
+             onclick="if(event.target === this) closePluginsModal()"
+             class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4">
+            <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl relative flex flex-col max-h-[85vh] backdrop-blur-xl">
+                <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+                    <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6 plugins-accent-icon"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z" />
+                        </svg>
+                        {{ web_plugins_modal_title }}
+                    </h3>
+                    <button onclick="closePluginsModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-6 overflow-y-auto no-scrollbar space-y-6"
+                     id="pluginsModalContent"></div>
+                <div class="p-4 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+                    <button id="pluginsModalDoneBtn"
+                            onclick="closePluginsModal()"
+                            class="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                    </button>
+                </div>
+            </div>
+        </div>
+        {% endif %}
+        <div id="sessionsModal"
+             onclick="if(event.target === this) closeSessionsModal()"
+             class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4">
+            <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl relative flex flex-col max-h-[85vh] backdrop-blur-xl">
+                <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+                    <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6 text-green-500"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                        </svg>
+                        {{ web_sessions_modal_title }}
+                    </h3>
+                    <button onclick="closeSessionsModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-6 overflow-y-auto no-scrollbar space-y-4"
+                     id="sessionsModalContent"></div>
+                <div class="p-4 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+                    <button id="btnRevokeAllSessions"
+                            onclick="revokeAllSessions()"
+                            class="w-full py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl font-bold shadow-lg shadow-red-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-5 w-5"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                        {{ web_sessions_revoke_all }}
+                    </button>
+                </div>
+            </div>
+        </div>
+        <div id="addNodeModal"
+             class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4"
+             onclick="if(event.target === this) closeAddNodeModal()">
+            <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-lg relative flex flex-col backdrop-blur-xl">
+                <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+                    <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6 text-purple-500"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+                        </svg>
+                        {{ web_add_node_section }}
+                    </h3>
+                    <button onclick="closeAddNodeModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-6">
+                    <div class="flex flex-col gap-4">
+                        <div class="flex flex-wrap sm:flex-nowrap gap-2">
+                            <input type="text"
+                                   id="newNodeNameDash"
+                                   placeholder="{{ web_node_name_placeholder }}"
+                                   class="w-full flex-1 bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-lg px-4 py-2 text-gray-900 dark:text-white focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 placeholder-gray-400 dark:placeholder-gray-600 transition-all">
+                            <button onclick="addNodeDash()"
+                                    id="btnAddNodeDash"
+                                    disabled
+                                    class="w-full sm:w-auto px-6 py-2 bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 rounded-lg font-bold transition transform duration-100 flex-shrink-0 cursor-not-allowed">
+                                {{ web_create_btn }}
+                            </button>
+                        </div>
+                        <div id="nodeResultDash" class="hidden animate-fade-in-up">
+                            <div class="bg-gray-50 dark:bg-black/30 p-4 rounded-lg border border-gray-200 dark:border-white/10">
+                                <div class="text-xs text-gray-500 mb-1 font-medium uppercase tracking-wider">{{ web_node_token }}</div>
+                                <div onclick="copyTextToClipboard(this.innerText)"
+                                     class="font-mono text-green-600 dark:text-green-400 break-all select-all text-sm bg-white dark:bg-black/20 p-2 rounded border border-gray-100 dark:border-white/5 cursor-pointer hover:bg-green-50 dark:hover:bg-green-900/10 transition"
+                                     id="newNodeTokenDash"></div>
+                                <div class="text-xs text-gray-500 mt-4 mb-1 font-medium uppercase tracking-wider">{{ web_node_cmd }}</div>
+                                <div onclick="copyTextToClipboard(this.innerText)"
+                                     class="font-mono text-xs text-blue-600 dark:text-blue-300 break-all bg-white dark:bg-black/50 p-2 rounded select-all border border-gray-100 dark:border-white/5 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-900/10 transition"
+                                     id="newNodeCmdDash"></div>
+                                <div class="text-[10px] text-gray-400 mt-2 text-center"
+                                     data-i18n="web_click_copy">{{ web_click_copy }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="systemModal"
+             class="fixed inset-0 z-[150] hidden items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+             onclick="if(event.target === this) closeSystemModal(null)">
+            <div class="bg-white dark:bg-gray-800 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-sm transform transition-all scale-100">
+                <div class="p-6">
+                    <h3 id="sysModalTitle"
+                        class="text-lg font-bold text-gray-900 dark:text-white mb-2">Title</h3>
+                    <p id="sysModalMessage"
+                       class="text-sm text-gray-600 dark:text-gray-300 mb-4 whitespace-pre-wrap max-h-[300px] overflow-y-auto break-words">Message</p>
+                    <input type="text"
+                           id="sysModalInput"
+                           class="hidden w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900 dark:text-white mb-4">
+                    <div class="flex justify-end gap-3">
+                        <button id="sysModalCancel"
+                                class="hidden px-4 py-2 rounded-lg text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 transition">
+                            {{ modal_btn_cancel }}
+                        </button>
+                        <button id="sysModalOk"
+                                class="px-4 py-2 rounded-lg text-sm font-bold bg-blue-600 text-white hover:bg-blue-500 transition shadow-lg shadow-blue-500/20">
+                            {{ modal_btn_ok }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+		</div>
+{% if not meta_locked %}
+<div class="fixed bottom-4 right-4 sm:bottom-8 sm:right-8 z-40">
+    <button onclick="openMetaModal()"
+            class="group relative flex items-center justify-center overflow-hidden select-none
+                   /* Glass Effect */
+                   bg-white/90 dark:bg-gray-900/80 backdrop-blur-md
+                   /* Borders & Colors */
+                   border border-pink-200 dark:border-pink-500/30 text-pink-600 dark:text-pink-400
+                   /* Shape */
+                   h-12 rounded-2xl
+                   /* Mobile: fixed padding for visible text. Desktop: dynamic padding */
+                   px-4 sm:px-3 sm:hover:pr-5
+                   /* Shadows */
+                   shadow-lg shadow-pink-500/10 hover:shadow-pink-500/20
+                   /* Transitions */
+                   transition-all duration-300 ease-out
+                   /* Interactions */
+                   active:scale-95 active:bg-pink-50 dark:active:bg-pink-900/40
+                   hover:bg-pink-50/90 dark:hover:bg-pink-900/30">
+        
+        <div class="flex items-center whitespace-nowrap justify-center">
+            <svg xmlns="http://www.w3.org/2000/svg" 
+                 class="h-6 w-6 flex-shrink-0 transition-transform duration-300 group-hover:scale-110 group-active:scale-90" 
+                 fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" />
+            </svg>
+            
+            <span class="font-bold uppercase tracking-wider text-[10px] sm:text-xs whitespace-nowrap
+                         transition-all duration-500 ease-in-out
+                         max-w-[100px] opacity-100 ml-2
+                         sm:max-w-0 sm:opacity-0 sm:ml-0
+                         sm:group-hover:max-w-[200px] sm:group-hover:opacity-100 sm:group-hover:ml-3">
+                <span class="sm:hidden">{{ web_seo_btn_short }}</span>
+                <span class="hidden sm:inline">{{ web_seo_btn_long }}</span>
+            </span>
+        </div>
+    </button>
+</div>
+{% endif %}
+
+<div id="metaModal"
+     onclick="if(event.target === this) closeMetaModal()"
+     class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4">
+    <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl relative flex flex-col max-h-[85vh] backdrop-blur-xl">
+        <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+            <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-pink-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" />
+                </svg>
+                {{ web_seo_modal_title }}
+            </h3>
+            <button onclick="closeMetaModal()"
+                    class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+            </button>
+        </div>
+        <div class="p-6 overflow-y-auto custom-scrollbar space-y-6">
+            <div>
+                <div class="flex justify-between items-center mb-2">
+                    <label class="block text-sm font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                        {{ web_seo_favicon_label }}
+                    </label>
+                    <button onclick="setDefaultFavicon()" class="text-xs text-blue-500 hover:text-blue-600 dark:hover:text-blue-400 font-medium transition flex items-center gap-1">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        {{ txt_seo_default }}
+                    </button>
+                </div>
+                
+                <div class="flex gap-2">
+                    <div class="flex-1 relative">
+                        <input type="text" id="meta_favicon" 
+                               placeholder="https://... or Paste/Upload image" 
+                               value="{{ web_favicon }}"
+                               class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl pl-4 pr-10 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-pink-500 text-gray-900 dark:text-white transition-all">
+                        
+                        <button onclick="document.getElementById('favFileInput').click()" 
+                                class="absolute right-2 top-2 p-1 text-gray-400 hover:text-pink-500 transition cursor-pointer"
+                                title="Upload from device">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+                            </svg>
+                        </button>
+                        <input type="file" id="favFileInput" class="hidden" accept="image/png, image/jpeg, image/x-icon, image/svg+xml">
+                    </div>
+
+                    <div class="w-10 h-10 rounded-xl bg-gray-100 dark:bg-white/5 border border-gray-200 dark:border-white/10 flex items-center justify-center overflow-hidden shrink-0">
+                        <img id="faviconPreview" src="{{ web_favicon }}" onerror="this.style.display='none'" class="w-6 h-6 object-contain">
+                        <span id="faviconFallback" class="text-xs text-gray-400" style="display: none;">?</span>
+                    </div>
+                </div>
+                <p class="text-[10px] text-gray-400 mt-1.5 ml-1">{{ txt_seo_paste }}</p>
+            </div>
+            <div>
+                <label class="block text-sm font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2">
+                    {{ web_seo_title_label }}
+                </label>
+                <input type="text" id="meta_title" 
+                       placeholder="{{ web_title }}" 
+                       value="{{ web_custom_title|default('') }}"
+                       class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-pink-500 text-gray-900 dark:text-white transition-all">
+            </div>
+
+            <div class="grid grid-cols-1 gap-4">
+                <div>
+                    <label class="block text-sm font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2">
+                        {{ web_seo_desc_label }}
+                    </label>
+                    <textarea id="meta_desc" rows="2" 
+                              placeholder="Panel description..."
+                              class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-pink-500 text-gray-900 dark:text-white transition-all">{{ web_meta_desc }}</textarea>
+                </div>
+                <div>
+                    <label class="block text-sm font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2">
+                        {{ web_seo_keywords_label }}
+                    </label>
+                    <input type="text" id="meta_keywords" 
+                           placeholder="vps, bot..." 
+                           value="{{ web_meta_keywords }}"
+                           class="w-full bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-pink-500 text-gray-900 dark:text-white transition-all">
+                </div>
+            </div>
+
+            <div class="bg-red-50 dark:bg-red-900/10 border border-red-200 dark:border-red-800 rounded-xl p-4 flex items-start gap-3 mt-4">
+                <div class="flex items-center h-5 mt-0.5">
+                    <input id="meta_lock_forever" type="checkbox" 
+                           class="w-5 h-5 text-red-600 bg-white border-gray-300 rounded focus:ring-red-500 dark:focus:ring-red-600 dark:bg-black/40 dark:border-red-900/50 cursor-pointer">
+                </div>
+                <div>
+                    <label for="meta_lock_forever" class="font-bold text-red-700 dark:text-red-400 cursor-pointer select-none">
+                        {{ web_seo_lock_label }}
+                    </label>
+                    <p class="text-xs text-red-600/80 dark:text-red-400/70 mt-1">
+                        {{ web_seo_lock_desc }}
+                    </p>
+                </div>
+            </div>
+        </div>
+
+        <div class="p-4 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+            <button id="btnSaveMeta"
+                    onclick="saveMetaData()"
+                    class="w-full py-3 bg-pink-600 hover:bg-pink-500 text-white rounded-xl font-bold shadow-lg shadow-pink-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                {{ web_save_btn }}
+            </button>
+        </div>
+    </div>
+</div>
+
+        <div id="pingTargetModal"
+             onclick="if(event.target === this) closePingTargetModal()"
+             class="fixed inset-0 z-[150] hidden items-center justify-center bg-black/50 dark:bg-black/80 backdrop-blur-sm p-4">
+            <div class="bg-white dark:bg-gray-800 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-sm relative flex flex-col backdrop-blur-xl">
+                <div class="p-4 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl">
+                    <h3 class="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-indigo-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                        <span class="i18n-text" id="web_ping_target_title">{{ web_ping_target_title }}</span>
+                    </h3>
+                    <button onclick="closePingTargetModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-1">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-5 space-y-4 text-left">
+                    <label class="flex items-center gap-4 px-5 py-4 border border-gray-200 dark:border-white/10 rounded-2xl cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5 transition-colors">
+                        <input type="radio" name="ping_target_radio" value="google" class="w-5 h-5 flex-shrink-0 text-blue-600 border-gray-300 focus:ring-blue-500 dark:bg-black/20 dark:border-white/10">
+                        <div class="flex-1">
+                            <span class="block text-sm font-bold text-gray-900 dark:text-white">Google</span>
+                            <span class="block text-xs text-gray-500 dark:text-gray-400">8.8.8.8 / google.com</span>
+                        </div>
+                    </label>
+                    <label class="flex items-center gap-4 px-5 py-4 border border-gray-200 dark:border-white/10 rounded-2xl cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5 transition-colors">
+                        <input type="radio" name="ping_target_radio" value="cloudflare" class="w-5 h-5 flex-shrink-0 text-blue-600 border-gray-300 focus:ring-blue-500 dark:bg-black/20 dark:border-white/10">
+                        <div class="flex-1">
+                            <span class="block text-sm font-bold text-gray-900 dark:text-white">Cloudflare</span>
+                            <span class="block text-xs text-gray-500 dark:text-gray-400">1.1.1.1 / cloudflare.com</span>
+                        </div>
+                    </label>
+                    <label id="ping_target_internal_label" class="flex items-center gap-4 px-5 py-4 border border-gray-200 dark:border-white/10 rounded-2xl cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5 transition-colors">
+                        <input type="radio" name="ping_target_radio" value="internal" class="w-5 h-5 flex-shrink-0 text-blue-600 border-gray-300 focus:ring-blue-500 dark:bg-black/20 dark:border-white/10">
+                        <div class="flex-1">
+                            <span class="block text-sm font-bold text-gray-900 dark:text-white i18n-text" id="web_ping_target_internal">{{ web_ping_target_internal }}</span>
+                            <span class="block text-xs text-gray-500 dark:text-gray-400 i18n-text" id="web_ping_target_internal_desc">{{ web_ping_target_internal_desc }}</span>
+                        </div>
+                    </label>
+                </div>
+                <div class="p-5 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+                    <button onclick="window.savePingTargetModal()"
+                            class="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                        <span class="i18n-text" id="web_apply">{{ web_apply }}</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div id="nodeUpdatesModal"
+             onclick="if(event.target === this) closeNodeUpdatesModal()"
+             class="fixed inset-0 z-50 hidden items-center justify-center bg-black/30 dark:bg-black/80 backdrop-blur-sm p-4">
+            <div class="bg-white/90 dark:bg-gray-900 border border-white/20 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl relative flex flex-col max-h-[85vh] backdrop-blur-xl">
+                <div class="p-5 border-b border-gray-200 dark:border-white/5 flex justify-between items-center rounded-t-2xl z-10 bg-white/50 dark:bg-black/20">
+                    <h3 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6 text-blue-500"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        <span id="nodeUpdatesModalTitle">{{ web_nodes_modal_title }}</span>
+                    </h3>
+                    <button onclick="closeNodeUpdatesModal()"
+                            class="text-gray-400 hover:text-gray-600 dark:hover:text-white transition p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/10">
+                        <svg xmlns="http://www.w3.org/2000/svg"
+                             class="h-6 w-6"
+                             fill="none"
+                             viewBox="0 0 24 24"
+                             stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="p-6 overflow-y-auto no-scrollbar grid grid-cols-1 sm:grid-cols-2 gap-4"
+                     id="nodeUpdatesList"></div>
+                <div class="p-4 border-t border-gray-200 dark:border-white/5 bg-gray-50/50 dark:bg-black/20 rounded-b-2xl">
+                    <button id="modalBtnDoUpdate"
+                            onclick="closeNodeUpdatesModal(); document.getElementById('btn-do-update')?.click();"
+                            class="hidden w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        <span>{{ web_update_do_btn }}</span>
+                    </button>
+                    <button id="modalBtnCloseUpdates"
+                            onclick="closeNodeUpdatesModal()"
+                            class="w-full py-3 bg-gray-100 hover:bg-gray-200 dark:bg-white/10 dark:hover:bg-white/15 text-gray-700 dark:text-gray-200 rounded-xl font-bold transition-all duration-300 active:scale-[0.98] flex items-center justify-center gap-2">
+                        <span>{{ btn_close }}</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+        {% include '_vnc_modal.html' %}
+        </div>
+
+        <script src="/static/js/panel_bootstrap.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/browser_utils.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/common.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/chart_range.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/resource_charts.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/dashboard.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/nodes_monitor.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/node_vnc.js?v={{ asset_ver }}"></script>
+        <script src="/static/js/panel_navigation.js?v={{ asset_ver }}"></script>
+        {% if user_is_admin %}<script src="/static/js/operations.js?v={{ asset_ver }}"></script>{% endif %}
+        {% if user_is_admin %}<script src="/static/js/settings.js?v={{ asset_ver }}"></script>{% endif %}
+    </body>
+</html>

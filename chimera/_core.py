@@ -10752,11 +10752,16 @@ def main_menu() -> None:
             _box_row(f"     {DIM}TCP-over-WebRTC: WB Stream / Jitsi / Телемост / SaluteJazz / VK Calls / МТС Линк{NC}")
             _box_row()
             _box_sep()
+            _box_row()
+            _box_row(f"  {CYAN}19{NC} 🖥 {TITLE}VPS Manager — TG-бот + WebUI{NC}  {DIM}(NEW){NC}")
+            _box_row(f"     {DIM}Мониторинг/управление серверами через Telegram и веб-панель: ноды, метрики, SSH-терминал{NC}")
+            _box_row()
+            _box_sep()
             _box_row(f"  {DIM}[{NC}{TITLE}{BOLD}0{NC}{DIM}]{NC}  🚪 Выход")
             _box_bottom()
             _BOX_W = _BOX_W_saved
             print()
-            choice = input(f"{CYAN}Выбор (1–18 / 0):{NC} ").strip()
+            choice = input(f"{CYAN}Выбор (1–19 / 0):{NC} ").strip()
         except KeyboardInterrupt:
             print()
             print(f"{GREEN}До свидания! 👋{NC}")
@@ -10875,6 +10880,17 @@ def main_menu() -> None:
                 do_olcrtc_menu()
             except ImportError as _e:
                 warn(f"Модуль olcRTC не найден: {_e}")
+                time.sleep(2)
+
+        elif choice == "19":
+            # VPS Manager Telegram Bot (vendor/tgbotvpscp) — TG-бот + WebUI
+            # для мониторинга/управления серверами. Ленивый импорт — канон
+            # против циклов (UI живёт в модуле, монолит только диспетчеризует).
+            try:
+                from chimera.modules.vpscp import do_vpscp_menu
+                do_vpscp_menu()
+            except ImportError as _e:
+                warn(f"Модуль VPS Manager не найден: {_e}")
                 time.sleep(2)
 
         # ── Скрытое меню: CDN masking (обход белых списков через Beeline CDN) ─

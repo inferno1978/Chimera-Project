@@ -1030,6 +1030,7 @@ tests.test_telemt_syn_limiter
 tests.test_telemt_zapret2
 tests.test_test_runner
 tests.test_tests_index
+tests.test_vpscp
 tests.test_text_width
 tests.test_tfo_settings
 tests.test_tg_bot
