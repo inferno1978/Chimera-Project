@@ -3,7 +3,7 @@
 tests/test_port_knocking_atomic.py
 ───────────────────────────────────────────────────────────────────────────────
 Unit-тесты ТРАНЗАКЦИОННОСТИ установки port knocking (инцидент 02.12.2026,
-каскад RU(entry, xray:443) → NL(exit, xyloss.online:9443), причина B).
+каскад RU(entry, xray:443) → NL(exit, <exit-домен>:9443), причина B).
 
 Установка была «наполовину»: сняли `ufw allow 443/tcp`, но iptables-правила
 knocking (`-m recent`, ipset `xray_knocked`) НЕ применились → порт 443 закрыт
