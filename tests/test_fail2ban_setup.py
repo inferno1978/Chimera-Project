@@ -58,21 +58,26 @@ class _FakeResult:
 
 
 class _FakeRunner:
-    """Фейковый core._run: пишет историю, отвечает по префиксу команды."""
+    """Фейковый core._run: пишет историю, отвечает по префиксу команды.
+
+    Сигнатура повторяет НАСТОЯЩИЙ core._run (без **kw!) — передача
+    лишнего kwarg (напр. timeout, которого у ядра нет) роняет тест
+    так же, как прод (живой случай RU2 27.12.2026).
+    """
 
     def __init__(self, t_ok=True, active="active"):
         self.calls = []
         self.t_ok = t_ok
         self.active = active
 
-    def __call__(self, cmd, capture=False, check=False, quiet=False,
-                 timeout=None, **kw):
-        self.calls.append(list(cmd))
-        if cmd[:2] == ["fail2ban-client", "-t"]:
+    def __call__(self, args, check=True, quiet=False, capture=False,
+                 input_text=None, env=None, cwd=None):
+        self.calls.append(list(args))
+        if args[:2] == ["fail2ban-client", "-t"]:
             if self.t_ok:
                 return _FakeResult(0, "OK: configuration test is successful")
             return _FakeResult(1, "ERROR: test failed")
-        if cmd[:2] == ["systemctl", "is-active"]:
+        if args[:2] == ["systemctl", "is-active"]:
             return _FakeResult(0, self.active)
         return _FakeResult(0)
 

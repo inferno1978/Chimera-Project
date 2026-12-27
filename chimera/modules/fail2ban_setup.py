@@ -434,7 +434,8 @@ def install_f2b_notify(restart: bool = True) -> bool:
         return False
 
     # Валидация конфига ДО рестарта: битый action не должен ронять fail2ban
-    r = _run(["fail2ban-client", "-t"], capture=True, check=False, timeout=30)
+    # (timeout не передаём: у ядрового _run нет такого параметра)
+    r = _run(["fail2ban-client", "-t"], capture=True, check=False)
     out = ((r.stdout or "") + (r.stderr or "")).strip()
     if r.returncode != 0 or "OK" not in out:
         for p in _artifacts:
