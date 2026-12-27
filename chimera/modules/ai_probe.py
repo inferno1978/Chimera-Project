@@ -108,6 +108,10 @@ DEFAULT_CFG: dict = {
     "search_country_check": True,# слепая зона /sorry → страна из Search
     "deny_regions": ["RU"],      # страны, в которых Gemini отвергает выход
     "curl_bin": "curl",
+    # Версия IP-пути пробы (баг-репорт 26.12.2026, пр. 1): «4» — как
+    # раньше; «6» — WARP IPv6-егресс (проверка/ротация аккаунтов по v6,
+    # curl -6: Google AI на v6-пулах Cloudflare чист от RU-клейма IPv4)
+    "ip_version": "4",
 }
 
 
@@ -158,6 +162,8 @@ def _cfg_value_ok(key: str, value) -> bool:
     настроек — рассинхронить их невозможно."""
     if key in _CFG_TIMEOUT_KEYS:
         return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    if key == "ip_version":
+        return value in ("4", "6")
     if key in _CFG_NONEMPTY_STR_KEYS:
         return isinstance(value, str) and value.strip() != ""
     if key == "impersonate_dir":
@@ -253,12 +259,14 @@ def _impersonate_binary(cfg: dict) -> Optional[str]:
 
 def _curl_base_args(binary: str, cfg: dict, iface: Optional[str],
                     direct: bool, jar: str, impersonate: bool) -> list:
-    """Общие для всех шагов аргументы курла: IPv4 (путь пакета — v4, как в
-    источнике), привязка к интерфейсу, куки-jar, UA. Impersonate-бинарник
-    формирует СВОИ когерентные браузерные заголовки — наш -A/-H
-    Accept-Language ему не передаются (как в источнике: «The browser build
-    sends its own coherent headers, so it gets no -A or -H of ours»)."""
-    args = [binary, "-4", "-sS"]
+    """Общие для всех шагов аргументы курла: версия IP-пути по
+    cfg["ip_version"] («4» — как раньше; «6» — WARP IPv6-егресс,
+    баг-репорт 26.12.2026, пр. 1), привязка к интерфейсу, куки-jar, UA.
+    Impersonate-бинарник формирует СВОИ когерентные браузерные заголовки —
+    наш -A/-H Accept-Language ему не передаются (как в источнике: «The
+    browser build sends its own coherent headers, so it gets no -A or -H
+    of ours»)."""
+    args = [binary, "-6" if cfg.get("ip_version") == "6" else "-4", "-sS"]
     # direct=True — с собственного адреса хоста (отличить сгоревший туннель
     # от отказа, который следует за всем хостом); перекрывает iface.
     if iface and not direct:
@@ -382,7 +390,8 @@ def probe_gemini(iface: Optional[str] = None, direct: bool = False,
              place: Optional[str] = None, via: str = "") -> dict:
         return {"verdict": verdict, "reason": reason, "detail": detail,
                 "place": place, "elapsed": round(time.monotonic() - t0, 3),
-                "via": via, "iface": iface_str}
+                "via": via, "iface": iface_str,
+                "ip_version": str(cfg.get("ip_version", "4"))}
 
     try:
         # ── 0) Бинарник. Включённый impersonate без сборки — сломанная
@@ -526,18 +535,20 @@ def probe_google_region(iface: Optional[str] = None, direct: bool = False,
                         cfg: Optional[dict] = None) -> dict:
     """Проба фактического Google-региона (GL) для этого выхода.
 
-    Возвращает:
+    cfg["ip_version"] = "6" — проба по IPv6-пути (WARP v6-егресс, см.
+    DEFAULT_CFG). Возвращает:
         {"region": Optional[str],  # "XX" | None
          "ambiguous": bool,        # True — несколько разных GL в теле
-         "detail": str, "elapsed": float}
+         "detail": str, "elapsed": float, "ip_version": str}
     """
     t0 = time.monotonic()
     cfg = _effective_cfg(cfg)
+    ipv = "6" if cfg.get("ip_version") == "6" else "4"
     try:
         with tempfile.TemporaryDirectory(prefix="ai-region-") as tmp:
             body_path = os.path.join(tmp, "yt_body")
             head_path = os.path.join(tmp, "yt_head")
-            args = [cfg["curl_bin"], "-4", "-sS"]
+            args = [cfg["curl_bin"], f"-{ipv}", "-sS"]
             if iface and not direct:
                 args += ["--interface", str(iface)]
             args += ["-A", cfg["user_agent"],
@@ -551,7 +562,7 @@ def probe_google_region(iface: Optional[str] = None, direct: bool = False,
                 return {"region": None, "ambiguous": False,
                         "detail": f"страница YouTube не получена (curl rc={rc})"
                                   + (f": {err}" if err else ""),
-                        "elapsed": elapsed}
+                        "elapsed": elapsed, "ip_version": ipv}
             body = _read_text(body_path)
             # GL живёт в теле и прямо, и внутри экранированного JSON —
             # сначала снимаем \", потом собираем ВСЕ вхождения (источник:
@@ -560,18 +571,20 @@ def probe_google_region(iface: Optional[str] = None, direct: bool = False,
             uniq = sorted(set(gls))
             if not gls:
                 return {"region": None, "ambiguous": False,
-                        "detail": "GL отсутствует", "elapsed": elapsed}
+                        "detail": "GL отсутствует", "elapsed": elapsed,
+                        "ip_version": ipv}
             if len(uniq) == 1:
                 return {"region": uniq[0], "ambiguous": False,
                         "detail": f"GL={uniq[0]} ({len(gls)} вхождений)",
-                        "elapsed": elapsed}
+                        "elapsed": elapsed, "ip_version": ipv}
             return {"region": None, "ambiguous": True,
                     "detail": f"GL противоречивы: {', '.join(uniq)}",
-                    "elapsed": elapsed}
+                    "elapsed": elapsed, "ip_version": ipv}
     except Exception as e:  # проба региона тоже никогда не бросает
         return {"region": None, "ambiguous": False,
                 "detail": f"{type(e).__name__}: {e}",
-                "elapsed": round(time.monotonic() - t0, 3)}
+                "elapsed": round(time.monotonic() - t0, 3),
+                "ip_version": ipv}
 
 
 def classify_gemini_verdict_for_diag(result: dict) -> Optional[str]:
@@ -666,6 +679,7 @@ _CFG_EDIT_ITEMS: tuple = (
     ("search_url", "URL Google Search"),
     ("youtube_url", "URL YouTube (проба GL)"),
     ("curl_bin", "Бинарник curl"),
+    ("ip_version", "Версия IP-пути (4 или 6) — v6 = WARP IPv6-егресс"),
 )
 
 _REGION_CODE_RE = re.compile(r"^[A-Z]{2}$")
@@ -698,8 +712,9 @@ def _render_gemini_result(res: dict) -> None:
     if res.get("detail"):
         _box_row(f"  {DIM}{res['detail']}{NC}")
     via = _VIA_LABELS.get(res.get("via", ""), "—")
+    ipv = "IPv6" if res.get("ip_version") == "6" else "IPv4"
     _box_row(f"  Путь: {res.get('iface') or 'по умолчанию'} · через: {via}"
-             f" · {res.get('elapsed', 0):.1f} с")
+             f" · {ipv} · {res.get('elapsed', 0):.1f} с")
     _box_bottom()
 
 
@@ -713,7 +728,9 @@ def _render_region_result(res: dict) -> None:
     else:
         _box_row(f"  Регион: {DIM}не определён{NC}")
     _box_row(f"  {res.get('detail') or ''}")
-    _box_row(f"  {DIM}{res.get('elapsed', 0):.1f} с{NC}")
+    ipv = "IPv6" if res.get("ip_version") == "6" else "IPv4"
+    _box_row(f"  {DIM}путь пакета: {ipv} · "
+             f"{res.get('elapsed', 0):.1f} с{NC}")
     _box_bottom()
 
 
@@ -757,6 +774,9 @@ def _parse_cfg_input(key: str, raw: str):
             return int(raw)
         except ValueError:
             return None
+    if key == "ip_version":
+        v = raw.strip()
+        return v if v in ("4", "6") else None
     return raw
 
 
@@ -1015,11 +1035,14 @@ _CLI_GEMINI_EXIT = {
 
 def _cli_usage() -> str:
     return ("Использование: ai_probe.py --gemini | --region "
-            "[--iface IFACE] [--direct] [--json]\n"
+            "[--iface IFACE] [--direct] [--ipv4 | --ipv6] [--json]\n"
             "  --gemini   анонимная проба Gemini с этого выхода\n"
             "  --region   фактический Google-регион (GL) этого выхода\n"
             "  --iface    привязать curl к интерфейсу (например wg-warp)\n"
             "  --direct   прямой выход, без туннеля\n"
+            "  --ipv4     путь пакета IPv4 (по умолчанию)\n"
+            "  --ipv6     путь пакета IPv6 — WARP v6-егресс (баг-репорт\n"
+            "             26.12.2026: Google AI на v6-пулах CF чист)\n"
             "  --json     печатать весь результат-словарь одной JSON-строкой\n"
             "Коды выхода: 0 SERVING/регион · 1 REFUSED/DENIED · 3 CAPTCHA · "
             "2 INCONCLUSIVE/нет региона · 5 ERROR")
@@ -1032,6 +1055,7 @@ def _cli_main(argv: list) -> int:
     iface = None
     direct = False
     as_json = False
+    ip_version: Optional[str] = None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -1044,6 +1068,10 @@ def _cli_main(argv: list) -> int:
             direct = True
         elif a == "--json":
             as_json = True
+        elif a in ("--ipv6", "-6"):
+            ip_version = "6"
+        elif a in ("--ipv4", "-4"):
+            ip_version = "4"
         elif a in ("-h", "--help"):
             print(_cli_usage())
             return 0
@@ -1054,14 +1082,15 @@ def _cli_main(argv: list) -> int:
     if not mode:
         print(_cli_usage(), file=sys.stderr)
         return 2
+    probe_cfg = {"ip_version": ip_version} if ip_version else None
     if mode == "gemini":
-        res = probe_gemini(iface=iface, direct=direct)
+        res = probe_gemini(iface=iface, direct=direct, cfg=probe_cfg)
         if as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
             print(f"{res['verdict']}: {res['reason']}")
         return _CLI_GEMINI_EXIT.get(res.get("verdict"), 2)
-    res = probe_google_region(iface=iface, direct=direct)
+    res = probe_google_region(iface=iface, direct=direct, cfg=probe_cfg)
     if as_json:
         print(json.dumps(res, ensure_ascii=False))
     elif res.get("region"):

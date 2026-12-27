@@ -543,6 +543,50 @@ def _inject_table_off(raw_conf: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# PersistentKeepalive серверного wg-warp.conf (сек; 0 = выкл).
+# state-ключ WARP_KEEPALIVE, дефолт 25 — критично для stateful-фаерволов
+# и NAT64-эндпоинтов: без keepalive их mapping умирает между сессиями и
+# handshake виснет до первого входящего (баг-репорт 26.12.2026, пр. 3).
+WARP_KEEPALIVE_DEFAULT = 25
+_KEEPALIVE_LINE_RE = re.compile(r"^\s*PersistentKeepalive\s*=.*$", re.MULTILINE)
+
+
+def persistent_keepalive() -> int:
+    """Эффективный интервал PersistentKeepalive серверного wg-warp.conf:
+    state WARP_KEEPALIVE, кламп 0..65535 (0 = выкл), мусор → дефолт.
+    НИКОГДА не бросает (канон модуля: сбой state/ядра — не причина
+    ломать установку/ротацию, берём дефолт)."""
+    try:
+        n = int(_state_get("WARP_KEEPALIVE", WARP_KEEPALIVE_DEFAULT))
+    except Exception:  # noqa: BLE001 — битый state/недоступное ядро
+        return WARP_KEEPALIVE_DEFAULT
+    return max(0, min(65535, n))
+
+
+def _ensure_persistent_keepalive(conf_text: str,
+                                  interval: Optional[int] = None) -> str:
+    """Идемпотентная вставка PersistentKeepalive в [Peer] серверного
+    wg-конфига: interval>0 → строка с этим значением (существующая
+    заменяется), 0 → строка вычищается. wg-конфиг Chimera кончается
+    секцией [Peer] — дописываем в конец файла, он попадает в [Peer].
+
+    Вызывается из install_warp и warp_pool._build_conf_from_account
+    (ротация пересобирает конфиг с нуля — без этого keepalive терялся бы
+    на каждом аккаунте)."""
+    if interval is None:
+        interval = persistent_keepalive()
+    interval = max(0, min(65535, int(interval)))
+    if _KEEPALIVE_LINE_RE.search(conf_text):
+        conf_text = _KEEPALIVE_LINE_RE.sub(
+            f"PersistentKeepalive = {interval}" if interval else "",
+            conf_text)
+    elif interval:
+        conf_text = conf_text.rstrip("\n") + \
+            f"\nPersistentKeepalive = {interval}\n"
+    # вычищаем возможные пустые хвосты после удаления строки
+    return conf_text.replace("\n\n\n", "\n\n")
+
+
 # =============================================================================
 #  ЗАХВАТ РЕАЛЬНОГО (НЕ-WARP) ДЕФОЛТНОГО МАРШРУТА — защита SSH/Endpoint
 # =============================================================================
@@ -1262,6 +1306,25 @@ def install_warp() -> bool:
     регистрации (профилактика 429 при переустановках)."""
     if WG_CONFIG.exists():
         info("Конфигурация WireGuard (wg-warp) уже существует — установка пропущена.")
+        # keepalive мог отсутствовать в конфигах до предложения 3
+        # (баг-репорт 26.12.2026): докидываем идемпотентно, без рестарта —
+        # PersistentKeepalive переносится живым `wg syncconf` (это peer-
+        # настройка wg, Address/маршруты не трогаются)
+        try:
+            if persistent_keepalive() > 0:
+                text = WG_CONFIG.read_text()
+                patched = _ensure_persistent_keepalive(text)
+                if patched != text:
+                    WG_CONFIG.write_text(patched)
+                    WG_CONFIG.chmod(0o600)
+                    _run(["bash", "-c",
+                          f"wg syncconf {WG_INTERFACE} "
+                          f"<(wg-quick strip '{WG_CONFIG}')"],
+                         capture=True, quiet=True, check=False)
+                    info(f"PersistentKeepalive = {persistent_keepalive()} "
+                         "добавлен в существующий конфиг (без рестарта).")
+        except OSError:
+            pass
         _state_set("WARP_INSTALLED", True)
         return True
 
@@ -1342,7 +1405,10 @@ def install_warp() -> bool:
                 warn(f"Не удалось сохранить аккаунт wgcf в {WGCF_ACCOUNT_FILE}: {e}")
 
         WG_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        WG_CONFIG.write_text(_inject_table_off(tmp_profile.read_text()))
+        # PersistentKeepalive: без него stateful-фаерволы и NAT64-эндпоинты
+        # рвут mapping между сессиями (баг-репорт 26.12.2026, пр. 3)
+        WG_CONFIG.write_text(_ensure_persistent_keepalive(
+            _inject_table_off(tmp_profile.read_text())))
         WG_CONFIG.chmod(0o600)
 
         # Свежий конфиг — ВСЕГДА vanilla (установка не поднимает AWG-юнит —
@@ -3763,6 +3829,17 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
         + (f", нода {hist_metrics['colo']}" if hist_metrics.get("colo") else "")
         + f" — {hist_metrics['reason']}")
     success(f"Endpoint WARP изменён на {new_endpoint}.")
+
+    # КОНТЕКСТ ПУЛА СМЕНИЛСЯ (баг-репорт 26.12.2026, пр. 4): прошлый
+    # last_health пула и backoff ротаций описывали СТАРУЮ ноду выхода —
+    # сбрасываем, чтобы cron-проверка не ориентировалась на протухший
+    # отчёт, а честная ротация на новом endpoint не ждала чужой паузы.
+    try:
+        from chimera.modules import warp_pool
+        warp_pool.notify_endpoint_changed(new_endpoint)
+    except Exception as e:  # noqa: BLE001 — смена endpoint важнее сброса
+        info(f"warp_pool: сброс контекста при смене endpoint пропущен: "
+             f"{type(e).__name__}: {e}")
     return True
 
 
@@ -3817,17 +3894,9 @@ def _detect_ssh_client_ip() -> str:
     return env.split()[0] if env else ""
 
 
-def _prompt_selective_lists() -> tuple[list[str], list[str]]:
-    old_ips = _state_get("WARP_CUSTOM_IPS", [])
-    old_domains = _state_get("WARP_CUSTOM_DOMAINS", [])
-
-    if old_ips or old_domains:
-        _box_row(f"  Сохранённые списки: {len(old_ips)} IP, {len(old_domains)} доменов.")
-        use_saved = input(f"  {BLUE}Использовать текущие списки из state.json? [Y/n]:{NC} ").strip().lower()
-        if use_saved != "n":
-            success(f"Используются сохранённые списки ({len(old_ips)} IP, {len(old_domains)} доменов).")
-            return old_ips, old_domains
-
+def _prompt_raw_lists(action_hint: str) -> tuple[list[str], list[str]]:
+    """Ввод НОВЫХ списков IP/доменов (через запятую; пусто — пропустить)."""
+    _box_row(f"{BLUE}{action_hint}{NC}")
     _box_row(f"{BLUE}IP/CIDR для туннелирования через WARP:{NC}")
     _box_row("  Через запятую. Например: 1.2.3.4/32, 5.6.7.0/24")
     raw_ips = input("  IP/CIDR: ").strip()
@@ -3837,8 +3906,73 @@ def _prompt_selective_lists() -> tuple[list[str], list[str]]:
     _box_row("  Через запятую. Например: instagram.com, t.me")
     raw_domains = input("  Домены: ").strip()
     custom_domains = [x.strip() for x in raw_domains.split(",") if x.strip()] if raw_domains else []
-
     return custom_ips, custom_domains
+
+
+def _prompt_selective_lists() -> tuple[list[str], list[str]]:
+    """Ввод списков SELECTIVE с защитой пользовательских данных.
+
+    Баг-репорт 26.12.2026, предложение 4: прежний код на «нет» молча
+    затирал введённые вручную списки. Теперь — «Добавить / Удалить /
+    Заменить» (замена — с явным предупреждением), Enter — оставить
+    текущие без изменений."""
+    old_ips = list(_state_get("WARP_CUSTOM_IPS", []) or [])
+    old_domains = list(_state_get("WARP_CUSTOM_DOMAINS", []) or [])
+
+    if not (old_ips or old_domains):
+        return _prompt_raw_lists("Списки не заданы — ввод:")
+
+    preview = ", ".join(old_domains[:6]) + ("…" if len(old_domains) > 6 else "")
+    _box_row(f"  Сохранённые списки: {len(old_ips)} IP, "
+             f"{len(old_domains)} доменов"
+             + (f" ({preview})" if preview else "") + ".")
+    _box_row(f"  {GREEN}1{NC}  Добавить к текущим спискам")
+    _box_row(f"  {GREEN}2{NC}  Удалить из текущих списков")
+    _box_row(f"  {GREEN}3{NC}  {RED}Заменить{NC} — текущие списки будут перезаписаны")
+    _box_row(f"  {DIM}Enter — оставить текущие без изменений{NC}")
+    try:
+        choice = input(f"{CYAN}Выбор:{NC} ").strip()
+    except KeyboardInterrupt:
+        print()
+        return old_ips, old_domains
+
+    if choice in ("", "0", "q", "Q"):
+        success(f"Списки не изменились ({len(old_ips)} IP, "
+                f"{len(old_domains)} доменов).")
+        return old_ips, old_domains
+
+    if choice == "3":
+        warn("Текущие списки будут ПЕРЕЗАПИСАНЫ новыми.")
+        if input(f"{YELLOW}Продолжить? [y/N]:{NC} ").strip().lower() != "y":
+            info("Замена отменена — списки не тронуты.")
+            return old_ips, old_domains
+        return _prompt_raw_lists("Новые списки (замена):")
+
+    if choice not in ("1", "2"):
+        warn("Неверный выбор — списки не тронуты.")
+        return old_ips, old_domains
+
+    try:
+        ips, domains = _prompt_raw_lists(
+            "Добавление к текущим:" if choice == "1" else "Удаление из текущих:")
+    except KeyboardInterrupt:
+        print()
+        return old_ips, old_domains
+
+    if choice == "1":
+        # слияние с дедупом: порядок — сохранённые сначала, новые в конце
+        merged_ips = list(old_ips) + [x for x in ips if x not in old_ips]
+        merged_domains = list(old_domains) + \
+            [d for d in domains if d not in old_domains]
+        success(f"Добавлено: IP {len(merged_ips) - len(old_ips)}, "
+                f"доменов {len(merged_domains) - len(old_domains)}.")
+        return merged_ips, merged_domains
+
+    removed_ips = [x for x in old_ips if x not in ips]
+    removed_domains = [d for d in old_domains if d not in domains]
+    success(f"Удалено: IP {len(old_ips) - len(removed_ips)}, "
+            f"доменов {len(old_domains) - len(removed_domains)}.")
+    return removed_ips, removed_domains
 
 
 def _check_ssh_protection() -> None:
@@ -5398,6 +5532,9 @@ def _menu_endpoint_manager() -> None:
                  f"  (5 веток вместо варнинга)")
         _box_row(f"  {GREEN}12{NC}  Отчёт и настройки движка (глубокий скан,"
                  f"  лучший из отчёта)")
+        _box_row(f"  {GREEN}13{NC}  PersistentKeepalive (сек)"
+                 f"  {YELLOW}[{persistent_keepalive() or 'выкл'}]"
+                 f"{NC} — stateful-фаерволы/NAT64")
         _box_row()
         _box_row(f"  {RED}0{NC}  ← Назад")
         _box_bottom()
@@ -5410,6 +5547,38 @@ def _menu_endpoint_manager() -> None:
 
         if ch in ("0", "q", "Q", ""):
             return
+
+        elif ch == "13":
+            try:
+                raw = input(f"  PersistentKeepalive, сек (0 = выключить,"
+                            f" Enter = {persistent_keepalive()}): ").strip()
+                new_val = int(raw) if raw else persistent_keepalive()
+            except (ValueError, KeyboardInterrupt):
+                continue
+            if not (0 <= new_val <= 65535):
+                warn("Ожидается целое 0..65535 (0 = выкл).")
+                time.sleep(0.5)
+                continue
+            _state_set("WARP_KEEPALIVE", new_val)
+            _warp_state_save_autonomously()
+            if WG_CONFIG.exists():
+                try:
+                    WG_CONFIG.write_text(_ensure_persistent_keepalive(
+                        WG_CONFIG.read_text(), new_val))
+                    WG_CONFIG.chmod(0o600)
+                    # живая смена peer-настройки без рестарта туннеля
+                    _run(["bash", "-c",
+                          f"wg syncconf {WG_INTERFACE} "
+                          f"<(wg-quick strip '{WG_CONFIG}')"],
+                         capture=True, quiet=True, check=False)
+                except OSError as e:
+                    warn(f"Конфиг не переписан: {e}")
+            if new_val:
+                success(f"PersistentKeepalive = {new_val} с — применён "
+                        "без рестарта (wg syncconf).")
+            else:
+                success("PersistentKeepalive выключен.")
+            input(f"{BLUE}Нажмите Enter...{NC}")
 
         elif ch == "1":
             candidates = cache.get("endpoints", []) if cache.get("valid") else []

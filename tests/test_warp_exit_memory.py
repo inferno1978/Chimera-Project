@@ -400,6 +400,39 @@ class TestRotations(_Env):
         self.clock.advance(20.001)                # пауза истекла
         self.assertEqual(wem.rotation_allowed(SUBJ), (True, ""))
 
+    def test_reset_backoff_full_wipe(self):
+        """Ручная смена Endpoint WARP (баг-репорт 26.12.2026, пр. 4):
+        пауза/окно назначались СТАРОЙ ноде выхода — reset_backoff вычищает
+        ВСЮ запись (в отличие от health_ok, щадящего окно и next_at):
+        честная ротация на новом endpoint не ждёт чужого backoff."""
+        for _ in range(2):
+            wem.record_rotation(SUBJ)
+            self.clock.advance(10)
+        allowed, _reason = wem.rotation_allowed(SUBJ)
+        self.assertFalse(allowed)                 # backoff активен
+        self.assertEqual(wem.rotations_last_hour(SUBJ), 2)
+        self.assertTrue(wem.reset_backoff(SUBJ))
+        self.assertEqual(wem.rotation_allowed(SUBJ), (True, ""))
+        self.assertEqual(wem.rotations_last_hour(SUBJ), 0)
+        self.assertNotIn(SUBJ, self.store_json()["rotations"])
+        # повторный сброс — нечего сбрасывать, False
+        self.assertFalse(wem.reset_backoff(SUBJ))
+        # пустой subject — False без записи
+        self.assertFalse(wem.reset_backoff(""))
+
+    def test_reset_backoff_distinct_from_health_ok(self):
+        """health_ok щадит окно и паузу (ротация «заслужена»), reset_backoff
+        вычищает всё — смена endpoint обнуляет контекст целиком."""
+        for _ in range(2):
+            wem.record_rotation(SUBJ)
+            self.clock.advance(10)
+        wem.health_ok(SUBJ)
+        self.assertFalse(wem.rotation_allowed(SUBJ)[0])   # пауза жива
+        self.assertEqual(wem.rotations_last_hour(SUBJ), 2)
+        wem.reset_backoff(SUBJ)
+        self.assertTrue(wem.rotation_allowed(SUBJ)[0])
+        self.assertEqual(wem.rotations_last_hour(SUBJ), 0)
+
     def test_backoff_exponent_default_series(self):
         # дефолты: base=20, cap=900 → паузы 20, 40, 80, 160 по ступеням серии
         wem.record_rotation(SUBJ)                  # t=T0, streak 1

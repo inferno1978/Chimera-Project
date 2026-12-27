@@ -1019,7 +1019,11 @@ def generate_xray_config() -> None:
             },
             "sniffing": {
                 "enabled":      True,
-                "destOverride": ["http", "tls"],
+                # quic (баг-репорт 26.12.2026, пр. 2): Google AI/YouTube
+                # в браузере ходят в основном по udp:443 (QUIC) — без
+                # "quic" в destOverride эти потоки пролетают мимо
+                # доменных routing-правил напрямую в direct
+                "destOverride": ["http", "tls", "quic"],
                 # AWG использует маршрутизацию ядра — sniffing доменов не нужен (metadataOnly=True).
                 # Базовый VLESS/REALITY: metadataOnly=False обязателен — xray должен читать SNI/Host
                 # чтобы freedom мог резолвить домены и применять UseIPv6v4 domainStrategy.
@@ -1411,7 +1415,9 @@ def generate_xray_config_xhttp() -> None:
             },
             "sniffing": {
                 "enabled":      True,
-                "destOverride": ["http", "tls"],
+                # quic: udp:443-потоки обязаны матчиться доменными
+                # правилами (баг-репорт 26.12.2026, пр. 2)
+                "destOverride": ["http", "tls", "quic"],
                 "metadataOnly": False,
                 "routeOnly":    False,
             },
@@ -1763,7 +1769,9 @@ def generate_xray_config_xhttp_reality() -> None:
             },
             "sniffing": {
                 "enabled":      True,
-                "destOverride": ["http", "tls"],
+                # quic: udp:443-потоки обязаны матчиться доменными
+                # правилами (баг-репорт 26.12.2026, пр. 2)
+                "destOverride": ["http", "tls", "quic"],
                 "metadataOnly": True if AWG_EXIT_ENABLED else False,
                 "routeOnly":    False,
             },
@@ -2742,7 +2750,11 @@ def _ensure_sniffing_on_vless_inbounds(cfg_path: Path) -> None:
 
     Эта функция вызывается из _xray_safe_apply_config ПЕРЕД валидацией.
     Она читает config.json, проверяет все inbounds с protocol=vless,
-    и если sniffing выключен — включает его с destOverride=['http','tls'].
+    и если sniffing выключен — включает его с destOverride=['http','tls','quic']
+    («quic» обязателен с 26.12.2026: Google AI/YouTube в браузере ходят
+    в основном по udp:443 — без quic эти потоки пролетают мимо доменных
+    правил; баг-репорт 26.12.2026, предложение 2). Существующим спискам
+    destOverride «quic» докидывается тем же вызовом.
 
     Также обрабатывает tproxy-инbound'ы (protocol=vmess + tag=tproxy-*).
     """
@@ -2763,11 +2775,19 @@ def _ensure_sniffing_on_vless_inbounds(cfg_path: Path) -> None:
             if not sniffing.get("enabled", False):
                 ib["sniffing"] = {
                     "enabled": True,
-                    "destOverride": ["http", "tls"],
+                    "destOverride": ["http", "tls", "quic"],
                 }
                 changed = True
             elif "destOverride" not in sniffing:
-                sniffing["destOverride"] = ["http", "tls"]
+                sniffing["destOverride"] = ["http", "tls", "quic"]
+                ib["sniffing"] = sniffing
+                changed = True
+            elif isinstance(sniffing.get("destOverride"), list) \
+                    and "quic" not in sniffing["destOverride"]:
+                # старый конфиг без quic: докидываем, иначе udp:443-потоки
+                # (Google AI/YouTube через QUIC) не матчатся доменными
+                # правилами и уходят в direct (баг-репорт 26.12.2026, пр. 2)
+                sniffing["destOverride"] = list(sniffing["destOverride"]) + ["quic"]
                 ib["sniffing"] = sniffing
                 changed = True
 

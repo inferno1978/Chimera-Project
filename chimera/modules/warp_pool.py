@@ -180,6 +180,13 @@ TABLE_BASE     = 4600               # слот i → 4600+i  (занятость
 MARK_BASE      = 0x2600             # слот i → 0x2600+i
 RULE_PRIO_BASE = 160                # слот i → 160+i-1 (слот 2 → 161)
 TAG_PREFIX     = "warp-slot-"       # теги outbound'ов Xray
+# Тег sequential-егресса wg-warp (ip_version=6): freedom с корневым
+# sendThrough=<warp_v6> + UseIPv6 — для групп маршрутизации в sequential-
+# режиме, где Xray работает от пользователя xray без root/SO_MARK
+# (баг-репорт 26.12.2026, предложение 1)
+SEQ_XRAY_TAG   = TAG_PREFIX + "seq"
+SEQ_V6_TABLE   = 309                # таблица policy-routing source-v6
+SEQ_V6_PREF    = 135                # pref правила from <warp_v6> lookup 309
 
 # ── Xray ─────────────────────────────────────────────────────────────────────
 XRAY_CONFIG     = Path("/etc/xray/config.json")
@@ -217,6 +224,10 @@ DEFAULT_CFG: dict = {
     "xray_apply":        True,       # применять слоты в Xray (parallel)
     "services":          ["gemini"], # сервисы памяти отвергнутых выходов
     "custom_domains":    [],         # группа "custom"
+    # Версия IP-егресса пула (баг-репорт 26.12.2026, пр. 1): «4» — как
+    # раньше; «6» — проверка/ротация по WARP IPv6 + группы sequential
+    # разводятся через freedom sendThrough=<warp_v6> (UseIPv6, таблица 309)
+    "ip_version":        "4",
 }
 
 # Вердикты ai_probe, являющиеся основанием для отвержения выхода.
@@ -279,6 +290,8 @@ def _cfg_merge(defaults: dict, saved: Optional[dict]) -> dict:
                 cfg[key] = [str(x) for x in value]
     if cfg["mode"] not in MODES_ALL:
         cfg["mode"] = MODE_SEQUENTIAL
+    if cfg["ip_version"] not in ("4", "6"):
+        cfg["ip_version"] = "4"
     return cfg
 
 
@@ -591,6 +604,11 @@ def _build_conf_from_account(account_path, endpoint: Optional[str] = None,
         except OSError as e:
             return "", f"не удалось прочитать профиль: {e}"
         text = warp_mod._inject_table_off(text)
+        # PersistentKeepalive (баг-репорт 26.12.2026, пр. 3): ротация
+        # пересобирает конфиг с нуля — без этого keepalive терялся бы на
+        # каждом аккаунте (stateful-фаерволы/NAT64 рвут mapping между
+        # сессиями). Значение — state WARP_KEEPALIVE (0 = выкл).
+        text = warp_mod._ensure_persistent_keepalive(text)
         detail = "профиль сгенерирован, Table = off"
         if endpoint:
             text, replaced = _replace_endpoint(text, endpoint)
@@ -823,6 +841,24 @@ def slot_activate(account_file: str, iface: Optional[str] = None) -> dict:
     def _mut(pool: dict) -> None:
         pool["active"] = {"file": account_file, "since": time.time()}
     _pool_edit(_mut)
+
+    # seq-v6 (пр. 1 баг-репорта 26.12.2026): ротация сменила warp_v6 —
+    # sendThrough в Xray и policy-rule (таблица 309) обязаны ехать за
+    # новым адресом автоматически, иначе Xray звонит со старым source и
+    # Cloudflare дропает v6-трафик. Идемпотентно; сбой НЕ валит активацию.
+    try:
+        pool_now = pool_state()
+        if (pool_now.get("mode") == MODE_SEQUENTIAL
+                and (pool_now.get("cfg") or {}).get("ip_version") == "6"
+                and (pool_now.get("cfg") or {}).get("xray_apply", True)
+                and resolve_group_tags(pool_now)):
+            res_apply = apply_to_xray()
+            if res_apply.get("ok"):
+                info(f"warp_pool: seq-v6 переприменён после ротации "
+                     f"({res_apply.get('detail')})")
+    except Exception as e:  # noqa: BLE001 — активация важнее переприменения
+        warn(f"warp_pool: переприменение Xray после ротации не удалось: {e}")
+
     success(f"warp_pool: {out['detail']}.")
     return out
 
@@ -910,6 +946,7 @@ def rotate_active(reason: str, force: bool = False, notify: bool = True) -> dict
         vault_files = [new_file]
 
     order = _rotation_order(vault_files, active_file)
+    ipv = "6" if cfg.get("ip_version") == "6" else "4"
     tried = 0
     for cand in order:
         if tried >= len(vault_files):
@@ -920,7 +957,7 @@ def rotate_active(reason: str, force: bool = False, notify: bool = True) -> dict
         res = slot_activate(cand)
         if not res["ok"]:
             continue
-        ip = trace_exit_ip()
+        ip = trace_exit_ip(ip_version=ipv)
         if not _ip_rejected_by_any(ip, cfg["services"]):
             out["rotated"] = True
             out["detail"] = (f"ротация {active_file or '—'} → {cand}"
@@ -941,7 +978,7 @@ def rotate_active(reason: str, force: bool = False, notify: bool = True) -> dict
                 em.bump_generation(SUBJECT)
                 res = slot_activate(new_file)
                 if res["ok"]:
-                    ip = trace_exit_ip()
+                    ip = trace_exit_ip(ip_version=ipv)
                     if not _ip_rejected_by_any(ip, cfg["services"]):
                         out["rotated"] = True
                         out["detail"] = (f"ротация на новый аккаунт {new_file}"
@@ -959,13 +996,17 @@ def rotate_active(reason: str, force: bool = False, notify: bool = True) -> dict
 # =============================================================================
 #  TRACE + TG + HEALTH-CHECK (главная цепочка)
 # =============================================================================
-def trace_exit_ip(iface: Optional[str] = None) -> Optional[str]:
-    """Выходной IP туннеля: curl -4 --interface <iface> cdn-cgi/trace,
-    парсим ip= + требуем warp=on (warp≠on — туннеля нет). None — отказ."""
+def trace_exit_ip(iface: Optional[str] = None,
+                  ip_version: str = "4") -> Optional[str]:
+    """Выходной IP туннеля: curl -4|-6 --interface <iface> cdn-cgi/trace,
+    парсим ip= + требуем warp=on (warp≠on — туннеля нет). None — отказ.
+    ip_version=«6» — v6-егресс (баг-репорт 26.12.2026, пр. 1): ротация и
+    память выходов честно работают и по v6-адресам."""
     from chimera.modules import warp as warp_mod
     if iface is None:
         iface = warp_mod.WG_INTERFACE
-    r = _run(["curl", "-4", "-sS", "--noproxy", "*",
+    flag = "-6" if ip_version == "6" else "-4"
+    r = _run(["curl", flag, "-sS", "--noproxy", "*",
               "--interface", iface, "--max-time", str(TRACE_TIMEOUT), TRACE_URL],
              capture=True, check=False)
     body = r.stdout or ""
@@ -1023,6 +1064,37 @@ def _finish_report(pool: dict, report: dict) -> None:
     _pool_state_save(pool)
 
 
+def notify_endpoint_changed(endpoint: str) -> dict:
+    """Ручная смена Endpoint WARP (меню WARP → 6) — контекст пула сменился.
+
+    Баг-репорт 26.12.2026, предложение 4: прошлый last_health описывал
+    СТАРУЮ ноду выхода (colo/exit_ip/Gemini-вердикт больше не актуальны),
+    а backoff/лимит-окно ротаций назначались в контексте старой ноды —
+    честная ротация на новом endpoint не должна ждать чужой паузы.
+    Сбрасывает: last_health (книга TG-уведомлений сохраняется — cooldown
+    не обнуляем), backoff серию+окно (warp_exit_memory.reset_backoff),
+    generation (наблюдения над старой нодой аннулируются)."""
+    pool = pool_state()
+    lh = pool.get("last_health") or {}
+    kept = {k: lh.get(k) for k in ("last_notify_class", "last_notify_ts")
+            if lh.get(k) is not None}
+    pool["last_health"] = {**kept, "endpoint_changed": {
+        "ts": time.time(), "endpoint": str(endpoint or ""),
+    }}
+    _pool_state_save(pool)
+    reset_done = False
+    try:
+        from chimera.modules import warp_exit_memory as em
+        reset_done = em.reset_backoff(SUBJECT)
+        em.bump_generation(SUBJECT)
+    except Exception as e:      # noqa: BLE001 — смена endpoint важнее памяти
+        warn(f"warp_pool: сброс backoff при смене endpoint не удался: {e}")
+    info(f"warp_pool: endpoint сменился вручную на {endpoint or '?'} — "
+         "last_health сброшен"
+         + (", backoff/окно ротаций обнулены" if reset_done else ""))
+    return pool["last_health"]
+
+
 def _probe_services(pool: dict, report: dict, ip: str) -> Optional[dict]:
     """Шаги 5–7 цепочки для конкретного IP: память отвергнутых → GL →
     Gemini. Возвращает словарь-исход для раннего выхода (rotated /
@@ -1040,16 +1112,22 @@ def _probe_services(pool: dict, report: dict, ip: str) -> Optional[dict]:
         return _handle_rejection(pool, report, ip,
                                  f"выход отвергнут ({', '.join(rejected_by)})")
 
+    # пробы идут тем же IP-путём, которым работает пул (ip_version=6 —
+    # Gemini/GL по WARP IPv6; ai_probe._effective_cfg мержит частичный cfg)
+    probe_cfg = {"ip_version": "6" if cfg.get("ip_version") == "6" else "4"}
+
     if cfg.get("region_check"):
         try:
-            res = ai_probe.probe_google_region(iface=iface) or {}
+            res = ai_probe.probe_google_region(iface=iface,
+                                               cfg=dict(probe_cfg)) or {}
             report["gl"] = res.get("region")
         except Exception as e:
             warn(f"warp_pool: проба GL не удалась: {e}")
 
     if cfg.get("gemini_check"):
         try:
-            res = ai_probe.probe_gemini(iface=iface) or {}
+            res = ai_probe.probe_gemini(iface=iface,
+                                         cfg=dict(probe_cfg)) or {}
         except Exception as e:
             warn(f"warp_pool: проба Gemini не удалась: {e}")
             res = {}
@@ -1140,9 +1218,11 @@ def health_check_once(reason: str = "manual") -> dict:
 
     health_ok_called = False
     first_ip: Optional[str] = None
+    # v6-режим: trace по пути пакета пула (ip_version, пр. 1 баг-репорта)
+    ipv = "6" if pool["cfg"].get("ip_version") == "6" else "4"
     for attempt in (1, 2):
         # 4. Выходной IP.
-        ip = trace_exit_ip()
+        ip = trace_exit_ip(ip_version=ipv)
         if ip is None:
             report["class"] = "endpoint_dead"
             report["detail"] = "trace не прошёл (warp!=on или curl отказ)"
@@ -1162,7 +1242,7 @@ def health_check_once(reason: str = "manual") -> dict:
             health_ok_called = True
 
         # 8. verify-after: IP стабилен, пока шла проба?
-        ip_after = trace_exit_ip()
+        ip_after = trace_exit_ip(ip_version=ipv)
         if ip_after == ip:
             if attempt == 1 or ip == first_ip:
                 report["class"] = "ok"
@@ -1178,6 +1258,18 @@ def health_check_once(reason: str = "manual") -> dict:
             if not health_ok_called:
                 em.health_ok(SUBJECT)
                 health_ok_called = True
+            # seq-v6 drift-heal (пр. 1): policy-rules и sendThrough в Xray
+            # обязаны соответствовать ЖИВОМУ warp_v6 и после ребута, когда
+            # правила потерялись, а конфиг не менялся. Идемпотентно:
+            # apply_to_xray при отсутствии дрейфа не пишет/не рестартит.
+            try:
+                if (pool.get("mode") == MODE_SEQUENTIAL
+                        and ipv == "6"
+                        and (pool.get("cfg") or {}).get("xray_apply", True)
+                        and resolve_group_tags(pool)):
+                    apply_to_xray()
+            except Exception as e:  # noqa: BLE001 — health не падает
+                warn(f"warp_pool: seq-v6 drift-heal не удался: {e}")
             _notify_transition(pool, "ok" if report["class"] == "ok"
                                else report["class"], report["detail"])
             _finish_report(pool, report)
@@ -1492,14 +1584,26 @@ def _auto_tag_for_group(group: str, pool: dict) -> Optional[str]:
 def resolve_group_tags(pool: Optional[dict] = None) -> dict:
     """Эффективные теги групп: значение "auto" → автовыбор слота; тег
     "warp-slot-..." → как есть; None → группа выключена.
-    {group: outboundTag}."""
+    Sequential + ip_version=6: любой назначенной группе соответствует
+    ЕДИНЫЙ egress wg-warp (SEQ_XRAY_TAG, см. xray_outbound_entries);
+    sequential+IPv4 группы не разводятся (нет безопасного egress без
+    SO_MARK — Xray на проде без root). {group: outboundTag}."""
     if pool is None:
         pool = pool_state()
     out: dict = {}
     groups = pool.get("groups") or {}
+    seq_v6 = (pool.get("mode") == MODE_SEQUENTIAL
+              and (pool.get("cfg") or {}).get("ip_version") == "6")
     for group in GROUPS_ALL:
         val = groups.get(group)
         if not val:
+            continue
+        if pool.get("mode") == MODE_SEQUENTIAL:
+            # sequential: единственный возможный egress — wg-warp через
+            # seq-v6 (ip_version=6); IPv4 не разводится (нет SO_MARK),
+            # «auto»/осиротевшие слот-теги параллельного режима — выкл
+            if seq_v6:
+                out[group] = SEQ_XRAY_TAG
             continue
         if val == "auto":
             tag = _auto_tag_for_group(group, pool)
@@ -1537,10 +1641,99 @@ def _group_domains(group: str, pool: dict) -> list:
     return []
 
 
+def _seq_warp_v6() -> Optional[str]:
+    """IPv6-адрес туннеля wg-warp из живого конфига (без префикса).
+    None — v6 в конфиге нет (аккаунт wgcf без v6 / конфиг недоступен)."""
+    from chimera.modules import warp as warp_mod
+    try:
+        text = warp_mod.WG_CONFIG.read_text()
+    except OSError:
+        return None
+    for a in _conf_addresses(text):
+        if ":" in a:
+            return a.split("/")[0]
+    return None
+
+
+def _seq_v6_policy_sync(warp_v6: str) -> str:
+    """Policy-routing IPv6 для sequential-егресса (архитектура проверена
+    в бою, баг-репорт 26.12.2026, ч. 2 — WARP IPv6 + Xray):
+
+        ip -6 route replace default dev wg-warp table 309
+        ip -6 rule add from <warp_v6>/128 lookup 309 pref 135
+
+    Пакеты с source=warp_v6 (freedom.sendThrough) уходят в туннель, НЕ
+    трогая основную таблицу и IPv4. Идемпотентно: правило от ДРУГОГО
+    адреса (ротация сменила аккаунт) снимается, актуальное не
+    дублируется. Возвращает человекочитаемую деталь ('' — нечего)."""
+    from chimera.modules import warp as warp_mod
+    iface = warp_mod.WG_INTERFACE
+    r = _run(["ip", "-6", "route", "replace", "default", "dev", iface,
+              "table", str(SEQ_V6_TABLE)], capture=True, check=False)
+    if r.returncode != 0:
+        warn(f"warp_pool: ip -6 route replace default dev {iface} "
+             f"table {SEQ_V6_TABLE} отказ: {(r.stderr or '').strip()[:120]}")
+        return ""
+    detail: list = []
+    rules = _run(["ip", "-6", "rule", "show"], capture=True, check=False)
+    have_current = False
+    if rules.returncode == 0:
+        for ln in (rules.stdout or "").splitlines():
+            if f"lookup {SEQ_V6_TABLE}" not in ln:
+                continue
+            if f"from {warp_v6}" in ln:
+                have_current = True
+                continue
+            # правило ПРЕДЫДУЩЕГО аккаунта (ротация сменила warp_v6)
+            spec = (ln.split(":", 1)[1].strip() if ":" in ln else ln.strip())
+            rd = _run(["ip", "-6", "rule", "del"] + spec.split(),
+                      capture=True, check=False)
+            if rd.returncode == 0:
+                detail.append(f"-rule: {spec}")
+    if not have_current:
+        ra = _run(["ip", "-6", "rule", "add", f"from {warp_v6}/128",
+                   "lookup", str(SEQ_V6_TABLE), "pref", str(SEQ_V6_PREF)],
+                  capture=True, check=False)
+        if ra.returncode == 0:
+            detail.append(f"+rule: from {warp_v6}/128 → таблица {SEQ_V6_TABLE}")
+        else:
+            warn(f"warp_pool: ip -6 rule add from {warp_v6} отказ: "
+                 f"{(ra.stderr or '').strip()[:120]}")
+    return " ".join(detail)
+
+
+def _seq_v6_policy_teardown() -> int:
+    """Снять ВСЕ policy-правила таблицы 309 и её default-маршрут (группы
+    не разведены / ip_version=4 / режим parallel) — идемпотентно. Возвращает
+    число снятых правил."""
+    removed = 0
+    rules = _run(["ip", "-6", "rule", "show"], capture=True, check=False)
+    if rules.returncode == 0:
+        for ln in (rules.stdout or "").splitlines():
+            if f"lookup {SEQ_V6_TABLE}" not in ln:
+                continue
+            spec = (ln.split(":", 1)[1].strip() if ":" in ln else ln.strip())
+            rd = _run(["ip", "-6", "rule", "del"] + spec.split(),
+                      capture=True, check=False)
+            if rd.returncode == 0:
+                removed += 1
+    _run(["ip", "-6", "route", "flush", "table", str(SEQ_V6_TABLE)],
+         capture=True, check=False)
+    return removed
+
+
 def xray_outbound_entries(pool: Optional[dict] = None) -> list:
     """Outbound-entries живых слотов (чистая функция): freedom + sockopt.mark
     (SO_MARK — ядро маршрутизирует по fwmark в таблицу слота; sendThrough
-    не нужен — источником выступает сама марка)."""
+    не нужен — источником выступает сама марка).
+
+    Sequential + ip_version=6 (баг-репорт 26.12.2026, пр. 1): при
+    назначенных группах добавляется ЕДИНЫЙ egress wg-warp — freedom с
+    КОРНЕВЫМ sendThrough=<warp_v6> и дуал-записью domainStrategy=UseIPv6
+    (make_freedom_outbound). БЕЗ sockopt.mark: Xray на проде работает от
+    пользователя xray без root/CAP_NET_ADMIN — SO_MARK недоступен,
+    источником выступает привязка, маршрутизация — policy-rule по
+    source-v6 (таблица 309, см. _seq_v6_policy_sync)."""
     if pool is None:
         pool = pool_state()
     out = []
@@ -1553,6 +1746,18 @@ def xray_outbound_entries(pool: Optional[dict] = None) -> list:
             "settings": {},
             "sockopt": {"mark": int(s.get("mark", 0))},
         })
+    if (pool.get("mode") == MODE_SEQUENTIAL
+            and (pool.get("cfg") or {}).get("ip_version") == "6"
+            and resolve_group_tags(pool)):
+        v6 = _seq_warp_v6()
+        if v6:
+            from chimera.modules.domain_strategy import make_freedom_outbound
+            out.append(make_freedom_outbound(SEQ_XRAY_TAG, "UseIPv6",
+                                             send_through=v6))
+        else:
+            warn("warp_pool: ip_version=6, но у аккаунта wg-warp нет "
+                 "IPv6-адреса — группа не применяется (ротация на v6-"
+                 "аккаунт оживит egress)")
     return out
 
 
@@ -1608,6 +1813,28 @@ def _reload_xray() -> bool:
     return False
 
 
+def _ensure_quic_dest_override(cfg: dict) -> bool:
+    """Докинуть «quic» в sniffing.destOverride VLESS-inbound'ов конфига.
+
+    Активируется при назначении доменных правил групп (apply_to_xray):
+    Google AI / YouTube в браузере идут в основном по udp:443 (QUIC) —
+    без «quic» в destOverride эти потоки пролетают мимо доменного
+    routing-правила напрямую в direct (боевой access.log, баг-репорт
+    26.12.2026, пр. 2). True — конфиг изменён."""
+    changed = False
+    for ib in cfg.get("inbounds", []) or []:
+        if not isinstance(ib, dict) or ib.get("protocol") != "vless":
+            continue
+        sn = ib.get("sniffing")
+        if not isinstance(sn, dict) or not sn.get("enabled"):
+            continue
+        do = sn.get("destOverride")
+        if isinstance(do, list) and "quic" not in do:
+            sn["destOverride"] = list(do) + ["quic"]
+            changed = True
+    return changed
+
+
 def apply_to_xray(restart: bool = True) -> dict:
     """Синхронизирует слоты/группы → /etc/xray/config.json (+alt, если есть).
 
@@ -1626,6 +1853,26 @@ def apply_to_xray(restart: bool = True) -> dict:
     pool = pool_state()
     outbounds = xray_outbound_entries(pool)
     rules = routing_rule_entries(pool)
+    # защита от висячих правил: outboundTag без живого outbound'а (напр.,
+    # seq-v6 назначен, но у аккаунта wg-warp нет v6-адреса) — Xray
+    # отклонил бы конфиг целиком
+    live_tags = {o.get("tag") for o in outbounds}
+    rules = [r for r in rules if r.get("outboundTag") in live_tags]
+
+    # policy-routing v6 sequential-егресса: держим синхронным с группами
+    # ДОБРОТИВА (сразу и при «изменений нет»: правила могли потеряться
+    # после ребута, а конфиг Xray при этом не менялся)
+    if any(o.get("tag") == SEQ_XRAY_TAG for o in outbounds):
+        _v6 = _seq_warp_v6()
+        if _v6:
+            _seq_v6_policy_sync(_v6)
+    else:
+        _seq_v6_policy_teardown()
+
+    # Доменные правила есть → inbound'ы обязаны перехватывать и QUIC
+    # (udp:443), иначе Google AI/YouTube тихо уходят мимо правил в direct
+    # (баг-репорт 26.12.2026, пр. 2)
+    want_quic = bool(rules)
     snapshots: dict = {}
     changed_any = False
 
@@ -1654,6 +1901,9 @@ def apply_to_xray(restart: bool = True) -> dict:
               if not str((r or {}).get("outboundTag", "")).startswith(TAG_PREFIX)]
         rr.extend(json.loads(json.dumps(rules)))
         routing["rules"] = rr
+
+        if want_quic:
+            _ensure_quic_dest_override(cfg)
 
         new_text = json.dumps(cfg, indent=2, ensure_ascii=False)
         if new_text != snapshots[str(path)]:
@@ -1973,7 +2223,10 @@ def _menu_groups() -> None:
         labels = {"google_ai": "Google AI (курируемый список)",
                   "youtube":   f"YouTube (GL={pool['cfg'].get('target_region')})",
                   "custom":    "Свои домены (cfg.custom_domains)"}
-        _box_top("ГРУППЫ МАРШРУТИЗАЦИИ XRAY (параллельный режим)")
+        seq_mode = pool.get("mode") == MODE_SEQUENTIAL
+        _box_top("ГРУППЫ МАРШРУТИЗАЦИИ XRAY"
+                 + (" (sequential: egress wg-warp)" if seq_mode
+                    else " (параллельный режим)"))
         _box_row()
         for i, g in enumerate(GROUPS_ALL, 1):
             val = groups.get(g)
@@ -1982,8 +2235,22 @@ def _menu_groups() -> None:
             val_str = {None: "выкл", "auto": "авто"}.get(val, str(val))
             _box_row(f"  {GREEN}{i}{NC}  {labels[g]}: {CYAN}{val_str}{NC} {eff_str}")
         _box_row()
-        _box_row(f"  {DIM}auto: google_ai → слот с Gemini=SERVING; youtube →{NC}")
-        _box_row(f"  {DIM}слот с GL=целевому; назначение применяется в Xray.{NC}")
+        if seq_mode:
+            if pool["cfg"].get("ip_version") == "6":
+                _box_row(f"  {DIM}sequential+IPv6: группа → freedom"
+                         f" sendThrough=<warp_v6>{NC}")
+                _box_row(f"  {DIM}(UseIPv6), маршрутизация по source-v6"
+                         f" (таблица {SEQ_V6_TABLE});{NC}")
+                _box_row(f"  {DIM}ротация обновляет sendThrough и правило"
+                         f" сама; QUIC в destOverride — авто.{NC}")
+            else:
+                _box_row(f"  {DIM}sequential+IPv4: группы в Xray не"
+                         f" разводятся (нет egress{NC}")
+                _box_row(f"  {DIM}без SO_MARK) — включите ip_version=6 в"
+                         f" настройках пула.{NC}")
+        else:
+            _box_row(f"  {DIM}auto: google_ai → слот с Gemini=SERVING; youtube →{NC}")
+            _box_row(f"  {DIM}слот с GL=целевому; назначение применяется в Xray.{NC}")
         _box_row()
         _box_sep()
         _box_row(f"  {GREEN}x{NC}  Применить к Xray сейчас (apply_to_xray)")
@@ -2107,6 +2374,8 @@ def _menu_settings() -> None:
             ("11", "xray_apply", "Применять слоты в Xray"),
             ("12", "services", "Сервисы памяти выходов (через запятую)"),
             ("13", "custom_domains", "Домены группы custom (через запятую)"),
+            ("14", "ip_version", "Версия IP-егресса (4 или 6; 6 — группы"
+                                " через sendThrough=warp_v6)"),
         ]
         for num, key, label in rows:
             _box_row(f"  {GREEN}{num}{NC}  {label}: {CYAN}{cfg.get(key)}{NC}")
@@ -2155,6 +2424,19 @@ def _menu_settings() -> None:
                 time.sleep(0.5)
                 continue
             label = new_val
+        elif key == "ip_version":
+            try:
+                raw = input("  Версия IP-егресса (4 или 6): ").strip()
+            except KeyboardInterrupt:
+                continue
+            if raw not in ("4", "6"):
+                warn("Ожидается 4 или 6.")
+                time.sleep(0.5)
+                continue
+            new_val = raw
+            label = ("IPv6 — группы sequential через freedom "
+                     "sendThrough=<warp_v6> (UseIPv6)" if raw == "6"
+                     else "IPv4 — как раньше")
         elif key in ("services", "custom_domains"):
             try:
                 raw = input("  Значения через запятую: ").strip()

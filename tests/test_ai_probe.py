@@ -907,6 +907,37 @@ class TestCli(_TuiCase):
         self.assertEqual(rc, 0)
         self.assertIn("--gemini", out)
 
+    def test_cli_ipv6_flag_passed_to_probe(self):
+        """--ipv6 → проба получает cfg={"ip_version": "6"} (пр. 1
+        баг-репорта 26.12.2026: проверка аккаунтов по WARP IPv6)."""
+        with patch.object(ap, "probe_google_region",
+                          return_value={"region": "DE", "detail": "",
+                                        "elapsed": 0.1,
+                                        "ip_version": "6"}) as m:
+            rc = ap._cli_main(["--region", "--ipv6"])
+        self.assertEqual(rc, 0)
+        m.assert_called_once_with(iface=None, direct=False,
+                                  cfg={"ip_version": "6"})
+
+    def test_cli_ipv4_flag_passed_to_probe(self):
+        with patch.object(ap, "probe_gemini",
+                          return_value={"verdict": "SERVING", "reason": "",
+                                        "detail": "", "place": None,
+                                        "elapsed": 0.1, "via": "",
+                                        "iface": "",
+                                        "ip_version": "4"}) as m:
+            ap._cli_main(["--gemini", "--ipv4", "--json"])
+        m.assert_called_once_with(iface=None, direct=False,
+                                  cfg={"ip_version": "4"})
+
+    def test_cli_no_ip_flag_no_cfg(self):
+        # без --ipv4/--ipv6 cfg не подменяется (проба берёт state.json)
+        with patch.object(ap, "probe_google_region",
+                          return_value={"region": "DE", "detail": "",
+                                        "elapsed": 0.1}) as m:
+            ap._cli_main(["--region"])
+        m.assert_called_once_with(iface=None, direct=False, cfg=None)
+
     def test_subprocess_smoke_serving(self):
         """Сабпроцесс-дым: реальный python, фейковый curl, изоляция через
         sitecustomize — код выхода 0 и JSON с SERVING."""
@@ -924,6 +955,63 @@ class TestCli(_TuiCase):
             capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr[-500:])
         self.assertIn("SERVING", proc.stdout)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 10. ip_version — путь пакета пробы (баг-репорт 26.12.2026, пр. 1)
+# ═════════════════════════════════════════════════════════════════════════════
+class TestIpVersion(_FakeCurlCase):
+    """ip_version: «4» — как раньше (curl -4); «6» — WARP IPv6-егресс
+    (curl -6): Google AI на v6-пулах Cloudflare чист от RU-клейма IPv4."""
+
+    def test_default_is_ipv4(self):
+        self._set("page", body=PAGE_OK)
+        self._set("model", body=MODEL_SERVING)
+        with self._path():
+            res = ap.probe_gemini(cfg=self.cfg)
+        flat = self._flat()
+        self.assertIn("-4", flat)
+        self.assertNotIn("-6", flat)
+        self.assertEqual(res["ip_version"], "4")
+
+    def test_ipv6_uses_minus_six_and_reports_field(self):
+        self._set("page", body=PAGE_OK)
+        self._set("model", body=MODEL_SERVING)
+        cfg = dict(self.cfg, ip_version="6")
+        with self._path():
+            res = ap.probe_gemini(cfg=cfg)
+        flat = self._flat()
+        self.assertIn("-6", flat)
+        self.assertNotIn("-4", flat)
+        self.assertEqual(res["ip_version"], "6")
+
+    def test_region_probe_ipv6(self):
+        self._set("yt", body='"GL":"DE"')
+        with self._path():
+            res = ap.probe_google_region(cfg={"ip_version": "6"})
+        flat = self._flat()
+        self.assertIn("-6", flat)
+        self.assertEqual(res["region"], "DE")
+        self.assertEqual(res["ip_version"], "6")
+
+    def test_partial_cfg_merged_over_defaults(self):
+        merged = ap._effective_cfg({"ip_version": "6"})
+        self.assertEqual(merged["ip_version"], "6")
+        self.assertEqual(merged["page_timeout"], ap.DEFAULT_CFG["page_timeout"])
+
+    def test_cfg_value_ok_table(self):
+        self.assertTrue(ap._cfg_value_ok("ip_version", "4"))
+        self.assertTrue(ap._cfg_value_ok("ip_version", "6"))
+        self.assertFalse(ap._cfg_value_ok("ip_version", "5"))
+        self.assertFalse(ap._cfg_value_ok("ip_version", None))
+        self.assertFalse(ap._cfg_value_ok("ip_version", 6))    # не int
+
+    def test_invalid_state_value_ignored(self):
+        """Мусор из state.json (int 6) не протекает в пробы — дефолт 4."""
+        with patch.object(ap, "_state_read", return_value={
+                "ai_probe": {"ip_version": 6}}):
+            cfg = ap.ai_probe_cfg()
+        self.assertEqual(cfg["ip_version"], "4")
 
 
 if __name__ == "__main__":

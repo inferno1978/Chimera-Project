@@ -1856,3 +1856,76 @@ class TestGenerateConfigHonorsStateStrategy(unittest.TestCase):
         ob = self._direct_outbound(cfg)
         self.assertEqual(ob["settings"]["domainStrategy"], "UseIP")
         self.assertEqual(cfg["dns"]["queryStrategy"], "UseIP")
+
+
+class TestEnsureSniffingQuic(unittest.TestCase):
+    """_ensure_sniffing_on_vless_inbounds — «quic» в destOverride
+    (баг-репорт 26.12.2026, предложение 2): Google AI/YouTube в браузере
+    ходят в основном по udp:443 (QUIC) — без «quic» эти потоки пролетают
+    мимо доменных routing-правил напрямую в direct. Новые конфиги — сразу
+    с quic; существующие без quic — докидываются при следующем apply."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self.tmp = Path(tempfile.mkdtemp(prefix="sniff-quic-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg_path = self.tmp / "config.json"
+        from chimera.modules import xray_install
+        self.xi = xray_install
+
+    def _write(self, inbounds: list) -> None:
+        self.cfg_path.write_text(
+            json.dumps({"inbounds": inbounds}, ensure_ascii=False))
+
+    def _read(self) -> dict:
+        return json.loads(self.cfg_path.read_text())
+
+    def test_disabled_sniffing_enabled_with_quic(self):
+        self._write([{"protocol": "vless", "sniffing": {"enabled": False}}])
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        sn = self._read()["inbounds"][0]["sniffing"]
+        self.assertTrue(sn["enabled"])
+        self.assertEqual(sn["destOverride"], ["http", "tls", "quic"])
+
+    def test_existing_list_upgraded_with_quic(self):
+        """Старый живой конфиг (http,tls) — quic докидывается, порядок
+        существующих сохраняется."""
+        self._write([{"protocol": "vless", "sniffing": {
+            "enabled": True, "destOverride": ["http", "tls"]}}])
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        self.assertEqual(self._read()["inbounds"][0]["sniffing"]
+                         ["destOverride"], ["http", "tls", "quic"])
+
+    def test_already_has_quic_untouched(self):
+        src = [{"protocol": "vless", "sniffing": {
+            "enabled": True, "destOverride": ["http", "tls", "quic"]}}]
+        self._write(src)
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        self.assertEqual(
+            self._read()["inbounds"][0]["sniffing"]["destOverride"],
+            ["http", "tls", "quic"])
+
+    def test_no_destoverride_key_added_with_quic(self):
+        self._write([{"protocol": "vless", "sniffing": {"enabled": True}}])
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        self.assertEqual(self._read()["inbounds"][0]["sniffing"]
+                         ["destOverride"], ["http", "tls", "quic"])
+
+    def test_tproxy_inbounds_covered_too(self):
+        """tproxy-инbound'ы (vmess + tag tproxy-*) — тот же апгрейд."""
+        self._write([{"protocol": "vmess", "tag": "tproxy-telemT",
+                      "sniffing": {"enabled": True,
+                                   "destOverride": ["http", "tls"]}}])
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        self.assertEqual(self._read()["inbounds"][0]["sniffing"]
+                         ["destOverride"], ["http", "tls", "quic"])
+
+    def test_other_protocols_untouched(self):
+        src = [{"protocol": "socks", "tag": "in-socks",
+                "sniffing": {"enabled": True,
+                             "destOverride": ["http", "tls"]}}]
+        self._write(src)
+        self.xi._ensure_sniffing_on_vless_inbounds(self.cfg_path)
+        self.assertEqual(
+            self._read()["inbounds"][0]["sniffing"]["destOverride"],
+            ["http", "tls"])

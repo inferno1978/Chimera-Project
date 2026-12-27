@@ -143,6 +143,137 @@ class TestInjectTableOff(unittest.TestCase):
         self.assertIn("PublicKey = xyz", result)
 
 
+class TestPersistentKeepalive(unittest.TestCase):
+    """PersistentKeepalive серверного wg-warp.conf (баг-репорт 26.12.2026,
+    предложение 3): без него stateful-фаерволы и NAT64-эндпоинты рвут
+    mapping между сессиями. Ставится в install_warp (новые), в существующие
+    — живым wg syncconf, и в warp_pool._build_conf_from_account (ротация
+    пересобирает конфиг с нуля)."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+
+    def test_appends_when_absent(self):
+        from chimera.modules.warp import _ensure_persistent_keepalive
+        out = _ensure_persistent_keepalive(
+            "[Interface]\nPrivateKey = a\n\n[Peer]\nPublicKey = b\n", 25)
+        self.assertIn("PersistentKeepalive = 25", out)
+        self.assertIn("[Peer]", out)
+
+    def test_replaces_existing_value(self):
+        from chimera.modules.warp import _ensure_persistent_keepalive
+        conf = "[Peer]\nPublicKey = b\nPersistentKeepalive = 5\n"
+        out = _ensure_persistent_keepalive(conf, 25)
+        self.assertIn("PersistentKeepalive = 25", out)
+        self.assertNotIn("PersistentKeepalive = 5", out)
+        self.assertEqual(out.count("PersistentKeepalive"), 1)
+
+    def test_zero_removes_line(self):
+        from chimera.modules.warp import _ensure_persistent_keepalive
+        conf = "[Peer]\nPublicKey = b\nPersistentKeepalive = 25\n"
+        out = _ensure_persistent_keepalive(conf, 0)
+        self.assertNotIn("PersistentKeepalive", out)
+        self.assertIn("PublicKey = b", out)
+
+    def test_idempotent(self):
+        from chimera.modules.warp import _ensure_persistent_keepalive
+        conf = "[Peer]\nPublicKey = b\n"
+        once = _ensure_persistent_keepalive(conf, 25)
+        self.assertEqual(once, _ensure_persistent_keepalive(once, 25))
+
+    def test_effective_interval_from_state(self):
+        from chimera.modules.warp import persistent_keepalive
+        with patch("chimera.modules.warp._state_get",
+                   side_effect=lambda k, d=None:
+                   40 if k == "WARP_KEEPALIVE" else d):
+            self.assertEqual(persistent_keepalive(), 40)
+        # дефолт при пустом state
+        with patch("chimera.modules.warp._state_get",
+                   side_effect=lambda k, d=None: d):
+            self.assertEqual(persistent_keepalive(), 25)
+
+    def test_effective_interval_clamps_garbage(self):
+        from chimera.modules.warp import persistent_keepalive
+        for bad in ("мусор", None, -5, 70000):
+            with patch("chimera.modules.warp._state_get",
+                       side_effect=lambda k, d=None, _b=bad:
+                       _b if k == "WARP_KEEPALIVE" else d):
+                v = persistent_keepalive()
+                self.assertIn(v, (0, 25, 65535))
+
+
+class TestPromptSelectiveLists(unittest.TestCase):
+    """WARP → 3 «Обновить списки IP/доменов» — защита пользовательских
+    данных (баг-репорт 26.12.2026, пр. 4): прежний код на «n» молча
+    затирал введённые вручную списки. Теперь: Добавить / Удалить /
+    Заменить (с подтверждением), Enter — не трогать."""
+
+    OLD_IPS = ["1.2.3.4/32"]
+    OLD_DOMAINS = ["a.com", "b.com"]
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        import chimera.modules.warp as w
+        self.warp = w
+        self._patches = [
+            patch.object(w, "_state_get",
+                         side_effect=lambda k, d=None:
+                         {"WARP_CUSTOM_IPS": list(self.OLD_IPS),
+                          "WARP_CUSTOM_DOMAINS": list(self.OLD_DOMAINS)}
+                         .get(k, d)),
+            patch.object(w, "_box_row"),
+            patch.object(w, "success"), patch.object(w, "warn"),
+            patch.object(w, "info"),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, inputs):
+        with patch("builtins.input", side_effect=list(inputs)):
+            return self.warp._prompt_selective_lists()
+
+    def test_enter_keeps_current(self):
+        ips, domains = self._run([""])
+        self.assertEqual(ips, self.OLD_IPS)
+        self.assertEqual(domains, self.OLD_DOMAINS)
+
+    def test_add_mode_merges_with_dedup(self):
+        ips, domains = self._run(["1", "1.2.3.4/32, 5.6.7.8/32",
+                                  "b.com, c.com"])
+        # дедуп: существующие не повторяются, порядок — сохранённые вперёд
+        self.assertEqual(ips, ["1.2.3.4/32", "5.6.7.8/32"])
+        self.assertEqual(domains, ["a.com", "b.com", "c.com"])
+
+    def test_remove_mode_subtracts(self):
+        ips, domains = self._run(["2", "", "b.com"])
+        self.assertEqual(ips, self.OLD_IPS)          # IP не тронуты
+        self.assertEqual(domains, ["a.com"])
+
+    def test_replace_requires_confirmation(self):
+        ips, domains = self._run(["3", "n"])
+        self.assertEqual(ips, self.OLD_IPS)
+        self.assertEqual(domains, self.OLD_DOMAINS)
+
+    def test_replace_confirmed_overwrites(self):
+        ips, domains = self._run(["3", "y", "9.9.9.9/32", "x.com"])
+        self.assertEqual(ips, ["9.9.9.9/32"])
+        self.assertEqual(domains, ["x.com"])
+
+    def test_ctrl_c_keeps_current(self):
+        with patch("builtins.input", side_effect=KeyboardInterrupt):
+            ips, domains = self.warp._prompt_selective_lists()
+        self.assertEqual(ips, self.OLD_IPS)
+        self.assertEqual(domains, self.OLD_DOMAINS)
+
+    def test_no_saved_lists_straight_input(self):
+        with patch.object(self.warp, "_state_get",
+                          side_effect=lambda k, d=None: d):
+            ips, domains = self._run(["1.1.1.1/32", "y.com"])
+        self.assertEqual(ips, ["1.1.1.1/32"])
+        self.assertEqual(domains, ["y.com"])
+
+
 class TestLoadOriginalRoute(unittest.TestCase):
     """_load_original_route — чтение оригинального маршрута."""
 
