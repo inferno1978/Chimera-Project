@@ -1412,22 +1412,29 @@ def _exit_code(rep: dict) -> int:
 
 
 def cli_main(argv: list) -> int:
-    """Точка входа main.py --warp-guard*."""
-    if "--status" in argv:
+    """Точка входа main.py --warp-guard*.
+
+    main.py роутит сюда ЛЮБОЙ аргумент с префиксом --warp-guard (элемент
+    списка целиком, напр. '--warp-guard-install'), поэтому внутри ищем
+    ПОЛНЫЕ флаги в объединённой строке (интересуют подстроки, а не точные
+    элементы); короткие формы '--status/--install/...' поддержаны для
+    прямого вызова cli_main из тестов/скриптов."""
+    flags = " ".join(argv)
+    if "--warp-guard-status" in flags or "--status" in argv:
         print(_cli_report(status_report()))
         return 0
-    if "--install" in argv:
-        ok, msg = install()
-        print(msg)
-        return 0 if ok else 2
-    if "--uninstall" in argv:
+    if "--warp-guard-uninstall" in flags or "--uninstall" in argv:
         ok, msg = uninstall()
         print(msg)
         return 0 if ok else 2
-    dry = "--dry-run" in argv
-    if "--heal" in argv:
+    if "--warp-guard-install" in flags or "--install" in argv:
+        ok, msg = install()
+        print(msg)
+        return 0 if ok else 2
+    dry = "--dry-run" in flags
+    if "--warp-guard-heal" in flags or "--heal" in argv:
         rep = run_once(mode="heal", dry_run=dry, reason="manual", force_heal=True)
-    else:  # --check
+    else:  # --warp-guard-check / --warp-guard
         rep = run_once(mode="check", dry_run=dry, reason="manual")
     print(_cli_report(rep))
     return _exit_code(rep)

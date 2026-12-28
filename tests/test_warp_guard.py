@@ -751,6 +751,24 @@ class TestInstallCli(WarpGuardBase):
             self.assertEqual(self.wg.cli_main(["--check"]), 0)
             mr.assert_called_once_with(mode="check", dry_run=False, reason="manual")
 
+    def test_cli_full_flag_dispatch(self):
+        """main.py передаёт флаг ЦЕЛИКОМ ('--warp-guard-install') — cli_main
+        обязан распознать его (инцидент деплоя: точное 'in argv' пропустил
+        установку, cron не встал)."""
+        with patch.object(self.wg, "install", return_value=(True, "ok")) as mi, \
+             patch.object(self.wg, "uninstall", return_value=(True, "ok")) as mu:
+            self.assertEqual(self.wg.cli_main(["--warp-guard-install"]), 0)
+            mi.assert_called_once()
+            self.assertEqual(self.wg.cli_main(["--warp-guard-uninstall"]), 0)
+            mu.assert_called_once()
+        with patch.object(self.wg, "run_once", return_value={"verdict": "OK"}) as mr:
+            self.assertEqual(self.wg.cli_main(["--warp-guard-check"]), 0)
+            mr.assert_called_once_with(mode="check", dry_run=False, reason="manual")
+        with patch.object(self.wg, "run_once", return_value={"verdict": "OK"}) as mr2:
+            self.assertEqual(self.wg.cli_main(["--warp-guard-heal", "--dry-run"]), 0)
+            mr2.assert_called_once_with(mode="heal", dry_run=True, reason="manual",
+                                        force_heal=True)
+
 
 class TestWarpNonInteractiveChange(unittest.TestCase):
     """warp.py: неинтерактивный путь _change_warp_endpoint(interactive=False)."""
@@ -830,10 +848,12 @@ class TestWarpNonInteractiveChange(unittest.TestCase):
         self.assertTrue(ok)                  # уже используется — no-op
 
     def test_dead_probe_rejected_before_any_change(self):
+        """Мёртвый кандидат отклоняется ДО любых изменений (апстрим-канон:
+        гейт — handshake-проба _probe_endpoint_handshake, не TCP)."""
         with patch("builtins.input", MagicMock(side_effect=AssertionError("input()"))), \
-             patch.object(self.warp_mod, "_probe_single_endpoint",
-                          return_value={"endpoint": "x", "tcp_ok": False,
-                                        "icmp_ok": False, "rtt_ms": None}):
+             patch.object(self.warp_mod, "_probe_endpoint_handshake",
+                          return_value={"status": "dead",
+                                        "reason": "handshake timeout"}):
             ok = self.warp_mod._change_warp_endpoint("10.9.9.9:2408",
                                                      interactive=False)
         self.assertFalse(ok)
