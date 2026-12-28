@@ -91,6 +91,15 @@ _DEFAULT_PREFIXES = (
     "/etc/amnezia",
     "/etc/awg-cascade",
     "/root/awg",
+    # FIX 29.12.2026 (класс «тест на живой ноде сносит прод», третий случай):
+    # прод-конфы WireGuard/WARP. Тесты warp-семейства на живой ноде читали и
+    # ПИСАЛИ реальный /etc/wireguard/wg-warp.conf (фикстурные слоты
+    # wg-warp2/3.conf и pool-bak легли в прод-каталог 23.12) — конф остался
+    # с фикстурными ключами, и ночная смена endpoint стражем уронила
+    # туннель без шанса на подъём (up падал на битом PublicKey). В чистой
+    # среде /etc/wireguard отсутствует — тест обязан видеть его как ENOENT
+    # и на живой ноде; константные пути модулей патчатся на tmp в тестах.
+    "/etc/wireguard",
     "/etc/telemt",
     "/usr/local/bin/telemt",
     "/etc/systemd/system/telemt.service",

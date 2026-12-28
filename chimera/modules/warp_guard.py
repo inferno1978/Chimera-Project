@@ -75,6 +75,9 @@ WARP_GUARD_SNAPSHOT_DIR  = WARP_GUARD_DIR / "warp-guard-snapshots"
 WARP_GUARD_LOG_FILE      = Path("/var/log/chimera-warp-guard.log")
 WARP_GUARD_CRON_FILE     = Path("/etc/cron.d/chimera-warp-guard")
 WARP_GUARD_CRON_SCRIPT   = Path("/usr/local/bin/chimera-warp-guard.sh")
+# Живой wgcf-профиль (источник ключей для самолечения конфа; создаётся
+# wgcf generate при установке, аккаунт хранится рядом — per-нода).
+WARP_GUARD_WGCF_PROFILE  = Path("/etc/wireguard/wgcf-profile.conf")
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Конфиг по умолчанию (каждый тумблер — кастомизируем)
@@ -609,9 +612,14 @@ def evaluate_window(ticks: list, cfg: dict) -> dict:
 #  Кандидаты endpoint'ов («все по максимуму»: скан + кэш + история + fallback)
 # ══════════════════════════════════════════════════════════════════════════════
 def _collect_candidates(cfg: dict) -> list:
-    """Пул кандидатов на пересборку: результат скана (если включён), кэш и
-    история Endpoint Manager'а, fallback-список — все проверены TCP-зондом,
-    исключены текущий endpoint и недавние проваленные. Сорт по RTT."""
+    """Пул кандидатов на пересборку: результат скана (если включён), кэш,
+    история Endpoint Manager'а, ОТЧЁТ движка здоровья (UDP-handshake-
+    верифицированные строки — TCP-слепые хостинги/пулы 8.x warpscout видит
+    только движок: TCP-разведка их не находит, инцидент 29.12: все классические
+    CF-диапазоны UDP-мертвы при живом TCP, а рабочие 8.34/8.6.x — TCP-слепы),
+    fallback-список. Скан/кэш/история/fallback — проверены TCP-зондом;
+    строки отчёта движка идут МИМО TCP-гейта (у них вердикт по настоящему
+    handshake). Исключены текущий endpoint и недавние проваленные. Сорт по RTT."""
     from concurrent.futures import ThreadPoolExecutor
 
     W = _warp()
@@ -626,11 +634,13 @@ def _collect_candidates(cfg: dict) -> list:
 
     pool: dict = {}
 
-    def _put(ep: str, src: str, rtt: Optional[float] = None, tcp_ok: Optional[bool] = None):
+    def _put(ep: str, src: str, rtt: Optional[float] = None, tcp_ok: Optional[bool] = None,
+             engine: bool = False):
         ep = str(ep or "").strip()
         if not ep or ep in exclude or ep in pool:
             return
-        pool[ep] = {"endpoint": ep, "src": src, "rtt_ms": rtt, "tcp_ok": tcp_ok}
+        pool[ep] = {"endpoint": ep, "src": src, "rtt_ms": rtt, "tcp_ok": tcp_ok,
+                    "engine": engine}
 
     if cfg.get("scan_on_heal", True):
         try:
@@ -652,11 +662,28 @@ def _collect_candidates(cfg: dict) -> list:
                 _put(h["endpoint"], "history")
     except Exception:
         pass
+    # Отчёт движка здоровья (handshake-верифицированные): TCP-слепые рабочие
+    # endpoints попадают только сюда — движок проверял их настоящим handshake
+    # и tуннельными пробами, TCP-зонд им не нужен (и вреден: отсеял бы).
+    try:
+        from chimera.modules import warp_endpoint_health as _eng
+        _eng_state = _eng.state_load()
+        for row in _eng_state.get("report") or []:
+            if not isinstance(row, dict) or not row.get("endpoint"):
+                continue
+            verdict = str(row.get("verdict") or "")
+            if verdict not in (_eng.Verdict.WORKING.value, _eng.Verdict.UNVERIFIED.value):
+                continue
+            _put(row["endpoint"], "engine", row.get("rtt_ms"), None, engine=True)
+    except Exception:
+        pass  # движка может не быть (старые установки) — остальные источники живы
     for fb in W.WARP_FALLBACK_ENDPOINTS:
         _put(fb, "fallback")
 
-    # Непроверенные — быстрым TCP-зондом параллельно (тот же _probe_single_endpoint).
-    unprobed = [v["endpoint"] for v in pool.values() if v["tcp_ok"] is None]
+    # Непроверенные (кроме engine-строк) — быстрым TCP-зондом параллельно
+    # (тот же _probe_single_endpoint).
+    unprobed = [v["endpoint"] for v in pool.values()
+                if v["tcp_ok"] is None and not v.get("engine")]
     if unprobed:
         with ThreadPoolExecutor(max_workers=min(24, max(1, len(unprobed)))) as ex:
             futs = {ex.submit(W._probe_single_endpoint, ep): ep for ep in unprobed}
@@ -673,7 +700,8 @@ def _collect_candidates(cfg: dict) -> list:
                     pool.pop(ep, None)
 
     for ep in list(pool.keys()):
-        if not pool[ep].get("tcp_ok"):
+        v = pool[ep]
+        if not v.get("engine") and not v.get("tcp_ok"):
             pool.pop(ep, None)
 
     cands = list(pool.values())
@@ -685,6 +713,85 @@ def _collect_candidates(cfg: dict) -> list:
 # ══════════════════════════════════════════════════════════════════════════════
 #  Гигиена: снапшот + подчистка хвостов маршрутов
 # ══════════════════════════════════════════════════════════════════════════════
+def _conf_keys_valid() -> tuple[bool, str]:
+    """Пред-полётная валидация ключей прод-конфа (base64, 32 байта на ключ).
+
+    False = конф повреждён (фикстурный мусор/обрезка/чужая запись). Любые
+    деструктивные действия стража (down/рестарт/переприменение маршрутов)
+    при битом конфе ЗАПРЕЩЕНЫ: туннель, чья сессия ещё держится в ядре,
+    нельзя ронять ради конфа, который не поднимется (инцидент 29.12.2026:
+    смена endpoint поверх конфа с фикстурными ключами уронила живой
+    туннель без шанса на автоподъём — тесты без изоляции /etc/wireguard
+    записали мусор в прод-конф)."""
+    import base64
+    W = _warp()
+    try:
+        fields = W._parse_wg_config_fields()
+    except Exception as e:
+        return False, f"конф не читается: {type(e).__name__}: {e}"
+    if not fields or not fields.get("private_key") or not fields.get("public_key"):
+        return False, "в конфе нет ключей Interface/Peer"
+    for name in ("private_key", "public_key"):
+        raw = str(fields[name]).strip()
+        try:
+            if len(base64.b64decode(raw, validate=True)) != 32:
+                return False, f"{name}: не base64-ключ 32 байт"
+        except Exception:
+            return False, f"{name}: не base64"
+    return True, ""
+
+
+def _rebuild_conf_from_profile() -> tuple[bool, str]:
+    """Самолечение конфа: каноническая пересборка wg-warp.conf из живого
+    wgcf-профиля (ровно конвейер install_warp: _inject_table_off +
+    _ensure_persistent_keepalive) — БЕЗ перерегистрации wgcf (решение
+    владельца: 429 при повторных регистрациях). Endpoint переносится из
+    текущего конфа; ключи валидируются ДО записи; запись 0600. Секреты
+    не логируются."""
+    W = _warp()
+    try:
+        if not WARP_GUARD_WGCF_PROFILE.exists():
+            return False, f"профиль {WARP_GUARD_WGCF_PROFILE} не найден"
+        profile = WARP_GUARD_WGCF_PROFILE.read_text(errors="replace")
+        conf = W._ensure_persistent_keepalive(W._inject_table_off(profile))
+        # Endpoint: переносим из текущего конфа (постоянный), если читается
+        try:
+            cur = W._parse_wg_config_fields()
+            ep = (cur or {}).get("endpoint")
+            if ep:
+                import re as _re
+                conf = _re.sub(r"^Endpoint\s*=\s*\S+", f"Endpoint = {ep}",
+                               conf, flags=_re.MULTILINE)
+        except Exception:
+            pass  # endpoint профиля (engage…) — тоже честный кандидат
+        ok, why = _conf_keys_valid_text(conf)
+        if not ok:
+            return False, f"пересобранный конф не проходит валидацию ({why})"
+        W.WG_CONFIG.write_text(conf)
+        W.WG_CONFIG.chmod(0o600)
+        return True, "конф пересобран из wgcf-профиля (без перерегистрации)"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _conf_keys_valid_text(conf_text: str) -> tuple[bool, str]:
+    """Валидация ключей ТЕКСТА конфа (для самолечения: проверяем ДО записи).
+    Тот же контракт, что _conf_keys_valid, но без чтения прод-файла."""
+    import base64
+    import re as _re
+    priv = _re.search(r"^PrivateKey\s*=\s*(\S+)", conf_text, _re.MULTILINE)
+    pub = _re.search(r"^PublicKey\s*=\s*(\S+)", conf_text, _re.MULTILINE)
+    if not (priv and pub):
+        return False, "нет строк PrivateKey/PublicKey"
+    for label, m in (("PrivateKey", priv), ("PublicKey", pub)):
+        try:
+            if len(base64.b64decode(m.group(1), validate=True)) != 32:
+                return False, f"{label}: не base64-ключ 32 байт"
+        except Exception:
+            return False, f"{label}: не base64"
+    return True, ""
+
+
 def _snapshot(cfg: dict) -> Optional[Path]:
     """Снапшот до пересборки (БЕЗ секретов: endpoint-строка, маршруты,
     resolv.conf, orig-маршрут; приватный ключ wg НЕ читаем — SECURITY.md)."""
@@ -826,10 +933,14 @@ def _heal(cfg: dict, st: dict, dry_run: bool, reason: str) -> dict:
     rep["old_colo"], rep["old_ip"] = last_tick.get("colo"), last_tick.get("ip")
 
     if dry_run:
+        # сухой прогон: только констатируем состояние конфа (чтение, без записей)
+        ok_keys, why_bad = _conf_keys_valid()
+        rep["conf_preflight"] = "ok" if ok_keys else f"invalid: {why_bad}"
         cands = _collect_candidates(cfg)
         rep["candidates"] = [c["endpoint"] for c in cands]
         rep["plan_only"] = True
-        _log("INFO", f"[{reason}] DRY-RUN пересборки: кандидаты {rep['candidates']}")
+        _log("INFO", f"[{reason}] DRY-RUN пересборки: кандидаты {rep['candidates']} "
+                     f"(conf: {rep['conf_preflight']})")
         return rep
 
     snap = _snapshot(cfg)
@@ -851,6 +962,26 @@ def _heal(cfg: dict, st: dict, dry_run: bool, reason: str) -> dict:
         return rep
 
     try:
+        # ── ПРЕД-ПОЛЁТ: валидация ключей конфа ДО любых деструктивных действий ──
+        # Битый конф + смена endpoint = туннель роняется без шанса на подъём
+        # (инцидент 29.12.2026: фикстурные ключи в прод-конфе — тесты без
+        # изоляции /etc/wireguard). Самолечение: каноническая пересборка из
+        # wgcf-профиля (без перерегистрации); не вышло — честный отказ БЕЗ
+        # сноса туннеля (ядро ещё держит живую сессию).
+        ok_keys, why_bad = _conf_keys_valid()
+        if not ok_keys:
+            fixed, fix_msg = _rebuild_conf_from_profile()
+            if fixed:
+                rep["conf_preflight"] = f"rebuilt: {fix_msg} (причина: {why_bad})"
+                _log("WARN", f"[{reason}] конф повреждён ({why_bad}) — {fix_msg}")
+            else:
+                rep["conf_preflight"] = f"unrepairable: {fix_msg} (причина: {why_bad})"
+                rep["errors"].append(f"конф повреждён ({why_bad}), пересборка из "
+                                     f"профиля не удалась ({fix_msg}) — лечение "
+                                     "отменено, туннель не тронут")
+                _log("ERROR", f"[{reason}] {rep['errors'][-1]}")
+                return rep
+
         st["state"] = "healing"
         _state_save(st)
         cands = _collect_candidates(cfg)

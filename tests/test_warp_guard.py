@@ -36,6 +36,25 @@ from unittest.mock import MagicMock, patch
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
+# Детерминированные валидные ключи-фикстуры (32 байта base64, НЕ секреты):
+# пред-полёт стража проверяет именно «base64-ключ 32 байт», поэтому фикстуры
+# обязаны быть длино-валидными, но синтетическими.
+import base64 as _b64
+VALID_PRIV = _b64.b64encode(b"A" * 32).decode()
+VALID_PUB = _b64.b64encode(b"B" * 32).decode()
+# Фикстурный мусор как в инциденте 29.12 (43 символа — wg отклоняет):
+FIXTURE_JUNK_PUB = "FIXTUREPUBLICKEYwarpooltesttesttesttesttes="
+VALID_CONF_TMPL = """[Interface]
+PrivateKey = %(priv)s
+Address = 172.16.0.2/32
+Table = off
+
+[Peer]
+PublicKey = %(pub)s
+AllowedIPs = 0.0.0.0/0
+Endpoint = %(ep)s
+"""
+
 
 def _setup_core_in_sysmodules():
     core_path = _PROJECT_ROOT / "chimera" / "_core.py"
@@ -79,6 +98,9 @@ class WarpGuardBase(unittest.TestCase):
             patch.object(wg, "WARP_GUARD_LOG_FILE", Path(self.tmp) / "guard.log"),
             patch.object(wg, "WARP_GUARD_CRON_FILE", Path(self.tmp) / "cron.d" / "chimera-warp-guard"),
             patch.object(wg, "WARP_GUARD_CRON_SCRIPT", Path(self.tmp) / "bin" / "chimera-warp-guard.sh"),
+            # wgcf-профиль самолечения — только tmp (прод-путь невидим изоляцией
+            # и не должен читаться тестами)
+            patch.object(wg, "WARP_GUARD_WGCF_PROFILE", Path(self.tmp) / "wgcf-profile.conf"),
         ]
         for p in self._patches:
             p.start()
@@ -91,6 +113,14 @@ class WarpGuardBase(unittest.TestCase):
             patch.object(self.warp_mod, "_warp_service_active", return_value=active),
             patch.object(self.warp_mod, "_ext_state_load",
                          return_value={"warp_active_routes": list(routes)}),
+            # пред-полёт стража: валидные ключи по умолчанию (конф здоров —
+            # лечение идёт как раньше); тесты битого конфа переопределяют
+            patch.object(self.warp_mod, "_parse_wg_config_fields",
+                         return_value={"private_key": VALID_PRIV,
+                                       "public_key": VALID_PUB,
+                                       "endpoint": endpoint, "address": [],
+                                       "keepalive": "25", "mtu": None,
+                                       "dns": None}),
         ]
         for p in patches:
             p.start()
@@ -398,6 +428,140 @@ class TestCollectCandidates(WarpGuardBase):
         eps = [c["endpoint"] for c in cands]
         self.assertIn("172.65.4.10:500", eps)
         self.assertNotIn("162.159.192.1:2408", eps)   # текущий — не кандидат
+
+    def test_engine_report_working_bypasses_tcp_gate(self):
+        """Инцидент 29.12: рабочие TCP-слепые endpoints (пулы 8.x warpscout)
+        доходят до кандидатов ТОЛЬКО через отчёт движка (handshake-верификация):
+        TCP-зонд им не нужен и вреден. TCP-мёртвые скан-строки отсеиваются,
+        engine-строки живут и сортируются по настоящему туннельному RTT."""
+        self._mock_warp(endpoint="162.159.192.1:2408", routes=())
+        from chimera.modules import warp_endpoint_health as eng_mod
+        cfg = self.wg.load_cfg()
+        probed = []
+
+        def fake_probe(ep):
+            probed.append(ep)
+            return {"endpoint": ep, "tcp_ok": False, "icmp_ok": False, "rtt_ms": None}
+
+        with patch.object(self.warp_mod, "_scan_warp_endpoints",
+                          return_value=[{"endpoint": "172.65.32.10:500",
+                                         "rtt_ms": 39.0, "tcp_ok": True}]), \
+             patch.object(self.warp_mod, "_endpoint_cache_load",
+                          return_value={"endpoints": []}), \
+             patch.object(self.warp_mod, "_endpoint_history_load", return_value=[]), \
+             patch.object(self.warp_mod, "WARP_FALLBACK_ENDPOINTS",
+                          ("198.51.100.20:8601",)), \
+             patch.object(self.warp_mod, "_probe_single_endpoint",
+                          side_effect=fake_probe), \
+             patch.object(eng_mod, "state_load", return_value={"report": [
+                 {"endpoint": "198.51.100.10:928", "verdict": "working",
+                  "rtt_ms": 41.8, "loss_pct": 0.0, "score": 84.2},
+                 {"endpoint": "172.65.4.231:8662", "verdict": "dead",
+                  "rtt_ms": None, "loss_pct": 100.0, "score": 0.0},
+             ]}):
+            cands = self.wg._collect_candidates(cfg)
+        eps = [c["endpoint"] for c in cands]
+        # engine-строка working прошла МИМО TCP-гейта
+        self.assertIn("198.51.100.10:928", eps)
+        self.assertEqual([c for c in cands if c["endpoint"] == "198.51.100.10:928"][0]["src"],
+                         "engine")
+        # TCP-мёртвая строка движка (dead) не кандидат; TCP-зонд не тратился
+        # на engine-строки вовсе
+        self.assertNotIn("172.65.4.231:8662", eps)
+        self.assertNotIn("198.51.100.10:928", probed)
+        # TCP-мёртвый fallback отсеян зондом как раньше; TCP-живой скан — на месте
+        self.assertNotIn("198.51.100.20:8601", eps)
+        self.assertIn("172.65.32.10:500", eps)
+        # сорт по RTT: TCP-скан (39) впереди engine (41.8)
+        self.assertEqual(eps, ["172.65.32.10:500", "198.51.100.10:928"])
+
+
+class TestConfPreflight(WarpGuardBase):
+    """Пред-полёт стража: битый конф (фикстурные ключи) запрещает снос
+    туннеля; самолечение — каноническая пересборка из wgcf-профиля."""
+
+    def _cfg(self):
+        return dict(self.wg.DEFAULT_CFG)
+
+    def test_text_validator(self):
+        good = VALID_CONF_TMPL % {"priv": VALID_PRIV, "pub": VALID_PUB,
+                                  "ep": "162.159.192.1:2408"}
+        self.assertEqual(self.wg._conf_keys_valid_text(good), (True, ""))
+        bad = VALID_CONF_TMPL % {"priv": VALID_PRIV, "pub": FIXTURE_JUNK_PUB,
+                                 "ep": "162.159.192.1:2408"}
+        ok, why = self.wg._conf_keys_valid_text(bad)
+        self.assertFalse(ok)
+        self.assertIn("PublicKey", why)
+        truncated = good.replace(VALID_PUB, VALID_PUB[:40])  # 42 символа
+        ok, why = self.wg._conf_keys_valid_text(truncated)
+        self.assertFalse(ok)
+        self.assertIn("PublicKey", why)
+
+    def test_invalid_conf_aborts_without_teardown(self):
+        """Битый конф + профиль недоступен → лечение отменено, смена endpoint
+        НЕ вызывается (туннель с живой сессией в ядре не роняем)."""
+        conf_path = Path(self.tmp) / "wg-warp.conf"
+        conf_path.write_text(VALID_CONF_TMPL % {"priv": VALID_PRIV,
+                                                "pub": FIXTURE_JUNK_PUB,
+                                                "ep": "162.159.192.1:2408"})
+        # WARP_GUARD_WGCF_PROFILE уже указывает на отсутствующий tmp-файл
+        change = MagicMock(return_value=True)
+        st = {"ticks": [], "recent_fail": [], "events": [], "heal_history": []}
+        with patch.object(self.warp_mod, "WG_CONFIG", conf_path), \
+             patch.object(self.warp_mod, "_get_warp_endpoint_full",
+                          return_value="162.159.192.1:2408"), \
+             patch.object(self.warp_mod, "_change_warp_endpoint", change), \
+             patch.object(self.wg, "_snapshot", return_value=None):
+            rep = self.wg._heal(self._cfg(), st, dry_run=False, reason="test")
+        self.assertFalse(rep["healed"])
+        self.assertTrue(rep["conf_preflight"].startswith("unrepairable"))
+        self.assertTrue(any("туннель не тронут" in e for e in rep["errors"]))
+        change.assert_not_called()          # деструктив не случился
+        self.assertIsNone(st.get("state"))  # healing не выставлен
+
+    def test_preflight_rebuilds_conf_from_profile(self):
+        """Битый конф + живой профиль → каноническая пересборка (Table=off,
+        keepalive, endpoint сохранён) → лечение продолжается."""
+        conf_path = Path(self.tmp) / "wg-warp.conf"
+        conf_path.write_text(VALID_CONF_TMPL % {"priv": VALID_PRIV,
+                                                "pub": FIXTURE_JUNK_PUB,
+                                                "ep": "198.51.100.10:928"})
+        profile_path = Path(self.tmp) / "wgcf-profile.conf"
+        profile_path.write_text(
+            "[Interface]\n"
+            "PrivateKey = %s\n"
+            "Address = 172.16.0.2/32\n"
+            "DNS = 1.1.1.1\n"
+            "\n[Peer]\n"
+            "PublicKey = %s\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+            "Endpoint = engage.cloudflareclient.com:2408\n" % (VALID_PRIV, VALID_PUB))
+        st = {"ticks": [], "recent_fail": [], "events": [], "heal_history": []}
+        with patch.object(self.warp_mod, "WG_CONFIG", conf_path), \
+             patch.object(self.warp_mod, "_get_warp_endpoint_full",
+                          return_value="198.51.100.10:928"), \
+             patch.object(self.wg, "_snapshot", return_value=None), \
+             patch.object(self.wg, "_collect_candidates", return_value=[]):
+            rep = self.wg._heal(self._cfg(), st, dry_run=False, reason="test")
+        self.assertTrue(rep["conf_preflight"].startswith("rebuilt"))
+        rebuilt = conf_path.read_text()
+        self.assertIn("PublicKey = %s" % VALID_PUB, rebuilt)
+        self.assertIn("Table = off", rebuilt)          # канон install_warp
+        self.assertIn("Endpoint = 198.51.100.10:928", rebuilt)  # endpoint сохранён
+        self.assertNotIn("DNS =", rebuilt)             # DNS убирается каноном
+        self.assertIn("PersistentKeepalive", rebuilt)
+
+    def test_dry_run_reports_conf_state_without_writes(self):
+        """Dry-run: состояние конфа в отчёте, записей нет."""
+        self._mock_warp(endpoint="162.159.192.1:2408", routes=())
+        cfg = self.wg.load_cfg()
+        st = {"ticks": [], "recent_fail": [], "events": [], "heal_history": []}
+        with patch.object(self.warp_mod, "_change_warp_endpoint") as change, \
+             patch.object(self.wg, "_collect_candidates", return_value=[]):
+            rep = self.wg._heal(cfg, st, dry_run=True, reason="test")
+        self.assertTrue(rep["plan_only"])
+        self.assertEqual(rep["conf_preflight"], "ok")
+        change.assert_not_called()
 
 
 class TestHealGate(WarpGuardBase):

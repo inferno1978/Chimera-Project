@@ -270,6 +270,11 @@ class TestEnvIsolation(unittest.TestCase):
             "assert '/var/lib/xray-installer' in _DEFAULT_PREFIXES\n"
             "assert '/etc/xray' in _DEFAULT_PREFIXES\n"
             "assert '/opt/chimera' in _DEFAULT_PREFIXES\n"
+            # FIX 29.12.2026: прод-конфы WireGuard/WARP — инцидент с фикстурными
+            # ключами в реальном wg-warp.conf на живой ноде (тесты 23.12 писали
+            # слоты/pool-bak в прод-каталог; ночная смена endpoint стражем
+            # уронила туннель на битом PublicKey)
+            "assert '/etc/wireguard' in _DEFAULT_PREFIXES\n"
             "print('OK-DEFAULTS')\n"
         )
         env = dict(os.environ)
@@ -277,6 +282,32 @@ class TestEnvIsolation(unittest.TestCase):
         rc, out = self._run(code, extra_env={"CHIMERA_TEST_ISOLATE_PREFIXES": ""})
         self.assertEqual(rc, 0, out)
         self.assertIn("OK-DEFAULTS", out)
+
+    def test_wireguard_conf_invisible_to_tests(self):
+        """/etc/wireguard невидим под изоляцией на живой ноде: чтение/запись
+        реального wg-warp.conf из тестового процесса → ENOENT (фикстуры
+        обязаны жить в tmp — канон test_warp_pool: patch.object констант)."""
+        code = (
+            "import pathlib\n"
+            "p = pathlib.Path('/etc/wireguard/wg-warp.conf')\n"
+            "assert not p.exists(), 'прод-конф виден тестам!'\n"
+            "try:\n"
+            "    p.read_text()\n"
+            "    raise SystemExit('READ-WENT-THROUGH')\n"
+            "except FileNotFoundError:\n"
+            "    pass\n"
+            "try:\n"
+            "    p.write_text('мусор')\n"
+            "    raise SystemExit('WRITE-WENT-THROUGH')\n"
+            "except (FileNotFoundError, OSError):\n"
+            "    pass\n"
+            "print('OK-WIREGUARD-ISOLATED')\n"
+        )
+        env = dict(os.environ)
+        env.pop("CHIMERA_TEST_ISOLATE_PREFIXES", None)
+        rc, out = self._run(code, extra_env={"CHIMERA_TEST_ISOLATE_PREFIXES": ""})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK-WIREGUARD-ISOLATED", out)
 
     # ── 9. авто-режим tests/__init__.py (инцидент 13.12: голый прогон) ────
     def _import_tests_pkg(self, isolate_env, fake_runner):
