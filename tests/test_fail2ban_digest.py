@@ -342,10 +342,10 @@ class _DigestBehaviorBase(unittest.TestCase):
         base = int(datetime.now().timestamp()) - 3600
         if entries is None:
             entries = [
-                ("58.141.23.1", "sshd"), ("58.141.23.1", "sshd"),
-                ("58.141.23.1", "sshd"),
-                ("58.141.23.9", "xray-reality"),
-                ("58.141.23.9", "xray-reality"),
+                ("198.51.100.1", "sshd"), ("198.51.100.1", "sshd"),
+                ("198.51.100.1", "sshd"),
+                ("198.51.100.9", "xray-reality"),
+                ("198.51.100.9", "xray-reality"),
                 ("2001:db8:abcd::1", "sshd"),
             ]
         lines = [json.dumps({"ts": base + i * 60, "ip": ip, "jail": jail})
@@ -570,10 +570,10 @@ class TestDigestRendering(_DigestBehaviorBase):
         self.assertIn("sshd", text)              # 4 бана
         self.assertIn("xray-reality", text)     # 2 бана
         self.assertIn("Топ подсети (/24 v4, /48 v6):", text)
-        self.assertIn("58.141.23.0/24", text)    # 5 банов подсетью
+        self.assertIn("198.51.100.0/24", text)    # 5 банов подсетью
         self.assertIn("2001:db8:abcd::/48", text)
         self.assertIn("Топ IP (повторы):", text)
-        self.assertIn("58.141.23.1", text)
+        self.assertIn("198.51.100.1", text)
         self.assertIn("×3", text)                # повторы топ-IP
 
     def test_box_alignment_display_width(self):
@@ -601,7 +601,7 @@ class TestDigestRendering(_DigestBehaviorBase):
         self.assertIn("🇳🇱", text)
         # кеш общий с notify-скриптом: топ-IP записан в geo-кеш
         cache = json.loads(self._ns["GEO_CACHE"].read_text())
-        self.assertIn("58.141.23.1", cache)
+        self.assertIn("198.51.100.1", cache)
 
     def test_geo_off_no_lookup(self):
         """geo=false → ни флага, ни запроса к ip-api.com."""
@@ -674,12 +674,12 @@ class TestDigestRendering(_DigestBehaviorBase):
         self._tg_cfg(digest_cfg={"subnet_v4": 16})
         base = int(datetime.now().timestamp()) - 600
         lines = [json.dumps({"ts": base + i, "ip": ip, "jail": "sshd"})
-                 for i, ip in enumerate(["58.141.23.1", "58.141.99.7"])]
+                 for i, ip in enumerate(["172.16.23.1", "172.16.99.7"])]
         self._ns["JOURNAL_FILE"].write_text("\n".join(lines) + "\n")
         fp = self._fake_subprocess()
         self._run_main()
         text = self._sent_text(fp)
-        self.assertIn("58.141.0.0/16", text)
+        self.assertIn("172.16.0.0/16", text)
 
     def test_header_canon_node_identity(self):
         _DT._now = datetime.now().replace(hour=10, minute=0,
