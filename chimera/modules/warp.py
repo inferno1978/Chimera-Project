@@ -3440,6 +3440,24 @@ def _restore_endpoint_backup() -> bool:
     return _warp_service_active()
 
 
+def _ssh_routes_bypass_tunnel() -> bool:
+    """True, если маршруты всех живых SSH-сессий НЕ проходят через wg-warp
+    (или живых SSH-сессий нет вовсе). Гейт авто-подтверждения commit-confirm
+    в неинтерактивном пути _change_warp_endpoint(interactive=False):
+    человек в cron-процессе подтвердить не может, поэтому критерий «SSH не
+    оборвёт» проверяется машиной — по тем же peer-IP, что собирает
+    _live_ssh_peer_ips() (env → ss → who, только IPv4: split-default не
+    трогает v6-маршрутизацию)."""
+    peers = _live_ssh_peer_ips()
+    if not peers:
+        return True
+    for ip in peers:
+        r = _run(["ip", "route", "get", ip], capture=True, quiet=True, check=False)
+        if WG_INTERFACE in (r.stdout or ""):
+            return False
+    return True
+
+
 # =============================================================================
 #  ENDPOINT WARP — СМЕНА ENDPOINT (п.8 ТЗ)
 # =============================================================================
@@ -3560,8 +3578,13 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
     _warp_service_name) — единственное разрешённое исключение из правила
     "переключение без рестарта" (УТ-1). Идемпотентна: повторное применение
     того же Endpoint — no-op с True. interactive=False — вызов из фонового
-    монитора движка: без вопросов в input(), режим FULL — честный отказ
-    (менять точку выхода всего трафика без человека монитор не имеет права).
+    контура (монитор движка / warp_guard): без вопросов в input().
+    Режим FULL при interactive=False разрешён ТОЛЬКО стражу туннеля
+    (warp_guard, решение владельца 28.12.2026 об автоматической гигиене
+    при деградации): подтверждение человека заменяют commit-confirm
+    watchdog (встаёт ДО применения маршрутов) + машина-проверка
+    _ssh_routes_bypass_tunnel; при любом сомнении watchdog доживает и
+    откатывает Endpoint и маршруты сам.
 
     bug 1.4 + движок-first (ENGINE-B1) — семантика проверки ДО применения:
       • Этап 1 (дёшево): RTT-кандидат из сканера/кэша (если известен) —
@@ -3586,6 +3609,15 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
     Точная причина неудачи применения (config write / wg-quick /
     handshake timeout) различается в сообщениях — не безликое «не
     подтверждено».
+
+    interactive=True (по умолчанию) — прежнее поведение меню: подтверждение
+    перед сменой FULL + commit-confirm подтверждение SSH человеком.
+    interactive=False — неинтерактивный путь для cron/стража (warp_guard):
+    подтверждения человеком НЕТ, его заменяют (а) безусловный commit-confirm
+    watchdog, который при любой беде сам откатит Endpoint и маршруты, и
+    (б) автоматическое снятие watchdog'а — только если handshake через новый
+    endpoint подтверждён (проверен ниже по прежнему пути) и маршруты живых
+    SSH-сессий не проходят через wg-warp (_ssh_routes_bypass_tunnel).
 
     ЗАЩИТА SSH (приоритет №1): SSH-клиент защищён отдельным host-маршрутом
     через orig_gw/orig_if (см. _warp_apply_full_mode) — этот маршрут НЕ
@@ -3683,15 +3715,19 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
     custom_domains = _state_get("WARP_CUSTOM_DOMAINS", [])
 
     if mode == MODE_FULL:
-        if not interactive:
-            warn("Активен режим FULL — автоматическая смена Endpoint запрещена "
-                 "(только вручную, с подтверждением).")
-            return False
-        warn("Активен режим FULL — смена Endpoint меняет точку выхода ВСЕГО трафика "
-             "и может вызвать кратковременное прерывание связи на несколько секунд.")
-        if input(f"{YELLOW}Продолжить смену Endpoint? [y/N]:{NC} ").strip().lower() != "y":
-            info("Смена Endpoint отменена.")
-            return False
+        if interactive:
+            warn("Активен режим FULL — смена Endpoint меняет точку выхода ВСЕГО трафика "
+                 "и может вызвать кратковременное прерывание связи на несколько секунд.")
+            if input(f"{YELLOW}Продолжить смену Endpoint? [y/N]:{NC} ").strip().lower() != "y":
+                info("Смена Endpoint отменена.")
+                return False
+        else:
+            # Неинтерактивный FULL разрешён ТОЛЬКО стражу туннеля (warp_guard):
+            # решение владельца 28.12.2026 об автоматической гигиене при
+            # деградации. Подтверждение человека заменяют commit-confirm
+            # watchdog + машина-проверка SSH (см. докстринг).
+            info("Неинтерактивный режим (cron/страж): подтверждение FULL заменяет "
+                 f"commit-confirm автооткат ({COMMIT_CONFIRM_TIMEOUT} сек).")
 
     old_conf = WG_CONFIG.read_text()
     new_conf = re.sub(r"^Endpoint\s*=\s*\S+", f"Endpoint = {new_endpoint}", old_conf, flags=re.MULTILINE)
@@ -3780,15 +3816,33 @@ def _change_warp_endpoint(new_endpoint: str, rtt_ms: Optional[float] = None,
         _apply_mode(mode, ssh_ip, custom_ips, custom_domains)
 
     if mode == MODE_FULL and watchdog_armed:
-        info(f"Маршруты переприменены. Если связь жива — подтвердите в течение "
-             f"{COMMIT_CONFIRM_TIMEOUT} сек. Если нет — автооткат восстановит и Endpoint, "
-             f"и маршруты сам, без вашего участия.")
-        if _confirm_with_timeout(f"{YELLOW}SSH работает? Подтвердите [y/N]:{NC} ", COMMIT_CONFIRM_TIMEOUT):
-            _cancel_rollback_watchdog()
+        if interactive:
+            info(f"Маршруты переприменены. Если связь жива — подтвердите в течение "
+                 f"{COMMIT_CONFIRM_TIMEOUT} сек. Если нет — автооткат восстановит и Endpoint, "
+                 f"и маршруты сам, без вашего участия.")
+            if _confirm_with_timeout(f"{YELLOW}SSH работает? Подтвердите [y/N]:{NC} ", COMMIT_CONFIRM_TIMEOUT):
+                _cancel_rollback_watchdog()
+            else:
+                warn(f"Подтверждение не получено — в течение {COMMIT_CONFIRM_TIMEOUT} сек "
+                     f"сработает автоматический откат (Endpoint + маршруты), SSH будет восстановлен.")
+                return False
         else:
-            warn(f"Подтверждение не получено — в течение {COMMIT_CONFIRM_TIMEOUT} сек "
-                 f"сработает автоматический откат (Endpoint + маршруты), SSH будет восстановлен.")
-            return False
+            # Неинтерактивный путь: подтверждение — автоматическое и БЫСТРОЕ,
+            # пока жив таймер commit-confirm: handshake уже проверен выше
+            # (healthy), здесь проверяем только маршруты живых SSH-сессий.
+            # Пост-проверку качества нового endpoint'а ведёт сам вызывающий
+            # (warp_guard._heal): плохой кандидат он откатит и возьмёт следующий.
+            ssh_ok = _ssh_routes_bypass_tunnel()
+            if ssh_ok:
+                _cancel_rollback_watchdog()
+                info("Неинтерактивное подтверждение: handshake жив (проверен выше), "
+                     "маршруты живых SSH-сессий мимо wg-warp — watchdog снят.")
+            else:
+                warn("Неинтерактивное подтверждение не пройдено: маршрут живой "
+                     "SSH-сессии проходит через wg-warp — в течение "
+                     f"{COMMIT_CONFIRM_TIMEOUT} сек сработает автооткат "
+                     "(Endpoint + маршруты).")
+                return False
 
     # ── [POST-APPLY] нода выхода (colo) + MTProto-проверка Telegram ──
     # Порт идей warpscout/warpscout-tg: handshake жив, но где мы выходим?
@@ -5837,6 +5891,9 @@ def do_manage_warp() -> None:
                      f"  handshake под DPI)")
             _box_row(f"  {GREEN}15{NC}  Движок здоровья эндпоинтов (монитор/журнал)"
                      f"  {YELLOW}[{'cron' if _health_cron_installed() else 'выкл'}]{NC}")
+            guard_on = Path("/etc/cron.d/chimera-warp-guard").exists()
+            _box_row(f"  {GREEN}16{NC}  Страж туннеля WARP — гигиена при деградации"
+                     f"  {YELLOW}[{'вкл' if guard_on else 'выкл'}]{NC}")
         _box_row()
         _box_row(f"  {RED}0{NC}  ← Назад")
         _box_bottom()
@@ -5944,6 +6001,12 @@ def do_manage_warp() -> None:
 
         elif ch == "15" and installed:
             _menu_health_engine()
+
+        elif ch == "16" and installed:
+            # Ленивый импорт по паттерну v6_adaptive/geo_guard: меню WARP не
+            # должно тянуть стража при каждом рендере.
+            from chimera.modules.warp_guard import do_warp_guard_menu
+            do_warp_guard_menu()
 
         else:
             warn("Неверный выбор.")

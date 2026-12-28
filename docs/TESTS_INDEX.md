@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **382** (гейт-манифест: **382**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **383** (гейт-манифест: **383**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -171,6 +171,27 @@
 | [`test_updater.py`](../tests/test_updater.py) | Unit-тесты модуля самообновления Chimera (chimera/modules/updater.py). | ✓ |
 | [`test_updater_heal.py`](../tests/test_updater_heal.py) | Интеграционные тесты автолечения автоапдейтера Chimera | ✓ |
 
+## Cloudflare WARP (16)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_warp.py`](../tests/test_warp.py) | Unit-тесты для chimera/modules/warp.py. | ✓ |
+| [`test_warp_awg.py`](../tests/test_warp_awg.py) | Unit-тесты транспорта WARP-over-AmneziaWG (chimera/modules/warp_awg.py) + | ✓ |
+| [`test_warp_curated_lists.py`](../tests/test_warp_curated_lists.py) | Unit-тесты для chimera/modules/warp_curated_lists.py. | ✓ |
+| [`test_warp_endpoint_health.py`](../tests/test_warp_endpoint_health.py) | Unit-тесты движка слоёных вердиктов здоровья WARP-эндпоинтов | ✓ |
+| [`test_warp_exit_guard.py`](../tests/test_warp_exit_guard.py) | Unit-тесты для chimera/modules/warp_exit_guard.py — Exit-WARP Guard, автопилот | ✓ |
+| [`test_warp_exit_memory.py`](../tests/test_warp_exit_memory.py) | Unit-тесты для chimera/modules/warp_exit_memory.py — анти-флаппер ротаций | ✓ |
+| [`test_warp_exit_toggle.py`](../tests/test_warp_exit_toggle.py) | Unit-тесты для chimera/modules/warp_exit_toggle.py — тумблер фичи «Exit за | ✓ |
+| [`test_warp_flow_prompts.py`](../tests/test_warp_flow_prompts.py) | Unit-тесты для prompt_warp_choice() + _warp_prompt_ipv4() из | ✓ |
+| [`test_warp_guard.py`](../tests/test_warp_guard.py) | Unit-тесты для chimera/modules/warp_guard.py + неинтерактивный путь | ✓ |
+| [`test_warp_install.py`](../tests/test_warp_install.py) | Unit-тесты установки/удаления WARP (warp.install_warp / uninstall_warp): | ✓ |
+| [`test_warp_pool.py`](../tests/test_warp_pool.py) | Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.py). | ✓ |
+| [`test_warp_remote.py`](../tests/test_warp_remote.py) | Unit-тесты для chimera/modules/warp_remote.py (Flow 16.12.2026 — «Exit за | ✓ |
+| [`test_warp_scan_pools.py`](../tests/test_warp_scan_pools.py) | Unit-тесты автообновления пулов сканирования WARP из warpscout | ✓ |
+| [`test_warp_ssh_guard.py`](../tests/test_warp_ssh_guard.py) | Unit-тесты защиты SSH в chimera/modules/warp.py (живой кейс окт.2026 №12: | ✓ |
+| [`test_warp_subnet_table.py`](../tests/test_warp_subnet_table.py) | Unit-тесты «таблицы подсетей» — warpscout-дашборда Chimera | ✓ |
+| [`test_warp_telegram_probe.py`](../tests/test_warp_telegram_probe.py) | Unit-тесты интеграции идей warpscout / warpscout-tg в WARP-модуль Chimera. | ✓ |
+
 ## WPP: веб-панели и REST API (15)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -230,26 +251,6 @@
 | [`test_mieru_phantom_users.py`](../tests/test_mieru_phantom_users.py) | Тесты фикса «фантомы Mieru» (инцидент 08.12.2026). | ✓ |
 | [`test_mieru_stats.py`](../tests/test_mieru_stats.py) | Unit-тесты для chimera/modules/mieru_stats.py. | ✓ |
 | [`test_mieru_traffic_presets.py`](../tests/test_mieru_traffic_presets.py) | Unit-тесты для chimera/modules/mieru_traffic_presets.py. | ✓ |
-
-## Cloudflare WARP (15)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_warp.py`](../tests/test_warp.py) | Unit-тесты для chimera/modules/warp.py. | ✓ |
-| [`test_warp_awg.py`](../tests/test_warp_awg.py) | Unit-тесты транспорта WARP-over-AmneziaWG (chimera/modules/warp_awg.py) + | ✓ |
-| [`test_warp_curated_lists.py`](../tests/test_warp_curated_lists.py) | Unit-тесты для chimera/modules/warp_curated_lists.py. | ✓ |
-| [`test_warp_endpoint_health.py`](../tests/test_warp_endpoint_health.py) | Unit-тесты движка слоёных вердиктов здоровья WARP-эндпоинтов | ✓ |
-| [`test_warp_exit_guard.py`](../tests/test_warp_exit_guard.py) | Unit-тесты для chimera/modules/warp_exit_guard.py — Exit-WARP Guard, автопилот | ✓ |
-| [`test_warp_exit_memory.py`](../tests/test_warp_exit_memory.py) | Unit-тесты для chimera/modules/warp_exit_memory.py — анти-флаппер ротаций | ✓ |
-| [`test_warp_exit_toggle.py`](../tests/test_warp_exit_toggle.py) | Unit-тесты для chimera/modules/warp_exit_toggle.py — тумблер фичи «Exit за | ✓ |
-| [`test_warp_flow_prompts.py`](../tests/test_warp_flow_prompts.py) | Unit-тесты для prompt_warp_choice() + _warp_prompt_ipv4() из | ✓ |
-| [`test_warp_install.py`](../tests/test_warp_install.py) | Unit-тесты установки/удаления WARP (warp.install_warp / uninstall_warp): | ✓ |
-| [`test_warp_pool.py`](../tests/test_warp_pool.py) | Unit-тесты пула регистраций WARP (chimera/modules/warp_pool.py). | ✓ |
-| [`test_warp_remote.py`](../tests/test_warp_remote.py) | Unit-тесты для chimera/modules/warp_remote.py (Flow 16.12.2026 — «Exit за | ✓ |
-| [`test_warp_scan_pools.py`](../tests/test_warp_scan_pools.py) | Unit-тесты автообновления пулов сканирования WARP из warpscout | ✓ |
-| [`test_warp_ssh_guard.py`](../tests/test_warp_ssh_guard.py) | Unit-тесты защиты SSH в chimera/modules/warp.py (живой кейс окт.2026 №12: | ✓ |
-| [`test_warp_subnet_table.py`](../tests/test_warp_subnet_table.py) | Unit-тесты «таблицы подсетей» — warpscout-дашборда Chimera | ✓ |
-| [`test_warp_telegram_probe.py`](../tests/test_warp_telegram_probe.py) | Unit-тесты интеграции идей warpscout / warpscout-tg в WARP-модуль Chimera. | ✓ |
 
 ## Прочее (14)
 

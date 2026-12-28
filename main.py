@@ -334,6 +334,22 @@ if any(a in sys.argv for a in ("--geo-guard", "--geo-guard-check",
     from chimera.modules.geo_guard import cli_main as _gg_cli_main
     sys.exit(_gg_cli_main(sys.argv[1:]))
 
+# --- WARP Guard: страж туннеля WARP (деградация → гигиена → новый endpoint) ---
+# --warp-guard            — TUI-меню (WARP → 11 Страж туннеля)
+# --warp-guard-check      — тик: пробы через туннель + оценка окна (без действий)
+# --warp-guard-heal       — тик + пересборка при деградации [--dry-run]
+# --warp-guard-status     — сводка из state (без проб/TG/журнала)
+# --warp-guard-install    — поставить cron-расписание (режим auto)
+# --warp-guard-uninstall  — снять расписание
+if any(a in sys.argv for a in ("--warp-guard", "--warp-guard-check",
+                               "--warp-guard-heal", "--warp-guard-status",
+                               "--warp-guard-install", "--warp-guard-uninstall")):
+    if os.geteuid() != 0:
+        print("ERROR: требуются права root", file=sys.stderr)
+        sys.exit(1)
+    from chimera.modules.warp_guard import cli_main as _wg_cli_main
+    sys.exit(_wg_cli_main(sys.argv[1:]))
+
 # --- Быстрый статус без меню ---
 if "--status" in sys.argv:
     _init_pkg_mgr()

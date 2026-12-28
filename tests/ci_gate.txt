@@ -1,3 +1,32 @@
+# v54: +57 тестов (+1 модуль) — feat(warp_guard): страж туннеля WARP —
+# мониторинг качества через туннель (TTFB/handshake/DNS, опц. MTProto 5 ДЦ),
+# «критическая масса» деградации в скользящем окне (гистерезис, кулдаун,
+# лимит/час), полная гигиена с неинтерактивной сменой endpoint (прецедент
+# флапов exit-нод 12.2026: деградация Cloudflare-эджа лечилась руками).
+# НОВЫЙ модуль: test_warp_guard (+57: DEFAULT_CFG/load_cfg/save_cfg —
+# слияние/санитизация/границы, отсутствие перерегистрации wgcf by design
+# (429); count_flaps/evaluate_window — провальные/медленные тики, флапы
+# handshake, NO_DATA; _pick_probe_target — FULL (CF probe_ip) vs
+# SELECTIVE (/32 и самый узкий CIDR) vs нет маршрутов; probe_tick —
+# warp=on обязателен в FULL, мёртвый handshake, service down, slow по
+# латентности и по DNS (кейс «6 дней UP при секундном DNS»);
+# _trace_via_tunnel — парсинг ip/colo/loc/warp; _collect_candidates —
+# скан+кэш+история+fallback, исключение текущего/недавних провалов,
+# сорт по RTT, потолок, фолбэк при смерти скана; _heal_gate — кулдаун/
+# лимит/force; _heal — dry-run план, успех с первого кандидата, откат
+# плохого кандидата и победа следующего, отказ смены = recent_fail,
+# lock; _hygiene_sweep_routes — висячие v4 и v6 при мёртвой подложке;
+# run_once — SKIP, переход healthy→degraded (TG ровно один раз),
+# отсутствие спама в деградации, «нормализовался», check не лечит;
+# install/uninstall roundtrip, cli exit-коды; warp.py —
+# _change_warp_endpoint(interactive=False): input() запрещён, watchdog
+# снимается машиной при живом handshake и SSH мимо туннеля, при
+# ssh-bypass fail watchdog доживает; _ssh_routes_bypass_tunnel;
+# интеграция с движком-first: консультация warp_endpoint_health внутри
+# смены endpoint остаётся, страж получает её бесплатно).
+# Смежные: test_warp + test_warp_subnet_table + test_warp_scan_pools +
+# test_warp_ssh_guard + test_warp_curated_lists + test_warp_install —
+# регресс после ребейза на апстрим с warp_pool/exit_memory/ai_probe.
 # v53: +10 тестов — fix(awg-cascade-policy): self-heal policy-routing
 # правил fwmark→table — потеря правил НЕВИДИМА для health-чеков (инцидент
 # entry-ноды msk 91.224.x 22-26.12.2026: «AWG-91 Cascade — Не отвечает»
@@ -1079,6 +1108,7 @@ tests.test_warp_exit_guard
 tests.test_warp_exit_memory
 tests.test_warp_exit_toggle
 tests.test_warp_flow_prompts
+tests.test_warp_guard
 tests.test_warp_install
 tests.test_warp_pool
 tests.test_warp_remote
