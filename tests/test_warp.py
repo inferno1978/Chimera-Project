@@ -43,6 +43,9 @@ Unit-тесты для chimera/modules/warp.py.
      вызывается; verify-after (туннель умер во время диагностики →
      endpoint_dead); _trace_exit_ip (парс ip= + warp=on); пункты меню
      WARP 11/12/13 (ленивые импорты подменю пула/памяти/пробы).
+ 12. Персистентность WARP_KEEPALIVE (меню 13): ключ в _WARP_STATE_MAP —
+     save пишет в state.json, load восстанавливает после «рестарта»,
+     отсутствие ключа в старом state → дефолт 25 без исключений.
 """
 from __future__ import annotations
 
@@ -200,6 +203,99 @@ class TestPersistentKeepalive(unittest.TestCase):
                        _b if k == "WARP_KEEPALIVE" else d):
                 v = persistent_keepalive()
                 self.assertIn(v, (0, 25, 65535))
+
+
+class TestWarpStateKeepalivePersist(unittest.TestCase):
+    """Меню WARP → 13 (PersistentKeepalive) обязано переживать рестарт
+    процесса: WARP_KEEPALIVE входит в _WARP_STATE_MAP — save пишет ключ
+    в state.json, load восстанавливает его в ядро. (Раньше пункт меню
+    делал _state_set + save, но маппинг ключ молча выкидывал — после
+    рестарта persistent_keepalive() возвращался к дефолту 25, а
+    warp_pool._build_conf_from_account ребилдил конфиги ротации с дефолтом
+    вместо пользовательского значения.)"""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        import chimera.modules.warp as w
+        self.w = w
+        self.core = sys.modules["chimera._core"]
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state_file = Path(self.tmp.name) / "state.json"
+        self.state_file.write_text("{}")
+        self.core.STATE_FILE = self.state_file
+
+    def test_keepalive_in_state_map(self):
+        # защита от «потеряли пару при будущем редактировании маппинга»
+        self.assertIn(("warp_keepalive", "WARP_KEEPALIVE"), self.w._WARP_STATE_MAP)
+
+    def test_save_persists_and_load_restores(self):
+        self.w._state_set("WARP_KEEPALIVE", 40)
+        self.w._warp_state_save_autonomously()
+        on_disk = json.loads(self.state_file.read_text())
+        self.assertEqual(on_disk.get("warp_keepalive"), 40)
+        # «новый процесс»: атрибут ядра забыт, state поднят с диска
+        delattr(self.core, "WARP_KEEPALIVE")
+        self.w._warp_state_load_autonomously()
+        self.assertEqual(self.w.persistent_keepalive(), 40)
+
+    def test_absent_key_falls_back_to_default(self):
+        # state без warp_keepalive (старые установки) — дефолт 25, без исключений
+        self.w._warp_state_load_autonomously()
+        self.assertEqual(self.w.persistent_keepalive(), self.w.WARP_KEEPALIVE_DEFAULT)
+
+
+class TestWarpStateLazyLoad(unittest.TestCase):
+    """Класс «save без load» (инцидент 29.12.2026): cron-процессы (страж,
+    exit-toggle) стартуют с дефолтами ядра — их save затирал диск:
+    warp_ssh_ip / warp_protect_ips владельца превращались в пустые значения
+    после каждого heal/apply, сделанного стражем. Первый доступ к state
+    (_state_get/_state_set) обязан поднять state.json с диска ДО мутации."""
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        import chimera.modules.warp as w
+        self.w = w
+        self.core = sys.modules["chimera._core"]
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state_file = Path(self.tmp.name) / "state.json"
+        self.core.STATE_FILE = self.state_file
+        # «свежий процесс»: ленивый флаг сброшен, глобали ядра — дефолты
+        self.w._STATE_LAZY_LOADED = False
+        self.addCleanup(setattr, self.w, "_STATE_LAZY_LOADED", False)
+
+    def test_set_loads_disk_state_before_mutation(self):
+        # на диске — состояние владельца; в памяти процесса — дефолты
+        self.state_file.write_text(json.dumps(
+            {"warp_ssh_ip": "203.0.113.7",
+             "warp_protect_ips": ["203.0.113.7"]}))
+        self.w._state_set("WARP_CONNECTED", True)
+        self.w._warp_state_save_autonomously()
+        on_disk = json.loads(self.state_file.read_text())
+        # мутация записана, соседние ключи НЕ затёрты дефолтами
+        self.assertEqual(on_disk.get("warp_connected"), True)
+        self.assertEqual(on_disk.get("warp_ssh_ip"), "203.0.113.7")
+        self.assertEqual(on_disk.get("warp_protect_ips"), ["203.0.113.7"])
+
+    def test_get_loads_disk_state(self):
+        self.state_file.write_text(json.dumps({"warp_mode": "selective"}))
+        self.assertEqual(self.w._state_get("WARP_MODE", ""), "selective")
+
+    def test_explicit_load_stays_idempotent(self):
+        # TUI/--sync/--auto-rollback вызывают load явно; повторный ленивый
+        # load поверх обязан дать те же значения
+        self.state_file.write_text(json.dumps({"warp_mode": "runet"}))
+        self.w._warp_state_load_autonomously()
+        self.w._state_get("WARP_MODE", "")
+        self.assertEqual(self.w._state_get("WARP_MODE", ""), "runet")
+
+    def test_broken_state_does_not_break_mutation(self):
+        self.state_file.write_text("{битый json")
+        # битый state не роняет ни мутацию, ни save (канон модуля)
+        self.w._state_set("WARP_CONNECTED", True)
+        self.w._warp_state_save_autonomously()
+        self.assertTrue(self.core.WARP_CONNECTED)
 
 
 class TestPromptSelectiveLists(unittest.TestCase):

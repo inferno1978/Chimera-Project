@@ -148,13 +148,52 @@ def _core_module():
     return importlib.import_module("chimera._core")
 
 
+# Ленивая загрузка state.json — один раз на процесс (см. ниже).
+_STATE_LAZY_LOADED = False
+
+
+def _ensure_state_loaded_once() -> None:
+    """Гарантирует, что глобали ядра WARP_* подняты с диска ДО первой
+    мутации/чтения состояния в ЭТОМ процессе.
+
+    ЗАЧЕМ (инцидент 29.12.2026, класс «save без load»): cron-процессы
+    (страж туннеля, exit-toggle, пул) стартуют с дефолтами ядра; их потоки
+    завершаются _warp_state_save_autonomously(), который пишет ВСЕ ключи
+    _WARP_STATE_MAP из глобалей — и без загрузки на диск попадали ДЕФОЛТЫ:
+    warp_ssh_ip / warp_protect_ips владельца затирались пустыми значениями
+    после каждого heal/apply, сделанного стражем (ядро-маршруты при этом
+    переживали всё — «самовосстановление» доступа владельца). Явный load
+    вызывали только do_manage_warp() / --sync / --auto-rollback; страж —
+    НЕТ. Теперь ЛЮБОЙ процесс видит дисковые значения до первой мутации:
+    _state_set поверх поднятого состояния меняет ровно свой ключ, save
+    пишет корректный слепок. Явные load в TUI/--sync/--auto-rollback не
+    ломаются (повторный load идемпотентен: те же значения с диска в те же
+    глобали). Битый/нечитаемый state не ломает мутацию — молча пропускаем
+    (канон модуля: сбой state — не причина падать)."""
+    global _STATE_LAZY_LOADED
+    if _STATE_LAZY_LOADED:
+        return
+    _STATE_LAZY_LOADED = True
+    try:
+        _warp_state_load_autonomously()
+    except Exception:  # noqa: BLE001 — state — зеркало, не источник истины
+        pass
+
+
 def _state_get(name: str, default=None):
-    """Читает глобаль WARP_* из _core.py (единственное реальное хранилище)."""
+    """Читает глобаль WARP_* из _core.py (единственное реальное хранилище).
+    Первый вызов в процессе поднимает state.json с диска (см.
+    _ensure_state_loaded_once)."""
+    _ensure_state_loaded_once()
     return getattr(_core_module(), name, default)
 
 
 def _state_set(name: str, value) -> None:
-    """Пишет глобаль WARP_* в _core.py (единственное реальное хранилище)."""
+    """Пишет глобаль WARP_* в _core.py (единственное реальное хранилище).
+    Первый вызов в процессе поднимает state.json с диска (см.
+    _ensure_state_loaded_once) — мутация ложится ПОВЕРХ дисковых значений,
+    а не поверх дефолтов свежего импорта."""
+    _ensure_state_loaded_once()
     setattr(_core_module(), name, value)
 
 
@@ -205,6 +244,13 @@ _WARP_STATE_MAP: tuple[tuple[str, str], ...] = (
     # разорвёт каскад). Персистентно: при следующем FULL из меню WARP
     # (без явного аргумента protect_ips) защита Entry-IP сохраняется.
     ("warp_protect_ips",    "WARP_PROTECT_IPS"),
+    # PersistentKeepalive (меню WARP → 13): без этой пары пункт меню делал
+    # _state_set + save, но маппинг молча выкидывал ключ — после рестарта
+    # процесса persistent_keepalive() возвращался к дефолту 25, а
+    # warp_pool._build_conf_from_account ребилдил конфиги ротации с дефолтом
+    # вместо пользовательского значения (сам wg-warp.conf значение хранил,
+    # но любой НОВЫЙ конфиг — установщик/ротация — брал дефолт).
+    ("warp_keepalive",      "WARP_KEEPALIVE"),
 )
 
 
