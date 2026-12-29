@@ -891,6 +891,148 @@ class TestRunOnce(WarpGuardBase):
         mtg.assert_called_once()         # деградация всё равно сигнализируется
 
 
+class TestWindowResetAfterHeal(WarpGuardBase):
+    """Регресс PL/NL 29.12.2026: успешная гигиена не должна сама себя
+    выносить в degraded. Окно (30 мин) после heal_ok оставалось набитым
+    провалами/флапами СТАРОГО endpoint'а и рестарта сервиса → через 5 мин
+    следующий зелёный cron-тик давал вердикт DEGRADED, состояние
+    healthy→degraded и ложный TG-алерт «деградация»; окно старело ещё ~30 мин
+    (heal_ok → degraded → (кулдаун) → healthy — пинг-понг в events)."""
+
+    def _cfg(self, **kw):
+        cfg = dict(self.wg.DEFAULT_CFG)
+        cfg.update(kw)
+        return cfg
+
+    def _bad_tick(self, i=0):
+        return {"ts": time.time() - i * 10, "alive": False, "hs_age": None,
+                "http_n": 3, "http_ok": 0, "http_ms": None, "dns_ok": None,
+                "warp_ok": False, "ip": None, "colo": None,
+                "endpoint": "162.159.192.1:2408",
+                "probe_target": "1.1.1.1", "full_mode": True,
+                "tick_ok": False, "slow": False}
+
+    def _ok_tick(self, i=0):
+        return {"ts": time.time() - i * 10, "alive": True, "hs_age": 12,
+                "http_n": 3, "http_ok": 3, "http_ms": 45.0, "dns_ok": True,
+                "warp_ok": True, "ip": "188.114.97.7", "colo": "AMS",
+                "loc": "NL", "endpoint": "162.159.193.1:2408",
+                "probe_target": "1.1.1.1", "full_mode": True,
+                "tick_ok": True, "slow": False}
+
+    def _seed(self, n_bad, state="degraded"):
+        self.wg.WARP_GUARD_STATE_FILE.write_text(json.dumps({
+            "state": state,
+            "ticks": [self._bad_tick(i) for i in range(n_bad)],
+            "events": [], "heal_history": [], "recent_fail": []}))
+
+    def _healed(self):
+        return {"healed": True, "old_endpoint": "162.159.192.1:2408",
+                "new_endpoint": "162.159.193.1:2408", "old_colo": "WAW",
+                "new_colo": "WAW", "old_ip": "1.2.3.4",
+                "new_ip": "188.114.97.7", "tried": 1,
+                "candidates": ["162.159.193.1:2408"], "swept": 1,
+                "errors": [], "reason": "test",
+                "verify_tick": self._ok_tick()}
+
+    def test_heal_resets_window_and_next_tick_stays_healthy(self):
+        self._mock_warp(endpoint="162.159.192.1:2408")
+        cfg = self._cfg()
+        self._seed(4)                       # 4 провала — уже деградация
+        with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+             patch.object(self.wg, "load_cfg", return_value=cfg), \
+             patch.object(self.wg, "probe_tick", return_value=self._bad_tick()), \
+             patch.object(self.wg, "_heal", return_value=self._healed()), \
+             patch.object(self.wg, "_heal_gate", return_value={"ok": True}), \
+             patch.object(self.wg, "_tg_notify"):
+            rep = self.wg.run_once(mode="auto", reason="test")
+        self.assertEqual(rep["verdict"], "DEGRADED")
+        st = self.wg._state_load()
+        self.assertEqual(st["state"], "healthy")
+        # окно сброшено: остался ТОЛЬКО зелёный контрольный тик нового
+        # endpoint'а — ни одного провала/флапа старого
+        self.assertEqual(len(st["ticks"]), 1)
+        self.assertTrue(st["ticks"][0]["tick_ok"])
+        self.assertEqual(st["ticks"][0]["endpoint"], "162.159.193.1:2408")
+        # следующий cron-тик (5 мин спустя) — зелёный: НЕ degraded
+        with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+             patch.object(self.wg, "load_cfg", return_value=cfg), \
+             patch.object(self.wg, "probe_tick", return_value=self._ok_tick()), \
+             patch.object(self.wg, "_tg_notify") as mtg:
+            rep2 = self.wg.run_once(mode="auto", reason="test")
+        self.assertEqual(rep2["verdict"], "OK")
+        st2 = self.wg._state_load()
+        self.assertEqual(st2["state"], "healthy")
+        # и ни одного перехода healthy→degraded после heal_ok
+        evs = [e["event"] for e in st2.get("events", [])]
+        self.assertIn("heal_ok", evs)
+        self.assertNotIn("state_healthy→degraded", evs)
+        mtg.assert_not_called()             # без ложного TG-алерта
+
+    def test_failed_heal_keeps_window_evidence(self):
+        self._mock_warp(endpoint="162.159.192.1:2408")
+        cfg = self._cfg()
+        self._seed(4)
+        failed = {"healed": False, "old_endpoint": "162.159.192.1:2408",
+                  "new_endpoint": None, "tried": 2,
+                  "candidates": ["a", "b"], "swept": 0,
+                  "errors": ["кандидаты исчерпаны"], "reason": "test"}
+        with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+             patch.object(self.wg, "load_cfg", return_value=cfg), \
+             patch.object(self.wg, "probe_tick", return_value=self._bad_tick()), \
+             patch.object(self.wg, "_heal", return_value=failed), \
+             patch.object(self.wg, "_heal_gate", return_value={"ok": True}), \
+             patch.object(self.wg, "_tg_notify"):
+            self.wg.run_once(mode="auto", reason="test")
+        st = self.wg._state_load()
+        self.assertEqual(st["state"], "degraded")
+        # провал гигиены — свидетельства в окне СОХРАНЕНЫ (4 старых + текущий)
+        self.assertEqual(len(st["ticks"]), 5)
+        self.assertFalse(all(t["tick_ok"] for t in st["ticks"]))
+
+    def test_dry_run_plan_only_keeps_window(self):
+        self._mock_warp(endpoint="162.159.192.1:2408")
+        cfg = self._cfg()
+        self._seed(4, state="healthy")
+        plan = {"healed": False, "plan_only": True, "tried": 0,
+                "candidates": ["a"], "swept": 0, "errors": [],
+                "reason": "test", "old_endpoint": "162.159.192.1:2408"}
+        with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+             patch.object(self.wg, "load_cfg", return_value=cfg), \
+             patch.object(self.wg, "probe_tick", return_value=self._bad_tick()), \
+             patch.object(self.wg, "_heal", return_value=plan), \
+             patch.object(self.wg, "_heal_gate", return_value={"ok": True}), \
+             patch.object(self.wg, "_tg_notify"):
+            self.wg.run_once(mode="auto", reason="test")
+        st = self.wg._state_load()
+        self.assertEqual(st["state"], "healthy")    # dry-run ничего не решает
+        self.assertEqual(len(st["ticks"]), 5)       # окно не тронуто
+
+    def test_reset_does_not_mask_bad_new_endpoint(self):
+        self._mock_warp(endpoint="162.159.193.1:2408")
+        cfg = self._cfg()
+        self._seed(4)
+        with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+             patch.object(self.wg, "load_cfg", return_value=cfg), \
+             patch.object(self.wg, "probe_tick", return_value=self._bad_tick()), \
+             patch.object(self.wg, "_heal", return_value=self._healed()), \
+             patch.object(self.wg, "_heal_gate", return_value={"ok": True}), \
+             patch.object(self.wg, "_tg_notify"):
+            self.wg.run_once(mode="auto", reason="test")
+        # новый endpoint тоже плох: 3 зелёных? нет — 3 провальных тика подряд
+        for _ in range(3):
+            with patch.object(self.warp_mod, "_warp_is_installed", return_value=True), \
+                 patch.object(self.wg, "load_cfg", return_value=cfg), \
+                 patch.object(self.wg, "probe_tick", return_value=self._bad_tick()), \
+                 patch.object(self.wg, "_heal_gate",
+                              return_value={"ok": False, "reason": "кулдаун"}), \
+                 patch.object(self.wg, "_tg_notify"):
+                rep = self.wg.run_once(mode="check", reason="test")
+        self.assertEqual(rep["verdict"], "DEGRADED")
+        st = self.wg._state_load()
+        self.assertEqual(st["state"], "degraded")
+
+
 class TestInstallCli(WarpGuardBase):
     def test_install_uninstall_roundtrip(self):
         ok, msg = self.wg.install()

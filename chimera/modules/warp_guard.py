@@ -1020,6 +1020,10 @@ def _heal(cfg: dict, st: dict, dry_run: bool, reason: str) -> dict:
                 rep["new_endpoint"] = ep
                 rep["new_colo"] = tick.get("colo")
                 rep["new_ip"] = tick.get("ip")
+                # последняя зелёная контрольная проба — семя чистого окна
+                # (см. reset окна в run_once: свидетельства старого endpoint'а
+                # и рестарта гигиены не должны судить новый endpoint)
+                rep["verify_tick"] = tick
                 # гигиена: хвосты маршрутов, которых новый режим не внёс
                 desired = _active_routes()
                 rep["swept"] = _hygiene_sweep_routes(desired, cfg)
@@ -1146,6 +1150,20 @@ def run_once(mode: str = "auto", dry_run: Optional[bool] = None,
             st["heal_history"] = st["heal_history"][-HEAL_HISTORY_KEEP_MAX:]
             _add_event(st, "heal_ok",
                        f"{hist['old']} → {hist['new']} (colo {hist['old_colo']}→{hist['new_colo']})")
+            # Сброс окна проб при УСПЕШНОЙ пересборке. Окно — свидетельства
+            # СТАРОГО endpoint'а и самого рестарта гигиены (провальные тики
+            # до смены + флапы handshake при рестарте сервиса): судить по ним
+            # НОВЫЙ endpoint — класс ложного «degraded сразу после heal»
+            # (PL/NL 29.12.2026: heal_ok → healthy→degraded через 2.5 мин,
+            # ложный TG-алерт «деградация», окно старело бы ещё ~30 мин).
+            # Новый endpoint уже прошёл verify_ticks зелёных контрольных проб
+            # внутри _heal — окно стартует с последней зелёной пробы; если
+            # новый endpoint тоже плох, следующие cron-тики честно наберут
+            # деградацию заново (reset не маскирует реальные проблемы).
+            st["ticks"] = []
+            vt = heal_info.get("verify_tick")
+            if isinstance(vt, dict) and vt.get("tick_ok"):
+                _add_tick(st, vt, cfg)
         elif heal_info.get("plan_only"):
             st["state"] = prev_state  # dry-run ничего не решает
         elif heal_info.get("tried", 0) > 0:
