@@ -116,8 +116,13 @@ DEFAULT_CFG = {
     "slow_ticks": 4,
     # Порог медленной пробы, мс (100..60000).
     "latency_ms": 3000,
-    # Handshake старше этого (сек) = мёртвый (30..3600). wg keepalive 25с.
-    "flap_handshake_age": 90,
+    # Handshake старше этого (сек) = мёртвый (30..3600). КАЛИБРОВКА 29.12.2026
+    # (живой прецедент PL): WG переkeyится САМ каждые ~120 с (REKEY_AFTER_TIME),
+    # жёсткий лимит сессии REJECT_AFTER_TIME = 180 с; при cron */5 возраст
+    # handshake на тике равномерно гуляет 0..~125 с — порог ниже 150 рождает
+    # ~25% ложных провалов у ЗДОРОВЫХ тиков (http 3/3, warp=on) → вечный
+    # DEGRADED. 180 = сессия точно просрочена.
+    "flap_handshake_age": 180,
     # Пере-handshake'ей (мёртв→жив) в окне для вердикта DEGRADED (1..20).
     "flap_max": 3,
     # ── Пересборка ──
@@ -568,8 +573,10 @@ def probe_tick(cfg: dict) -> dict:
 # ══════════════════════════════════════════════════════════════════════════════
 def count_flaps(ticks: list, cfg: dict) -> int:
     """Пере-handshake'ей мёртв→жив в окне (флапы): предыдущий тик с мёртвым
-    handshake (нет/старше flap_handshake_age/сервис лежит), текущий — живой."""
-    age_max = int(cfg.get("flap_handshake_age", 90))
+    handshake (нет/старше flap_handshake_age/сервис лежит), текущий — живой.
+    Порог калиброван под WG rekey ~120 с (см. DEFAULT_CFG): обычный rekey
+    (hs 90..125 c на тике) флапом НЕ считается."""
+    age_max = int(cfg.get("flap_handshake_age", 180))
     flaps = 0
     prev_alive = None
     for t in ticks:
@@ -1449,7 +1456,7 @@ def _settings_menu() -> None:
         ("fail_ticks", "провальных тиков до деградации", 1, 20),
         ("slow_ticks", "медленных тиков до деградации", 1, 30),
         ("latency_ms", "порог медленной пробы, мс", 100, 60000),
-        ("flap_handshake_age", "мёртвый handshake старше, сек", 30, 3600),
+        ("flap_handshake_age", "мёртвый handshake старше, сек (WG rekey 120с — при cron */5 держи ≥150)", 30, 3600),
         ("flap_max", "флапов handshake до деградации", 1, 20),
         ("cooldown_minutes", "кулдаун между пересборками, мин", 0, 1440),
         ("max_rebuilds_per_hour", "лимит пересборок/час", 1, 12),

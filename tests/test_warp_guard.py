@@ -244,6 +244,72 @@ class TestEvaluate(WarpGuardBase):
         self.assertEqual(self.wg.count_flaps([alive, stale, alive], self._cfg()), 1)
 
 
+class TestHandshakeAgeCalibration(WarpGuardBase):
+    """Калибровка порога «мёртвого» handshake (живой прецедент PL 29.12.2026):
+    WG переkeyится САМ каждые ~120 c (REKEY_AFTER_TIME), жёсткий лимит сессии
+    REJECT_AFTER_TIME=180 c; при cron */5 возраст на тике гуляет 0..~125 c.
+    Дефолт 90 c рождал ~25% ложных провалов у ЗДОРОВЫХ тиков (http 3/3,
+    warp=on, hs 95-112 c) → вечный DEGRADED и лишние гигиены. Дефолт 180:
+    обычный rekey не провал и не флап, просроченная сессия — да."""
+
+    def _cfg(self, **kw):
+        cfg = dict(self.wg.DEFAULT_CFG)
+        cfg.update(kw)
+        return cfg
+
+    @staticmethod
+    def _tick(hs=10, alive=True, ok=True):
+        return {"ts": time.time(), "alive": alive, "hs_age": hs, "http_n": 3,
+                "http_ok": 3 if ok else 0, "http_ms": 50.0, "dns_ok": True,
+                "warp_ok": ok, "tick_ok": ok, "slow": False}
+
+    def test_default_covers_wg_rekey_cycle(self):
+        self.assertGreaterEqual(self.wg.DEFAULT_CFG["flap_handshake_age"], 150)
+        self.assertGreaterEqual(self.wg.DEFAULT_CFG["flap_handshake_age"],
+                                180)  # REJECT_AFTER_TIME WG
+
+    def test_normal_rekey_hs112_with_green_probes_is_tick_ok(self):
+        # ТОЧНЫЙ кейс PL: http 3/3, warp=on, hs=112 c — тик ЗДОРОВ
+        self._mock_warp(routes=("0.0.0.0/1", "128.0.0.0/1"))
+        with patch.object(self.wg, "_handshake_age", return_value=112), \
+             patch.object(self.wg, "_trace_via_tunnel",
+                          return_value={"ok": True, "ip": "1.2.3.4",
+                                        "colo": "WAW", "loc": "PL",
+                                        "warp": "on"}), \
+             patch.object(self.wg, "_http_probe_once", return_value=55.0), \
+             patch.object(self.wg, "_dns_probe", return_value=True):
+            t = self.wg.probe_tick(self._cfg(dns_probe=True))
+        self.assertTrue(t["alive"])
+        self.assertTrue(t["warp_ok"])
+        self.assertTrue(t["tick_ok"])
+        self.assertFalse(t["slow"])
+
+    def test_expired_hs_past_reject_after_time_is_fail(self):
+        # hs 200 c > REJECT_AFTER_TIME(180): rekey не состоялся — тик провален
+        self._mock_warp(routes=("0.0.0.0/1", "128.0.0.0/1"))
+        with patch.object(self.wg, "_handshake_age", return_value=200), \
+             patch.object(self.wg, "_trace_via_tunnel",
+                          return_value={"ok": True, "ip": "1.2.3.4",
+                                        "colo": "AMS", "loc": "NL",
+                                        "warp": "on"}), \
+             patch.object(self.wg, "_http_probe_once", return_value=45.0), \
+             patch.object(self.wg, "_dns_probe", return_value=True):
+            t = self.wg.probe_tick(self._cfg(dns_probe=False))
+        self.assertFalse(t["tick_ok"])
+
+    def test_rekey_crossing_is_not_a_flap_real_death_is(self):
+        # hs 50→112→41 (все живы, пробы зелёные) — ОБЫЧНЫЙ rekey, флапов НЕТ
+        ticks = [self._tick(hs=50), self._tick(hs=112), self._tick(hs=41)]
+        self.assertEqual(self.wg.count_flaps(ticks, self._cfg()), 0)
+        # hs 250 (сессия просрочена) → свежий handshake — НАСТОЯЩИЙ флап
+        ticks = [self._tick(hs=250), self._tick(hs=15)]
+        self.assertEqual(self.wg.count_flaps(ticks, self._cfg()), 1)
+        # прежний контракт цел: мёртвый (alive=False) → живой = флап
+        alive = self._tick(hs=5)
+        dead = self._tick(hs=None, alive=False, ok=False)
+        self.assertEqual(self.wg.count_flaps([alive, dead, alive], self._cfg()), 1)
+
+
 class TestPickProbeTarget(WarpGuardBase):
     def test_full_mode_uses_cf_probe_ip(self):
         self._mock_warp(routes=("0.0.0.0/1", "128.0.0.0/1"))
