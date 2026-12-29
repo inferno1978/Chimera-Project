@@ -157,6 +157,13 @@ _MODULE_STATE = Path("/var/lib/xray-installer/mieru_cascade.json")
 _REDSOCKS_CONF  = Path("/etc/redsocks.conf")   # системный конфиг пакета redsocks
 
 _ETC_DIR        = Path("/etc/mieru-cascade")
+
+# ── v4-only egress mita (инцидент 29-30.12.2026, см. _mita_v4only_ensure) ──
+_DNSMASQ_MITA_CONF  = Path("/etc/dnsmasq-mita.conf")
+_DNSMASQ_MITA_UNIT  = Path("/etc/systemd/system/dnsmasq-mita.service")
+_MITA_RESOLV_V4ONLY = Path("/etc/mita/resolv-v4only.conf")
+_MITA_DROPIN_DIR    = Path("/etc/systemd/system/mita.service.d")
+_B4_STATE_FILE      = Path("/var/lib/xray-installer/youtube_b4_state.json")
 _ROUTING_SH     = _ETC_DIR / "routing.sh"
 _HEALTH_WRAPPER = Path("/usr/local/bin/mieru-cascade-health.sh")
 _INST_DIR       = Path("/var/lib/mieru-cascade")     # HOME инстансов mieru-hop
@@ -540,12 +547,150 @@ def _b4_exempt_domains() -> list:
         return []
 
 
+_DNSMASQ_MITA_CONF_TEXT = """\
+# AAAA-filtering resolver for mita (forces v4-only egress via mieru cascade)
+port=53
+listen-address=127.0.0.2
+bind-interfaces
+no-resolv
+server=127.0.0.1#53
+filter-AAAA
+no-hosts
+cache-size=1000
+"""
+
+_DNSMASQ_MITA_UNIT_TEXT = """\
+[Unit]
+Description=dnsmasq (AAAA-filter) for mita v4-only egress
+After=network.target AdGuardHome.service
+[Service]
+ExecStart=/usr/sbin/dnsmasq --conf-file=/etc/dnsmasq-mita.conf --keep-in-foreground --pid-file=/run/dnsmasq-mita.pid
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+"""
+
+_MITA_RESOLV_V4ONLY_TEXT = """\
+nameserver 127.0.0.2
+options timeout:1 attempts:2
+"""
+
+_MITA_DROPIN_TEXT = """\
+[Service]
+PrivateMounts=yes
+BindReadOnlyPaths=/etc/mita/resolv-v4only.conf:/etc/resolv.conf
+"""
+
+
+def _host_has_gua_v6() -> bool:
+    """Есть ли у ноды глобальный unicast IPv6 (2000::/3)?
+
+    ULA (fd00::/8) не считаем: AAAA-цели в интернете — GUA. На v4-only
+    нодах (RU1) AAAA-фильтр не нужен — mita и так dial'ит только v4."""
+    try:
+        r = _run(["ip", "-6", "addr", "show", "scope", "global"],
+                 capture=True, check=False)
+        if r.returncode != 0:
+            return False
+        return bool(re.search(r"inet6 [23][0-9a-fA-F]{1,3}:", r.stdout or ""))
+    except Exception:
+        return False
+
+
+def _mita_v4only_ensure(st: dict) -> bool:
+    """v4-only egress mita на dual-stack нодах (инцидент 29-30.12.2026).
+
+    Проблема: mita (Go) при наличии GUA-IPv6 у ноды dial'ит AAAA-цели
+    первыми (RFC 6724). ТСПУ пропускает TCP-handshake к YouTube/Google-v6,
+    но режет данные: connect() «успешен», Go НЕ фоллбэчится на v4
+    (фоллбэк срабатывает только при неудаче connect()), v4-каскад
+    (REDIRECT→redsocks→hops→EU) не задействован, YouTube через каскад
+    мёртв. На v4-only нодах (RU1) проблемы нет по определению.
+
+    Лечение: убрать AAAA из ответов DNS для mita — dnsmasq на 127.0.0.2:53
+    (filter-AAAA, upstream AGH) собственным юнитом + bind-mount
+    resolv.conf в mount-namespace mita (systemd drop-in). После этого
+    mita всегда dial'ит A → v4-REDIRECT каскада.
+
+    Гварды: v4-only ноды пропускаем; dnsmasq ставим best-effort
+    (fallback apt-get, при неудаче — честный warn и пропуск); mita
+    рестартуем ТОЛЬКО при первичной установке drop-in'а (не дёргаем
+    живые соединения на каждом apply)."""
+    if not _host_has_gua_v6():
+        print("  v4only-mita: нода без GUA-IPv6 — не требуется")
+        return True
+    if not shutil.which("dnsmasq"):
+        r = _run(["apt-get", "install", "-y", "dnsmasq"], capture=True,
+                 check=False, timeout=180)
+        if not shutil.which("dnsmasq"):
+            print("  [!] v4only-mita: dnsmasq недоступен и не установился — "
+                  "пропуск (v6-диал mita останется, см. докстринг)")
+            return False
+    first_install = not (_MITA_DROPIN_DIR / "v4only.conf").exists()
+    for path, text in ((_DNSMASQ_MITA_CONF, _DNSMASQ_MITA_CONF_TEXT),
+                       (_DNSMASQ_MITA_UNIT, _DNSMASQ_MITA_UNIT_TEXT),
+                       (_MITA_RESOLV_V4ONLY, _MITA_RESOLV_V4ONLY_TEXT)):
+        try:
+            if path.exists() and path.read_text() == text:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        except Exception as e:
+            print(f"  [!] v4only-mita: не смог записать {path}: {e}")
+            return False
+    try:
+        (_MITA_DROPIN_DIR).mkdir(parents=True, exist_ok=True)
+        dropin = _MITA_DROPIN_DIR / "v4only.conf"
+        if not dropin.exists():
+            dropin.write_text(_MITA_DROPIN_TEXT)
+    except Exception as e:
+        print(f"  [!] v4only-mita: drop-in: {e}")
+        return False
+    _run(["systemctl", "daemon-reload"], check=False)
+    _run(["systemctl", "enable", "--now", "dnsmasq-mita.service"], check=False)
+    if first_install:
+        _run(["systemctl", "restart", "mita.service"], check=False)
+        print("  v4only-mita: drop-in установлен, mita перезапущен "
+              "(A-only dial через каскад)")
+    return True
+
+
+def _b4_installed_ever() -> bool:
+    """b4 когда-либо ставился на ноду? (youtube_b4_state.json installed=true).
+
+    На нодах, где b4 не был частью дизайна (RU1: сеть хостера не режет
+    YouTube), direct-путь доменов mieru_dpi легитимен — гвард мёртвого
+    b4 их не трогает."""
+    try:
+        if not _B4_STATE_FILE.exists():
+            return False
+        return bool(json.loads(_B4_STATE_FILE.read_text()).get("installed"))
+    except Exception:
+        return False
+
+
+def _b4_service_alive() -> bool:
+    """b4.service жив? (systemctl is-active --quiet b4)."""
+    try:
+        return _run(["systemctl", "is-active", "--quiet", "b4"],
+                    capture=True, check=False).returncode == 0
+    except Exception:
+        return False
+
+
 def _b4_exempt_active(st: dict) -> bool:
     """Освобождение включено? st['b4_exempt']: None/True — авто
-    (есть домены + бинарник ipset), False — выключен принудительно."""
+    (есть домены + бинарник ipset + b4 жив, если ставился), False —
+    выключен принудительно.
+
+    Гвард (инцидент 29-30.12.2026): b4 ставился, но мёртв → exempt off.
+    Иначе route_domains (youtube/google/facebook/…) продолжают уходить
+    напрямую с ноды под ТСПУ, а каскад (рабочий путь) простаивает."""
     if st.get("b4_exempt") is False:
         return False
     if not shutil.which("ipset"):
+        return False
+    if _b4_installed_ever() and not _b4_service_alive():
         return False
     return bool(_b4_exempt_domains())
 
@@ -1676,6 +1821,10 @@ def _routing_sh_text(st: dict) -> str:
         "# 0) удалить ТОЧНЫЕ правила последнего apply (веса/вероятности",
         "#    неперечислимы — только точный replay по applied_rules)",
     ]
+    # v4-only egress mita (инцидент 29-30.12.2026): AAAA-фильтр на
+    # dual-stack нодах, иначе mita диал'ит v6 напрямую мимо каскада
+    _mita_v4only_ensure(st)
+
     # ipset блок-листа ДО правил: -m set требует существующий set. После
     # ребута набор пуст до первого health-тика (≤1 мин мягкой деградации:
     # блок-лист уедет в каскад, не сломается).

@@ -1798,6 +1798,11 @@ def _ipt_del_redirect(net: str, port: int) -> None:
 # Если хостер блокирует TG-DC :443 и ME тоже не работает — нужно полностью
 # отключать xray tproxy или менять архитектуру.
 _ME_RETURN_PORTS: tuple = ("8888", "80", "443", "8443")
+# ME RETURN не должен глотать трафик mita: mita идёт через свой
+# каскад (redsocks->hops->EU-exits), иначе Google/YouTube от ТСПУ рушатся
+# (инцидент 29-30.12.2026: широкий ME RETURN перекрывал cgroup-REDIRECT
+# каскада, если применялся раньше него, и весь HTTPS mita шёл напрямую).
+_ME_EXEMPT_CGROUP: str = "system.slice/mita.service"
 
 
 def _ipt_return_rule_exists(ipt: str, dport: str) -> bool:
@@ -1805,7 +1810,8 @@ def _ipt_return_rule_exists(ipt: str, dport: str) -> bool:
     (iptables или ip6tables). Через iptables -C (check).
     """
     r = _run([ipt, "-t", "nat", "-C", "OUTPUT",
-              "-p", "tcp", "--dport", dport, "-j", "RETURN"],
+              "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
+                  "system.slice/mita.service", "-j", "RETURN"],
              capture=True, check=False)
     return r.returncode == 0
 
@@ -1827,7 +1833,8 @@ def _ipt_remove_all_return_rules(ipt: str, dport: str) -> int:
         if not _ipt_return_rule_exists(ipt, dport):
             break
         r = _run([ipt, "-t", "nat", "-D", "OUTPUT",
-                  "-p", "tcp", "--dport", dport, "-j", "RETURN"],
+                  "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
+                  "system.slice/mita.service", "-j", "RETURN"],
                  capture=True, check=False)
         if r.returncode != 0:
             break
@@ -1857,7 +1864,8 @@ def _ipt_ensure_single_return_rule(ipt: str, dport: str) -> int:
     """
     removed = _ipt_remove_all_return_rules(ipt, dport)
     _run([ipt, "-t", "nat", "-A", "OUTPUT",
-          "-p", "tcp", "--dport", dport, "-j", "RETURN"],
+          "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
+                  "system.slice/mita.service", "-j", "RETURN"],
          capture=True, check=False)
     return removed
 

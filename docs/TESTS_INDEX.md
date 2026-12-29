@@ -2,7 +2,7 @@
 
 > Сгенерировано `scripts/tests_index.py` (миграция 2026-10-29). Плоский layout tests/ — намеренный: 299+ файлов считают `_PROJECT_ROOT = Path(__file__).resolve().parent.parent`, ci_gate.txt хранит module-пути `tests.test_*`, ci_suite.sh full строит список через `ls tests/test_*.py` — перенос в подкаталоги = правка ~300 файлов без функциональной выгоды. Навигация — этот индекс.
 
-Всего тест-модулей: **383** (гейт-манифест: **383**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
+Всего тест-модулей: **385** (гейт-манифест: **383**; каждый test_*.py обязан быть в tests/ci_gate.txt — сверяется tests/test_tests_index.py).
 
 
 ## AmneziaWG (transport Mode B + standalone 2.0) (40)
@@ -171,6 +171,28 @@
 | [`test_updater.py`](../tests/test_updater.py) | Unit-тесты модуля самообновления Chimera (chimera/modules/updater.py). | ✓ |
 | [`test_updater_heal.py`](../tests/test_updater_heal.py) | Интеграционные тесты автолечения автоапдейтера Chimera | ✓ |
 
+## Mieru (17)
+
+| Тест | Что покрывает (первая строка докстринга) | ci_gate |
+|---|---|---|
+| [`test_mieru.py`](../tests/test_mieru.py) | Unit-тесты для chimera/modules/mieru.py. | ✓ |
+| [`test_mieru_cascade_b4_exempt_guard.py`](../tests/test_mieru_cascade_b4_exempt_guard.py) | Unit-тесты гварда _b4_exempt_active (инцидент 29-30.12.2026). | — |
+| [`test_mieru_cascade_b4qlog.py`](../tests/test_mieru_cascade_b4qlog.py) | Unit-тесты querylog-harvest в chimera/modules/mieru_cascade.py — третьего | ✓ |
+| [`test_mieru_cascade_egress.py`](../tests/test_mieru_cascade_egress.py) | Unit-тесты УСИЛЕННОГО режима каскада Mieru — mita egress → SOCKS5 → Xray. | ✓ |
+| [`test_mieru_cascade_health_timer.py`](../tests/test_mieru_cascade_health_timer.py) | Unit-тесты systemd-юнитов mieru_cascade: расписание health-таймера. | ✓ |
+| [`test_mieru_cascade_lb_exits.py`](../tests/test_mieru_cascade_lb_exits.py) | Состав балансировки Exit-ов (lb_exits) в mieru-каскаде — порт выбора | ✓ |
+| [`test_mieru_cascade_mita_v4only.py`](../tests/test_mieru_cascade_mita_v4only.py) | Unit-тесты v4-only egress mita (инцидент 29-30.12.2026). | — |
+| [`test_mieru_cascade_monitor.py`](../tests/test_mieru_cascade_monitor.py) | Unit-тесты TG-монитора mieru-каскада (chimera/modules/mieru_cascade_monitor.py). | ✓ |
+| [`test_mieru_cascade_realm.py`](../tests/test_mieru_cascade_realm.py) | Unit-тесты БАЗОВОГО режима каскада Mieru — realm (L4 zero-copy). | ✓ |
+| [`test_mieru_cascade_redsocks_guard.py`](../tests/test_mieru_cascade_redsocks_guard.py) | Unit-тесты redsocks-guard mieru_cascade (инцидент DNS 2026-10-03). | ✓ |
+| [`test_mieru_cascade_weights_hysteresis.py`](../tests/test_mieru_cascade_weights_hysteresis.py) | Гистерезис дрейфа весов в health-тике mieru-каскада. | ✓ |
+| [`test_mieru_download.py`](../tests/test_mieru_download.py) | Тесты для multi-mirror логики скачивания mita/mieru в chimera/modules/mieru.py. | ✓ |
+| [`test_mieru_dpi.py`](../tests/test_mieru_dpi.py) | Unit-тесты для chimera/modules/mieru_dpi.py — модуля «Mieru + B4» | ✓ |
+| [`test_mieru_mirrors.py`](../tests/test_mieru_mirrors.py) | Unit-тесты для chimera/modules/mieru_mirrors.py. | ✓ |
+| [`test_mieru_phantom_users.py`](../tests/test_mieru_phantom_users.py) | Тесты фикса «фантомы Mieru» (инцидент 08.12.2026). | ✓ |
+| [`test_mieru_stats.py`](../tests/test_mieru_stats.py) | Unit-тесты для chimera/modules/mieru_stats.py. | ✓ |
+| [`test_mieru_traffic_presets.py`](../tests/test_mieru_traffic_presets.py) | Unit-тесты для chimera/modules/mieru_traffic_presets.py. | ✓ |
+
 ## Cloudflare WARP (16)
 
 | Тест | Что покрывает (первая строка докстринга) | ci_gate |
@@ -231,26 +253,6 @@
 | [`test_ingress_port_follow_agh_autostart.py`](../tests/test_ingress_port_follow_agh_autostart.py) | : два контракта. | ✓ |
 | [`test_ripe_file_age.py`](../tests/test_ripe_file_age.py) | Unit-тесты для chimera/modules/ripe_file_age.py. | ✓ |
 | [`test_ru_subnets.py`](../tests/test_ru_subnets.py) | Unit-тесты для chimera/modules/ru_subnets.py. | ✓ |
-
-## Mieru (15)
-
-| Тест | Что покрывает (первая строка докстринга) | ci_gate |
-|---|---|---|
-| [`test_mieru.py`](../tests/test_mieru.py) | Unit-тесты для chimera/modules/mieru.py. | ✓ |
-| [`test_mieru_cascade_b4qlog.py`](../tests/test_mieru_cascade_b4qlog.py) | Unit-тесты querylog-harvest в chimera/modules/mieru_cascade.py — третьего | ✓ |
-| [`test_mieru_cascade_egress.py`](../tests/test_mieru_cascade_egress.py) | Unit-тесты УСИЛЕННОГО режима каскада Mieru — mita egress → SOCKS5 → Xray. | ✓ |
-| [`test_mieru_cascade_health_timer.py`](../tests/test_mieru_cascade_health_timer.py) | Unit-тесты systemd-юнитов mieru_cascade: расписание health-таймера. | ✓ |
-| [`test_mieru_cascade_lb_exits.py`](../tests/test_mieru_cascade_lb_exits.py) | Состав балансировки Exit-ов (lb_exits) в mieru-каскаде — порт выбора | ✓ |
-| [`test_mieru_cascade_monitor.py`](../tests/test_mieru_cascade_monitor.py) | Unit-тесты TG-монитора mieru-каскада (chimera/modules/mieru_cascade_monitor.py). | ✓ |
-| [`test_mieru_cascade_realm.py`](../tests/test_mieru_cascade_realm.py) | Unit-тесты БАЗОВОГО режима каскада Mieru — realm (L4 zero-copy). | ✓ |
-| [`test_mieru_cascade_redsocks_guard.py`](../tests/test_mieru_cascade_redsocks_guard.py) | Unit-тесты redsocks-guard mieru_cascade (инцидент DNS 2026-10-03). | ✓ |
-| [`test_mieru_cascade_weights_hysteresis.py`](../tests/test_mieru_cascade_weights_hysteresis.py) | Гистерезис дрейфа весов в health-тике mieru-каскада. | ✓ |
-| [`test_mieru_download.py`](../tests/test_mieru_download.py) | Тесты для multi-mirror логики скачивания mita/mieru в chimera/modules/mieru.py. | ✓ |
-| [`test_mieru_dpi.py`](../tests/test_mieru_dpi.py) | Unit-тесты для chimera/modules/mieru_dpi.py — модуля «Mieru + B4» | ✓ |
-| [`test_mieru_mirrors.py`](../tests/test_mieru_mirrors.py) | Unit-тесты для chimera/modules/mieru_mirrors.py. | ✓ |
-| [`test_mieru_phantom_users.py`](../tests/test_mieru_phantom_users.py) | Тесты фикса «фантомы Mieru» (инцидент 08.12.2026). | ✓ |
-| [`test_mieru_stats.py`](../tests/test_mieru_stats.py) | Unit-тесты для chimera/modules/mieru_stats.py. | ✓ |
-| [`test_mieru_traffic_presets.py`](../tests/test_mieru_traffic_presets.py) | Unit-тесты для chimera/modules/mieru_traffic_presets.py. | ✓ |
 
 ## Прочее (14)
 

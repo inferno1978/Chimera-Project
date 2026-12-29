@@ -2278,3 +2278,72 @@ class TestMekoPortMenuIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# =============================================================================
+#  ME RETURN не должен глотать трафик mita (инцидент 29-30.12.2026)
+# =============================================================================
+class TestReturnRuleMitaExemption(unittest.TestCase):
+    """Широкий ME RETURN (-p tcp --dport 443/80/8443/8888) перекрывал
+    cgroup-REDIRECT mieru-каскада, если применялся раньше него: весь
+    HTTPS mita шёл напрямую с ноды, YouTube/Google от ТСПУ рушились на
+    dual-stack нодах (RU2), при том что на v4-only (RU1) всё работало.
+
+    Контракт: все три операции над RETURN-правилом (-C/-D/-A) несут
+    "-m cgroup ! --path system.slice/mita.service" — порядок применения
+    mtproto/mieru_cascade перестаёт быть важным.
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+
+    def _capture_run(self):
+        from unittest.mock import MagicMock
+        cmds = []
+
+        def fake_run(cmd, capture=False, check=False):
+            cmds.append(list(cmd))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        return fake_run, cmds
+
+    def _assert_negated(self, cmd):
+        self.assertIn("-m", cmd)
+        self.assertIn("cgroup", cmd)
+        self.assertIn("!", cmd)
+        self.assertIn("--path", cmd)
+        self.assertEqual(cmd[cmd.index("--path") + 1],
+                         "system.slice/mita.service")
+        self.assertLess(cmd.index("--path"), cmd.index("-j"))
+
+    def test_ensure_adds_negated_cgroup_match(self):
+        from chimera.modules import mtproto
+        fake_run, cmds = self._capture_run()
+        with patch.object(mtproto, "_run", fake_run):
+            mtproto._ipt_ensure_single_return_rule("iptables", "443")
+        add = [c for c in cmds if "-A" in c and "OUTPUT" in c]
+        self.assertEqual(len(add), 1, "ровно одно добавление")
+        self._assert_negated(add[0])
+
+    def test_check_carries_negation(self):
+        from chimera.modules import mtproto
+        fake_run, cmds = self._capture_run()
+        with patch.object(mtproto, "_run", fake_run):
+            mtproto._ipt_return_rule_exists("iptables", "443")
+        chk = [c for c in cmds if "-C" in c]
+        self.assertTrue(chk, "-C должен вызываться")
+        self._assert_negated(chk[0])
+
+    def test_delete_carries_negation(self):
+        from chimera.modules import mtproto
+        fake_run, cmds = self._capture_run()
+        with patch.object(mtproto, "_run", fake_run):
+            mtproto._ipt_remove_all_return_rules("iptables", "443")
+        dele = [c for c in cmds if "-D" in c]
+        self.assertTrue(dele, "-D должен вызываться")
+        self._assert_negated(dele[0])
+
+    def test_exempt_cgroup_constant(self):
+        from chimera.modules import mtproto
+        self.assertEqual(mtproto._ME_EXEMPT_CGROUP,
+                         "system.slice/mita.service")
