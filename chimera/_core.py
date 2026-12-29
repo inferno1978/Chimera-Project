@@ -1721,7 +1721,8 @@ def _run(
     capture: bool = False,
     input_text: str | None = None,
     env: dict[str, str] | None = None,
-    cwd: str = None,  # <-- ДОБАВИТЬ ЭТУ СТРОКУ
+    cwd: str = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = os.environ.copy()
     if env:
@@ -1734,6 +1735,7 @@ def _run(
             input=input_text,
             env=merged_env,
             cwd=cwd,
+            timeout=timeout,
         )
     except FileNotFoundError:
         if check:

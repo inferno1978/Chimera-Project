@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -956,6 +957,88 @@ class TestCliStatusHandshake(unittest.TestCase):
     def test_installed_shows_handshake_age(self):
         out = self._run_cli(installed=True, handshake_age=42)
         self.assertIn("42 сек назад", out)
+
+
+# =============================================================================
+#  6. РЕГРЕСС 29.12.2026 (скриншот владельца): [CRITICAL] TypeError:
+#     _run() got an unexpected keyword argument 'timeout' — меню «w» →
+#     check_all_nodes → remote_warp_status → _ssh_run → core._run(timeout=…).
+#     Мок в тестах (_fake_run с timeout=None в сигнатуре и **kw) маскировал
+#     контракт — реальный chimera._core._run параметра не имел. chain_nodes.py
+#     (внешний IP через echo-сервис) звал core._run с timeout=5 так же, но
+#     глотал TypeError через except Exception — тихо мёртвый путь.
+# =============================================================================
+class TestCoreRunTimeoutContract(unittest.TestCase):
+    """Контракт РЕАЛЬНОГО chimera._core._run: принимает и соблюдает timeout.
+    Паттерн _setup_core_in_sysmodules (test_ipban/test_port_registry): исходник
+    _core.py исполняется с нейтрализацией mkdir/touch/chmod — в тест попадает
+    НАСТОЯЩАЯ функция _run, не мок (мок с **kw и маскировал баг)."""
+
+    @classmethod
+    def setUpClass(cls):
+        core_path = _PROJECT_ROOT / "chimera" / "_core.py"
+        src = core_path.read_text()
+        g = {}
+        with patch.object(Path, 'mkdir', lambda self, *a, **kw: None), \
+             patch.object(Path, 'touch', lambda self, *a, **kw: None), \
+             patch.object(Path, 'chmod', lambda self, *a, **kw: None), \
+             patch('os.chown', lambda *a, **kw: None), \
+             patch('os.geteuid', return_value=0):
+            exec(compile(src, str(core_path), "exec"), g)
+        cls.core = types.ModuleType("chimera._core")
+        cls.core.__dict__.update(g)
+        sys.modules["chimera._core"] = cls.core
+
+    def test_run_accepts_timeout_kwarg(self):
+        # Точный репродукт вызова из _ssh_run: capture+check=False+env+timeout
+        r = self.core._run(["python3", "-c", "print('wex-ok')"],
+                           capture=True, check=False,
+                           env={"PATH": os.environ["PATH"]}, timeout=30)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("wex-ok", r.stdout)
+
+    def test_run_enforces_timeout(self):
+        # Мёртвая команда с таймаутом → TimeoutExpired (контракт subprocess.run)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.core._run(["sleep", "5"], capture=True, check=False,
+                           timeout=1)
+
+
+class TestSshRunTimeoutPath(unittest.TestCase):
+    """_ssh_run: TimeoutExpired от _run → честный rc=124 с пояснением
+    (нода не «крашит» меню check_all_nodes, а помечается недостижимой)."""
+
+    def test_timeout_becomes_rc124(self):
+        fake = types.ModuleType("chimera._core")
+
+        def _run_to(*a, **kw):
+            raise subprocess.TimeoutExpired(cmd=a[0] if a else "ssh",
+                                            timeout=kw.get("timeout", 0))
+
+        fake._run = _run_to
+        fake.log_to_file = lambda *a, **kw: None
+
+        fake_wr = types.ModuleType("chimera.modules.warp_remote")
+        fake_wr._build_ssh_base = lambda host, auth, pwd, port: (
+            ["ssh", "-o", "BatchMode=yes"], {})
+
+        saved_core = sys.modules.get("chimera._core")
+        saved_wr = sys.modules.get("chimera.modules.warp_remote")
+        sys.modules["chimera._core"] = fake
+        sys.modules["chimera.modules.warp_remote"] = fake_wr
+        try:
+            r = wet._ssh_run(_NODE_HOST, "true", "password", "secret", 22,
+                             timeout=7)
+        finally:
+            for key, saved in (("chimera._core", saved_core),
+                               ("chimera.modules.warp_remote", saved_wr)):
+                if saved is not None:
+                    sys.modules[key] = saved
+                else:
+                    sys.modules.pop(key, None)
+        self.assertEqual(r.returncode, 124)
+        self.assertIn("timeout", (r.stderr or "").lower())
+        self.assertIn("7", (r.stderr or ""))
 
 
 if __name__ == "__main__":
