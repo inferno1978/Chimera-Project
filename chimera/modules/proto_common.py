@@ -203,6 +203,15 @@ def proto_ipt_persist() -> None:
                            timeout=60)
         if r.returncode == 0 and r.stdout:
             (rules_dir / "rules.v4").write_text(r.stdout)
+        # unify 30.12.2026: v6-правила каскада (fail-fast REJECT) обязаны
+        # переживать ребут и в fallback-пути (без netfilter-persistent)
+        try:
+            r6 = subprocess.run(["ip6tables-save"], capture_output=True,
+                                text=True, timeout=60)
+            if r6.returncode == 0 and r6.stdout:
+                (rules_dir / "rules.v6").write_text(r6.stdout)
+        except subprocess.TimeoutExpired:
+            pass
         _ipset_boot_sync_best_effort()
     except subprocess.TimeoutExpired:
         pass

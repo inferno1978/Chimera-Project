@@ -307,6 +307,7 @@ def state_load() -> dict:
         "matcher": None,           # None | "cgroup" | "owner"  (entry)
         "strategy": "rr",          # rr | random | prio | leastping | leastload | smart   (entry)
         "strict_udp_block": False, # (entry)
+        "ru_exempt": True,        # RU-цели остаются на Entry, минуя Exit-ы (entry)
         "exits": [],               # (entry)
         "exit": {},                # (exit-нода)
         "lb_exits": [],            # ids Exit-ов для балансировки; [] = все (entry)
@@ -386,6 +387,22 @@ def _remove_owner_dropin() -> None:
     _run(["chown", "-R", "root:root", str(m._CFG_DIR)])
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", m._SERVICE_NAME])
+
+
+_MCS_MARK = "0x901"          # метка каскада (mangle MARK по owner-uid)
+_RU_IPSET = "awg_ru_networks"  # RU-блок-лист (ведёт AWG-каскад; hash:net)
+
+
+def _ru_ipset_ready() -> bool:
+    """Есть ли рабочий RU-список awg_ru_networks (его ведёт AWG-каскад).
+    Без сета правило RU-исключения не ставим — мягкая деградация,
+    каскад работает как раньше (всё через Exit-ы)."""
+    if not shutil.which("ipset"):
+        return False
+    r = _run(["ipset", "list", _RU_IPSET], capture=True)
+    if r.returncode != 0:
+        return False
+    return "Number of entries: 0" not in (r.stdout or "")
 
 
 def _matcher_args(st: dict) -> Optional[list]:
@@ -1423,6 +1440,15 @@ def _rule_specs(st: dict, bal: Optional[dict] = None) -> list:
     specs = []
     if not M:
         return specs
+    uid = _mita_uid()
+    # unify 30.12.2026: matcher "cgroup" на kernel 7.0.0-48 добавляется, но
+    # НЕ матчится (диагностика инцидента 29-30.12) — рабочая схема это
+    # mangle MARK по owner-uid + nat-матч по mark. Ручное правило деплоя
+    # 30.12 стало модульным: строим и чистим его как остальные спеки.
+    if st.get("matcher") == "cgroup" and uid is not None:
+        specs.append({"table": "mangle", "chain": "OUTPUT",
+                      "rest": ["-m", "owner", "--uid-owner", str(uid),
+                               "-j", "MARK", "--set-xmark", _MCS_MARK]})
 
     # guard: loopback-цели mita не заворачиваем (DNS на 127.0.0.1 и т.п.).
     # Фикс бага 01.10 (критический, E2E-обрыв): было «! -d 127.0.0.0/8» —
@@ -1455,6 +1481,16 @@ def _rule_specs(st: dict, bal: Optional[dict] = None) -> list:
                          "-j", "RETURN"],
         })
 
+    # unify 30.12.2026: RU-цели остаются на Entry (единая схема — RU в RU,
+    # зарубежное через Exit-ы). Список ведёт AWG-каскад; сета нет — пропускаем.
+    if st.get("ru_exempt") and _ru_ipset_ready():
+        specs.append({
+            "table": "nat", "chain": "OUTPUT",
+            "rest": M + ["-p", "tcp",
+                         "-m", "set", "--match-set", _RU_IPSET, "dst",
+                         "-m", "comment", "--comment", "mcs-ru-exempt",
+                         "-j", "RETURN"],
+        })
     act_all = _active_exits(st)
     # пин ортогонален составу: резолв закреплённого — по полному
     # активному списку (закреплён вне состава — работает, явный override)
@@ -1504,12 +1540,42 @@ def _rule_specs(st: dict, bal: Optional[dict] = None) -> list:
             "rest": M + ["-p", "udp", "!", "-d", "127.0.0.0/8",
                          "-j", "REJECT", "--reject-with", "icmp-port-unreachable"],
         })
+    # unify 30.12.2026: v6 fail-fast. Каскад v4-only (REDIRECT только в v4),
+    # AAAA-резолв отфильтрован dnsmasq-mita, но IP-литералы v6 из клиента
+    # mita диалит напрямую (живой кейс: FCM [2a00:1450:...]:5228 под ТСПУ —
+    # connect «успешен», данные режутся, соединение висит). Режем сразу:
+    # клиент получает отказ и фоллбэчится на v4 → v4-каскад → Exit.
+    if uid is not None:
+        specs.append({
+            "table": "filter", "chain": "OUTPUT", "ip6": True,
+            "insert": True,
+            "rest": ["-m", "owner", "--uid-owner", str(uid),
+                     "-p", "tcp", "!", "-o", "lo",
+                     "-j", "REJECT", "--reject-with", "tcp-reset"],
+        })
+        specs.append({
+            "table": "filter", "chain": "OUTPUT", "ip6": True,
+            "insert": True,
+            "rest": ["-m", "owner", "--uid-owner", str(uid),
+                     "-p", "udp", "!", "-o", "lo",
+                     "-j", "REJECT", "--reject-with", "icmp6-port-unreachable"],
+        })
     return specs
 
 
 def _spec_argv(spec: dict, add: bool) -> list:
+    """argv для -A/-D. ip6-спеки идут через ip6tables; insert-спеки при
+    добавлении вставляются в голову цепочки (v6 REJECT должен стоять выше
+    возможных blanket-ACCEPT в ufw6-user-output), при удалении позиция
+    не важна (-D ищет по содержимому)."""
+    if spec.get("ip6"):
+        ipt = "ip6tables"
+    else:
+        ipt = "iptables"
+    if add and spec.get("insert"):
+        return [ipt, "-t", spec["table"], "-I", spec["chain"], "1"] + spec["rest"]
     flag = "-A" if add else "-D"
-    return ["iptables", "-t", spec["table"], flag, spec["chain"]] + spec["rest"]
+    return [ipt, "-t", spec["table"], flag, spec["chain"]] + spec["rest"]
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1580,7 +1646,7 @@ def _live_cascade_rules(st: dict) -> Optional[dict]:
     if uid is not None:
         sigs.append(f"-m owner --uid-owner {uid}")
     out: dict = {}
-    for table in ("nat", "filter"):
+    for table in ("nat", "filter", "mangle"):
         try:
             r = _run(["iptables", "-t", table, "-S", "OUTPUT"],
                      capture=True)
@@ -1605,14 +1671,39 @@ def _live_cascade_rules(st: dict) -> Optional[dict]:
             if not ours and "127.0.0.0/8" in argv and "RETURN" in argv:
                 ours = True
             if not ours and ("mcs-b4-exempt" in argv
-                             or "mcs-b4-ownip" in argv):
+                             or "mcs-b4-ownip" in argv
+                             or "mcs-ru-exempt" in argv):
+                ours = True
+            if not ours and "MARK" in argv and "set-xmark" in argv:
                 ours = True
             if (not ours and "REJECT" in argv
-                    and "icmp-port-unreachable" in argv):
+                    and ("icmp-port-unreachable" in argv
+                         or "icmp6-port-unreachable" in argv
+                         or "tcp-reset" in argv)):
                 ours = True
             if ours:
                 rows.append(argv)
         out[table] = rows
+    # unify 30.12.2027: v6 fail-fast живёт в ip6tables filter OUTPUT —
+    # без него счётчик живых правил занижен и тик перестраивал бы
+    # правила каждую минуту (вечный out_of_sync).
+    try:
+        r6 = _run(["ip6tables", "-t", "filter", "-S", "OUTPUT"],
+                  capture=True)
+    except OSError:
+        r6 = None
+    if r6 is not None and r6.returncode == 0:
+        rows6 = []
+        for raw_line in (r6.stdout or "").splitlines():
+            if not raw_line.startswith("-A OUTPUT "):
+                continue
+            line = raw_line.replace('"', "")
+            if f"-m owner --uid-owner {uid}" not in line:
+                continue
+            if "REJECT" not in line:
+                continue
+            rows6.append(line[len("-A OUTPUT "):].split())
+        out["filter6"] = rows6
     return out
 
 
@@ -1638,8 +1729,13 @@ def _rules_in_sync(st: dict) -> Optional[bool]:
     if sum(len(v) for v in live.values()) != len(applied):
         return False
     for sp in applied:
-        if not proto_ipt_rule_exists(sp["table"], sp["chain"],
-                                     sp["rest"]):
+        if sp.get("ip6"):
+            r = _run(["ip6tables", "-t", sp["table"], "-C", sp["chain"]]
+                     + sp["rest"], capture=True)
+            if r.returncode != 0:
+                return False
+        elif not proto_ipt_rule_exists(sp["table"], sp["chain"],
+                                       sp["rest"]):
             return False
     return True
 
@@ -1709,7 +1805,7 @@ def _purge_orphan_rules(st: dict) -> None:
     uid = _mita_uid()
     if uid is not None:
         sigs.append(f"-m owner --uid-owner {uid}")
-    for table in ("nat", "filter"):
+    for table in ("nat", "filter", "mangle"):
         r = _run(["iptables", "-t", table, "-S", "OUTPUT"], capture=True)
         if r.returncode != 0:
             continue
@@ -1735,14 +1831,33 @@ def _purge_orphan_rules(st: dict) -> None:
             if not ours and "127.0.0.0/8" in argv and "RETURN" in argv:
                 ours = True
             if not ours and ("mcs-b4-exempt" in argv
-                             or "mcs-b4-ownip" in argv):
+                             or "mcs-b4-ownip" in argv
+                             or "mcs-ru-exempt" in argv):
+                ours = True
+            if not ours and "MARK" in argv and "set-xmark" in argv:
                 ours = True
             if (not ours and "REJECT" in argv
-                    and "icmp-port-unreachable" in argv):
+                    and ("icmp-port-unreachable" in argv
+                         or "tcp-reset" in argv)):
                 ours = True
             if ours:
                 _run(["iptables", "-t", table, "-D", "OUTPUT"] + argv,
                      capture=True)
+    # unify: v6 fail-fast сироты в ip6tables filter OUTPUT (смена
+    # матчера/выключение каскада не должны оставлять v6-REJECT)
+    r6 = _run(["ip6tables", "-t", "filter", "-S", "OUTPUT"], capture=True)
+    if r6.returncode == 0:
+        for raw_line in (r6.stdout or "").splitlines():
+            if not raw_line.startswith("-A OUTPUT "):
+                continue
+            line = raw_line.replace('"', "")
+            if f"-m owner --uid-owner {uid}" not in line:
+                continue
+            if "REJECT" not in line:
+                continue
+            argv = line[len("-A OUTPUT "):].split()
+            _run(["ip6tables", "-t", "filter", "-D", "OUTPUT"] + argv,
+                 capture=True)
 
 
 def _rule_specs_all_variants(st: dict) -> list:
@@ -1775,6 +1890,29 @@ def _rule_specs_all_variants(st: dict) -> list:
                            "-m", "set", "--match-set", _B4_IPSET, "dst",
                            "-m", "comment", "--comment", "mcs-b4-exempt",
                            "-j", "RETURN"]})
+        # unify 30.12.2026: RU-исключение (mcs-ru-exempt) — перечислимо
+        _add({"table": "nat", "chain": "OUTPUT",
+              "rest": M + ["-p", "tcp",
+                           "-m", "set", "--match-set", _RU_IPSET, "dst",
+                           "-m", "comment", "--comment", "mcs-ru-exempt",
+                           "-j", "RETURN"]})
+        # unify: mangle MARK (правило деплоя 30.12 было ручным — теперь
+        # модульное; зачистка ловит и старые ручные экземпляры)
+        _uid = _mita_uid()
+        if _uid is not None:
+            _add({"table": "mangle", "chain": "OUTPUT",
+                  "rest": ["-m", "owner", "--uid-owner", str(_uid),
+                           "-j", "MARK", "--set-xmark", _MCS_MARK]})
+            # unify: v6 fail-fast (обе формы reject)
+            _add({"table": "filter", "chain": "OUTPUT", "ip6": True,
+                  "rest": ["-m", "owner", "--uid-owner", str(_uid),
+                           "-p", "tcp", "!", "-o", "lo",
+                           "-j", "REJECT", "--reject-with", "tcp-reset"]})
+            _add({"table": "filter", "chain": "OUTPUT", "ip6": True,
+                  "rest": ["-m", "owner", "--uid-owner", str(_uid),
+                           "-p", "udp", "!", "-o", "lo",
+                           "-j", "REJECT",
+                           "--reject-with", "icmp6-port-unreachable"]})
         for e in st.get("exits", []):
             rp = e.get("redsocks_port")
             if not rp:

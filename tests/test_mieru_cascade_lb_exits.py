@@ -212,8 +212,16 @@ def test_rule_specs_pinned_outside_selection_still_works():
 def test_rule_specs_guard_comes_first():
     st = _st(lb_exits=["e1", "e4"], strategy="rr")
     specs = mc._rule_specs(st)
-    assert "RETURN" in specs[0]["rest"]                # loopback guard
-    assert "127.0.0.0/8" in specs[0]["rest"]
+    # unify 30.12.2026: при matcher=cgroup первым идёт mangle MARK
+    # (owner-uid -> 0x901), loopback guard — первое NAT-правило
+    if st.get("matcher") == "cgroup":
+        assert specs[0]["table"] == "mangle"
+        assert "MARK" in specs[0]["rest"] and "set-xmark" in specs[0]["rest"]
+        nat_specs = [s for s in specs if s["table"] == "nat"]
+    else:
+        nat_specs = specs
+    assert "RETURN" in nat_specs[0]["rest"]            # loopback guard
+    assert "127.0.0.0/8" in nat_specs[0]["rest"]
 
 
 # ── 4. зачистка покрывает ВСЕ Exit-ы (superset) ────────────────────────
