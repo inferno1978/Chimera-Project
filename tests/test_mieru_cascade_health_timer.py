@@ -1,6 +1,6 @@
 """Unit-тесты systemd-юнитов mieru_cascade: расписание health-таймера.
 
-Task 23: сокращение интервала 2 мин -> 1 мин (OnCalendar=*:0/1) для
+Task 23: сокращение интервала 2 мин -> 1 мин (OnCalendar=*-*-* *:0/1:15) для
 минимизации окна медленного пути новых GGC-IP (querylog-harvest
 добирает их только на следующем тике). Тест фиксирует контракт
 таймера: ежеминутный календарь, ограниченный AccuracySec (дефолт
@@ -54,10 +54,10 @@ def _rmtree(p: Path):
 
 class TestHealthTimerSchedule(_UnitsTmpBase):
     def test_every_minute_calendar(self):
-        """Таймер ежеминутный: OnCalendar=*:0/1 + AccuracySec=10s."""
+        """Таймер ежеминутный: OnCalendar=*-*-* *:0/1:15 + AccuracySec=10s."""
         self._write_units()
         timer = self.unit_timer.read_text()
-        self.assertIn("OnCalendar=*:0/1", timer)
+        self.assertIn("OnCalendar=*-*-* *:0/1:15", timer)
         self.assertIn("AccuracySec=10s", timer)
         self.assertIn("Persistent=true", timer)
         self.assertIn("WantedBy=timers.target", timer)
@@ -94,6 +94,15 @@ class TestHealthServiceUnit(_UnitsTmpBase):
         self._write_units()
         service = self.unit_health.read_text()
         self.assertIn("Nice=10", service)
+
+    def test_service_cpu_capped(self):
+        """Тик ограничен CPUQuota (инцидент 2-ядерной entry RU1
+        30.12.2026: совпадение тиков :01 с cron-штормом hm-check
+        давало пик 92-100% каждую минуту — алерты монитор-бота)."""
+        self._write_units()
+        service = self.unit_health.read_text()
+        self.assertIn("CPUQuota=", service)
+        self.assertIn("CPUWeight=20", service)
 
     def test_wrapper_written_executable(self):
         """Wrapper пишется и получает +x (иначе таймер умрёт на EACCES)."""

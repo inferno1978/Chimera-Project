@@ -679,11 +679,12 @@ class TestFailoverSetupTeardown(_CascadeTestBase):
         self.assertIn("sys.path.insert", wrapper)          # PYTHONPATH-safe
         self.assertIn("awgs_cascade_failover_check", wrapper)
         timer = self._timer.read_text()
-        self.assertIn("OnCalendar=*:0/1", timer)           # каждую минуту
+        self.assertIn("OnCalendar=*-*-* *:0/1:45", timer)           # каждую минуту
         self.assertIn("AccuracySec=10s", timer)
         self.assertIn("Persistent=true", timer)
         svc = self._svc.read_text()
         self.assertIn("Type=oneshot", svc)
+        self.assertIn("CPUQuota=", svc)
 
         calls = [" ".join(c[0][0]) for c in
                  self.mock_core._run.call_args_list]

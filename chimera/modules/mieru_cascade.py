@@ -2301,6 +2301,8 @@ def _write_units() -> None:
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
+    _cores = os.cpu_count() or 4
+    _cpu_quota = "50%" if _cores <= 2 else "400%"
     _UNIT_HEALTH.write_text(
         "[Unit]\n"
         "Description=Mieru cascade health check + rebalance\n"
@@ -2313,6 +2315,12 @@ def _write_units() -> None:
         "# (load >100% в пиках). Наследуется всеми детьми (curl,\n"
         "# mieru test) — привилегий (ipset/iptables) не отнимает.\n"
         "Nice=10\n"
+        f"# 2026-12-30: CPU-приглушение тика — инцидент 2-ядерной entry RU1\n"
+        f"# (30.12: совпадение тика :01 с awg-тиком и cron-штормом hm-check\n"
+        f"# давало пик 92-100% CPU каждые 60с — алерты монитор-бота >90%);\n"
+        f"# квота {_cpu_quota} оставляет ядра прод-трафику mita/redsocks\n"
+        f"CPUQuota={_cpu_quota}\n"
+        "CPUWeight=20\n"
         f"ExecStart={_HEALTH_WRAPPER}\n"
     )
     _UNIT_HEALTH_T.write_text(
@@ -2320,7 +2328,10 @@ def _write_units() -> None:
         "Description=Mieru cascade health timer\n"
         "\n"
         "[Timer]\n"
-        "OnCalendar=*:0/1\n"
+        "# 2026-12-30: старт на :15-й секунде — разнос с cron-волной :00\n"
+        "# (failover-watch hm-check) и awg-тиком :45; каденс каждую\n"
+        "# минуту сохранён (Task 23)\n"
+        "OnCalendar=*-*-* *:0/1:15\n"
         "AccuracySec=10s\n"
         "Persistent=true\n"
         "\n"

@@ -2043,6 +2043,8 @@ def awgs_cascade_failover_setup() -> bool:
     AWGS_FAILOVER_SCRIPT.write_text(wrapper)
     AWGS_FAILOVER_SCRIPT.chmod(0o755)
 
+    _cores = __import__("os").cpu_count() or 4
+    _cpu_quota = "50%" if _cores <= 2 else "400%"
     AWGS_SYSTEMD_FAILOVER_SVC.write_text(
         "[Unit]\n"
         "Description=AWG Cascade failover check (multi-exit health)\n"
@@ -2050,6 +2052,11 @@ def awgs_cascade_failover_setup() -> bool:
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
+        f"# 2026-12-30: CPU-приглушение (инцидент 2-ядерной entry RU1 —\n"
+        f"# пик 92-100% в :01 при совпадении с mieru-тиком и cron-штормом;\n"
+        f"# см. mieru_cascade._write_units)\n"
+        f"CPUQuota={_cpu_quota}\n"
+        "CPUWeight=20\n"
         f"ExecStart={AWGS_FAILOVER_SCRIPT}\n"
     )
     AWGS_SYSTEMD_FAILOVER_TIMER.write_text(
@@ -2057,7 +2064,9 @@ def awgs_cascade_failover_setup() -> bool:
         "Description=AWG Cascade multi-exit failover (health-тик каждую минуту)\n"
         "\n"
         "[Timer]\n"
-        "OnCalendar=*:0/1\n"
+        "# 2026-12-30: старт на :45-й секунде — разнос с cron-волной :00\n"
+        "# и mieru-тиком :15\n"
+        "OnCalendar=*-*-* *:0/1:45\n"
         "AccuracySec=10s\n"
         "Persistent=true\n"
         "\n"
