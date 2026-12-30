@@ -1641,7 +1641,8 @@ def _live_cascade_rules(st: dict) -> Optional[dict]:
         rp = e.get("redsocks_port")
         if rp:
             rps.add(str(rp))
-    sigs = [f"-m cgroup --path {_MITA_CGROUP}"]
+    sigs = [f"-m cgroup --path {_MITA_CGROUP}",
+            f"-m mark --mark {_MCS_MARK}"]
     uid = _mita_uid()
     if uid is not None:
         sigs.append(f"-m owner --uid-owner {uid}")
@@ -1801,7 +1802,8 @@ def _purge_orphan_rules(st: dict) -> None:
         rp = e.get("redsocks_port")
         if rp:
             rps.add(str(rp))
-    sigs = [f"-m cgroup --path {_MITA_CGROUP}"]
+    sigs = [f"-m cgroup --path {_MITA_CGROUP}",
+            f"-m mark --mark {_MCS_MARK}"]
     uid = _mita_uid()
     if uid is not None:
         sigs.append(f"-m owner --uid-owner {uid}")
