@@ -1810,8 +1810,7 @@ def _ipt_return_rule_exists(ipt: str, dport: str) -> bool:
     (iptables или ip6tables). Через iptables -C (check).
     """
     r = _run([ipt, "-t", "nat", "-C", "OUTPUT",
-              "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
-                  "system.slice/mita.service", "-j", "RETURN"],
+              "-p", "tcp", "--dport", dport, "-m", "mark", "!", "--mark", "0x901", "-j", "RETURN"],
              capture=True, check=False)
     return r.returncode == 0
 
@@ -1833,8 +1832,7 @@ def _ipt_remove_all_return_rules(ipt: str, dport: str) -> int:
         if not _ipt_return_rule_exists(ipt, dport):
             break
         r = _run([ipt, "-t", "nat", "-D", "OUTPUT",
-                  "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
-                  "system.slice/mita.service", "-j", "RETURN"],
+                  "-p", "tcp", "--dport", dport, "-m", "mark", "!", "--mark", "0x901", "-j", "RETURN"],
                  capture=True, check=False)
         if r.returncode != 0:
             break
@@ -1864,8 +1862,7 @@ def _ipt_ensure_single_return_rule(ipt: str, dport: str) -> int:
     """
     removed = _ipt_remove_all_return_rules(ipt, dport)
     _run([ipt, "-t", "nat", "-A", "OUTPUT",
-          "-p", "tcp", "--dport", dport, "-m", "cgroup", "!", "--path",
-                  "system.slice/mita.service", "-j", "RETURN"],
+          "-p", "tcp", "--dport", dport, "-m", "mark", "!", "--mark", "0x901", "-j", "RETURN"],
          capture=True, check=False)
     return removed
 

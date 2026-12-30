@@ -332,7 +332,7 @@ def _probe_cgroup() -> bool:
     nf_tables): rc=0 на A/B/DE. Проба безвредна: правило добавляется и
     тут же удаляется.
     """
-    spec = ["-m", "cgroup", "--path", _MITA_CGROUP, "-j", "RETURN"]
+    spec = ["-m", "mark", "--mark", "0x901", "-j", "RETURN"]
     r = _run(["iptables", "-t", "nat", "-A", "OUTPUT"] + spec, capture=True)
     if r.returncode != 0:
         return False
@@ -392,7 +392,7 @@ def _matcher_args(st: dict) -> Optional[list]:
     """argv-фрагмент матчинга процесса mita для iptables-правил."""
     mode = st.get("matcher")
     if mode == "cgroup":
-        return ["-m", "cgroup", "--path", _MITA_CGROUP]
+        return ["-m", "mark", "--mark", "0x901"]
     if mode == "owner":
         uid = _mita_uid()
         if uid is None:
