@@ -2290,8 +2290,10 @@ class TestReturnRuleMitaExemption(unittest.TestCase):
     dual-stack нодах (RU2), при том что на v4-only (RU1) всё работало.
 
     Контракт: все три операции над RETURN-правилом (-C/-D/-A) несут
-    "-m cgroup ! --path system.slice/mita.service" — порядок применения
-    mtproto/mieru_cascade перестаёт быть важным.
+    "-m mark ! --mark 0x901" (unify 30.12.2026: cgroup --path на kernel
+    7.0.0-48 добавляется, но не матчится; метку 0x901 ставит mangle MARK
+    owner-uid из mieru_cascade) — порядок применения mtproto/mieru_cascade
+    перестаёт быть важным.
     """
 
     def setUp(self):
@@ -2308,13 +2310,15 @@ class TestReturnRuleMitaExemption(unittest.TestCase):
         return fake_run, cmds
 
     def _assert_negated(self, cmd):
+        # unify 30.12.2026 (237e2c0): негация переведена с cgroup --path
+        # (добавляется, но НЕ матчится на kernel 7.0.0-48) на mark 0x901
+        # (метку ставит mangle MARK owner-uid из mieru_cascade)
         self.assertIn("-m", cmd)
-        self.assertIn("cgroup", cmd)
+        self.assertIn("mark", cmd)
         self.assertIn("!", cmd)
-        self.assertIn("--path", cmd)
-        self.assertEqual(cmd[cmd.index("--path") + 1],
-                         "system.slice/mita.service")
-        self.assertLess(cmd.index("--path"), cmd.index("-j"))
+        self.assertIn("--mark", cmd)
+        self.assertEqual(cmd[cmd.index("--mark") + 1], "0x901")
+        self.assertLess(cmd.index("--mark"), cmd.index("-j"))
 
     def test_ensure_adds_negated_cgroup_match(self):
         from chimera.modules import mtproto

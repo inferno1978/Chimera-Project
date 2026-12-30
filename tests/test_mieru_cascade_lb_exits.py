@@ -216,7 +216,7 @@ def test_rule_specs_guard_comes_first():
     # (owner-uid -> 0x901), loopback guard — первое NAT-правило
     if st.get("matcher") == "cgroup":
         assert specs[0]["table"] == "mangle"
-        assert "MARK" in specs[0]["rest"] and "set-xmark" in specs[0]["rest"]
+        assert "MARK" in specs[0]["rest"] and "--set-xmark" in specs[0]["rest"]
         nat_specs = [s for s in specs if s["table"] == "nat"]
     else:
         nat_specs = specs
