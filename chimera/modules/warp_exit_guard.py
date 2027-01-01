@@ -62,8 +62,8 @@ Exit-WARP Guard — автопилот туннеля «Exit за Cloudflare WAR
   • dry_run: полный цикл диагностики с логом действий БЕЗ выполнения.
 
 КАСТОМИЗАЦИЯ (всё — в TUI «Настройки сети → G → 3», персист в
-  /var/lib/xray-installer/warp-guard.json, cron переустанавливается при
-  смене интервала): интервал проверок, пороги мёртвого/свежего хендшейка,
+  /var/lib/xray-installer/warp-exit-guard.json, cron переустанавливается
+  при смене интервала): интервал проверок, пороги мёртвого/свежего хендшейка,
   пороги fallback/restore, cooldown, действие при смерти (routes/stop/
   stop_disable), действие при восстановлении (full/full_restart),
   верификация trace после restore + URL, транзит AWG-каскада, dry-run,
@@ -141,7 +141,22 @@ def _warn(msg: str) -> None:
 # =============================================================================
 #  КОНСТАНТЫ
 # =============================================================================
-CONFIG_FILE  = Path("/var/lib/xray-installer/warp-guard.json")
+# Свой файл состояния (02.01.2027): раньше был /var/lib/xray-installer/
+# warp-guard.json — ТОТ ЖЕ путь, что и конфиг стража туннеля (warp_guard.py
+# WARP_GUARD_CONFIG_FILE). Оба cron-стража на одной ноде читали/писали один
+# файл РАЗНЫМИ схемами (плоский конфиг+runtime здесь; DEFAULT_CFG там):
+# save_runtime() после каждого цикла перезатирал настройки стража туннеля,
+# save_cfg() из его TUI — стираял состояние/события/пороги exit-гарда.
+# Лок/крон/обёртки всегда были разные, тесты патчат пути в разные tmp —
+# потому не ловилось. Совместимость со старыми установками: migrate_legacy_
+# state_file() (вызов из run_check_cycle/install_guard) переносит старый
+# файл ТОЛЬКО по exit-подписи; конфиг стража туннеля не трогается вовсе.
+CONFIG_FILE         = Path("/var/lib/xray-installer/warp-exit-guard.json")
+LEGACY_CONFIG_FILE  = Path("/var/lib/xray-installer/warp-guard.json")
+# Крон стража туннеля (warp_guard.py) — для ко-экзистенс-заметки в install:
+# после разъезда state-файлов оба стража легитимно сосуществуют (туннельный
+# ротирует endpoint при деградации, exit-гард снимает сплиты при чёрной дыре).
+TUNNEL_GUARD_CRON_FILE = Path("/etc/cron.d/chimera-warp-guard")
 LOG_FILE     = Path("/var/log/warp-guard.log")
 CRON_FILE    = Path("/etc/cron.d/warp-guard")
 WRAPPER      = Path("/usr/local/bin/warp-guard-check.sh")
@@ -792,6 +807,76 @@ def load_raw() -> dict:
     return {}
 
 
+# ── Миграция со старого пути (warp-guard.json → warp-exit-guard.json) ────────
+# Подписи схем: пересечение DEFAULT_CONFIG стража туннеля (warp_guard.py) и
+# конфига exit-гарда — только булевы enabled/dry_run (разные по смыслу, но
+# безвредные при санитизации), остальные ключи дизъюнктны.
+LEGACY_EXIT_KEYS = (          # подпись ЭТОГО модуля (плоский config+runtime)
+    "check_interval_min", "fail_threshold", "fallback_action",
+    "restore_action", "handshake_dead_sec", "recover_threshold",
+)
+LEGACY_TUNNEL_KEYS = (        # подпись стража туннеля (warp_guard.DEFAULT_CFG)
+    "auto_heal", "probe_ip", "flap_handshake_age", "window_minutes",
+    "fail_ticks", "max_rebuilds_per_hour",
+)
+
+
+def migrate_legacy_state_file() -> str:
+    """One-shot перенос состояния со старого пути warp-guard.json (до
+    разъезда файлов 02.01.2027). Идемпотентен: срабатывает только когда
+    нового файла НЕТ, а старый есть и опознан как exit-guard (подпись
+    его схемы). Конфиг стража туннеля (своя подпись) не трогается ВООБЩЕ;
+    смешанный файл (крайне маловероятный живой кейс двух стражей на
+    старом коде) — из него ЗАБИРАЮТСЯ только exit-ключи, файл остаётся
+    стражу туннеля. Возвращает человекочитаемый вердикт для лога."""
+    try:
+        if CONFIG_FILE.exists():
+            return "skip: новый файл уже есть"
+        if not LEGACY_CONFIG_FILE.exists():
+            return "skip: legacy-файла нет"
+        try:
+            raw = json.loads(LEGACY_CONFIG_FILE.read_text())
+        except Exception as e:
+            return f"skip: legacy нечитаем ({e}) — оставлен на месте"
+        if not isinstance(raw, dict):
+            return "skip: legacy не dict — оставлен на месте"
+        has_exit = any(k in raw for k in LEGACY_EXIT_KEYS)
+        has_tunnel = any(k in raw for k in LEGACY_TUNNEL_KEYS)
+        if not has_exit:
+            # конфиг стража туннеля (или чужой файл) — НЕ НАШИ данные
+            return "skip: legacy без exit-подписи (конфиг стража туннеля?) — не тронут"
+        if not has_tunnel:
+            # чистое exit-состояние: переносим файл целиком, старый убираем
+            CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONFIG_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(raw, indent=2, ensure_ascii=False))
+            tmp.replace(CONFIG_FILE)
+            try:
+                CONFIG_FILE.chmod(0o600)
+            except Exception:
+                pass
+            LEGACY_CONFIG_FILE.unlink(missing_ok=True)
+            log_line(f"миграция legacy-состояния: {LEGACY_CONFIG_FILE} → "
+                     f"{CONFIG_FILE} (чистое exit-состояние)")
+            return "migrated: чистое legacy-состояние перенесено"
+        # смешанный: забираем ТОЛЬКО свои ключи, legacy остаётся стражу туннеля
+        data = {k: v for k, v in raw.items() if k in DEFAULT_CONFIG
+                or k in DEFAULT_RUNTIME}
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        tmp.replace(CONFIG_FILE)
+        try:
+            CONFIG_FILE.chmod(0o600)
+        except Exception:
+            pass
+        log_line(f"миграция legacy-состояния: из смешанного {LEGACY_CONFIG_FILE} "
+                 f"забраны exit-ключи → {CONFIG_FILE} (legacy оставлен стражу туннеля)")
+        return "migrated: exit-ключи извлечены из смешанного файла"
+    except Exception as e:
+        return f"skip: ошибка миграции ({e}) — продолжаем без неё"
+
+
 def load_config() -> dict:
     return sanitize_config(load_raw())
 
@@ -1060,6 +1145,7 @@ def run_check_cycle(verbose: bool = False) -> dict:
     Выключенный guard выходит ДО любых проб (цикл бесплатный — cron
     остаётся установленным, включение из TUI поднимает сторож сразу).
     Возвращает {'action','reason','state'} для TUI/CLI."""
+    migrate_legacy_state_file()   # one-shot: старые установки до 02.01.2027
     cfg = load_config()
     if not cfg.get("enabled"):
         log_line("цикл пропущен: guard выключен", "INFO")
@@ -1188,6 +1274,7 @@ def install_guard(cfg: Optional[dict] = None, enable: bool = True) -> tuple:
     """Установить cron + wrapper (+ включить guard). Идемпотентно:
     повторная установка обновляет интервал."""
     try:
+        migrate_legacy_state_file()   # до первого чтения конфига
         cfg = sanitize_config(cfg or load_config())
         if enable:
             cfg["enabled"] = True
@@ -1223,10 +1310,17 @@ run_check_cycle()
         save_config(cfg)
         log_line(f"установлен: cron {cron_expr(interval)} + wrapper "
                  f"(enabled={cfg['enabled']}, dry_run={cfg['dry_run']})")
+        # Ко-экзистенс: страж туннеля (warp_guard.py) на этой же ноде —
+        # после разъезда state-файлов (02.01.2027) оба легитимно работают
+        # вместе: его cron chimera-warp-guard, его конфиг warp-guard.json.
+        coexist = ("\n  • страж туннеля (WARP → 16) тоже установлен:"
+                   "\n    state-файлы разъехались, сосуществование безопасно"
+                   if TUNNEL_GUARD_CRON_FILE.exists() else "")
         return True, (f"Guard установлен:\n"
                       f"  • cron: каждые {interval} мин ({cron_expr(interval)})\n"
                       f"  • guard: {'ВКЛЮЧЁН' if cfg['enabled'] else 'выключен'}\n"
-                      f"  • dry-run: {'ДА (только лог)' if cfg['dry_run'] else 'нет'}")
+                      f"  • dry-run: {'ДА (только лог)' if cfg['dry_run'] else 'нет'}"
+                      f"{coexist}")
     except Exception as e:
         return False, f"Ошибка установки: {e}"
 

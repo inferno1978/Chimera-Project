@@ -444,10 +444,16 @@ class TestPersistence(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.cfg_file = Path(self._tmp.name) / "warp-guard.json"
-        patcher = patch.object(weg, "CONFIG_FILE", self.cfg_file)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        base = Path(self._tmp.name)
+        self.cfg_file = base / "warp-exit-guard.json"
+        self.legacy_file = base / "warp-guard.json"
+        patchers = [
+            patch.object(weg, "CONFIG_FILE", self.cfg_file),
+            patch.object(weg, "LEGACY_CONFIG_FILE", self.legacy_file),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -482,7 +488,8 @@ class TestCheckCycleIntegration(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
         patchers = [
-            patch.object(weg, "CONFIG_FILE", base / "warp-guard.json"),
+            patch.object(weg, "CONFIG_FILE", base / "warp-exit-guard.json"),
+            patch.object(weg, "LEGACY_CONFIG_FILE", base / "warp-guard.json"),
             patch.object(weg, "LOG_FILE", base / "warp-guard.log"),
             patch.object(weg, "CRON_FILE", base / "cron" / "warp-guard"),
             patch.object(weg, "WRAPPER", base / "bin" / "check.sh"),
@@ -653,14 +660,18 @@ class TestInstallAndHeader(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
-        self.cfg_file = base / "warp-guard.json"
+        self.cfg_file = base / "warp-exit-guard.json"
+        self.legacy_file = base / "warp-guard.json"
         self.cron_file = base / "cron" / "warp-guard"
         self.wrapper = base / "bin" / "warp-guard-check.sh"
+        self.tunnel_cron = base / "cron" / "chimera-warp-guard"
         patchers = [
             patch.object(weg, "CONFIG_FILE", self.cfg_file),
+            patch.object(weg, "LEGACY_CONFIG_FILE", self.legacy_file),
             patch.object(weg, "CRON_FILE", self.cron_file),
             patch.object(weg, "WRAPPER", self.wrapper),
             patch.object(weg, "LOG_FILE", base / "warp-guard.log"),
+            patch.object(weg, "TUNNEL_GUARD_CRON_FILE", self.tunnel_cron),
         ]
         for p in patchers:
             p.start()
@@ -686,6 +697,21 @@ class TestInstallAndHeader(unittest.TestCase):
         weg.install_guard(_cfg(check_interval_min=10), enable=False)
         self.assertIn("2-59/10", self.cron_file.read_text())
         self.assertTrue(weg.load_config()["enabled"])  # enable не трогаем
+
+    def test_install_coexistence_notice_with_tunnel_guard(self):
+        # на ноде стоит и страж туннеля (warp_guard.py → cron
+        # chimera-warp-guard): install сообщает о безопасном сосуществовании
+        self.tunnel_cron.parent.mkdir(parents=True, exist_ok=True)
+        self.tunnel_cron.write_text("# страж туннеля\n")
+        ok, msg = weg.install_guard(enable=True)
+        self.assertTrue(ok, msg)
+        self.assertIn("страж туннеля", msg)
+        self.assertIn("разъехались", msg)
+        # без стража туннеля заметки нет
+        self.tunnel_cron.unlink()
+        ok2, msg2 = weg.install_guard(enable=True)
+        self.assertTrue(ok2, msg2)
+        self.assertNotIn("страж туннеля", msg2)
 
     def test_uninstall_keeps_config(self):
         weg.install_guard(enable=True)
@@ -719,6 +745,109 @@ class TestInstallAndHeader(unittest.TestCase):
         # 39f0719: header_payload отдаёт ТОЛЬКО значение (метку «Guard: »
         # рисует потребитель) — иначе двойной префикс «Guard: Guard:»
         self.assertEqual(weg.header_payload()["text"], "выкл")
+
+
+class TestLegacyMigration(unittest.TestCase):
+    """Разъезд state-файлов со стражем туннеля (02.01.2027):
+    warp-guard.json → warp-exit-guard.json. Миграция трогает legacy ТОЛЬКО
+    по exit-подписи; конфиг стража туннеля остаётся нетронутым."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.new_file = base / "warp-exit-guard.json"
+        self.legacy_file = base / "warp-guard.json"
+        patchers = [
+            patch.object(weg, "CONFIG_FILE", self.new_file),
+            patch.object(weg, "LEGACY_CONFIG_FILE", self.legacy_file),
+            patch.object(weg, "LOG_FILE", base / "warp-guard.log"),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_pure_exit_state_migrated_and_legacy_removed(self):
+        # чистое exit-состояние (старая установка exit-гарда):
+        # переносится целиком, legacy убирается
+        legacy = _cfg(enabled=True, check_interval_min=7,
+                      fallback_action="stop")
+        legacy.update(_rt(state=weg.ST_DEGRADED, fail_count=2,
+                          events=[{"event": "fallback"}]))
+        self.legacy_file.write_text(json.dumps(legacy))
+        verdict = weg.migrate_legacy_state_file()
+        self.assertTrue(verdict.startswith("migrated"))
+        self.assertTrue(self.new_file.exists())
+        self.assertFalse(self.legacy_file.exists())
+        moved = json.loads(self.new_file.read_text())
+        self.assertEqual(moved["check_interval_min"], 7)
+        self.assertEqual(moved["state"], weg.ST_DEGRADED)
+
+    def test_tunnel_guard_config_untouched(self):
+        # конфиг стража туннеля (warp_guard.DEFAULT_CFG) — НЕ наши данные:
+        # не мигрируется, новый файл не создаётся
+        tunnel = {"enabled": True, "auto_heal": True, "probe_ip": "1.1.1.1",
+                  "flap_handshake_age": 180, "window_minutes": 30,
+                  "fail_ticks": 4, "max_rebuilds_per_hour": 3}
+        self.legacy_file.write_text(json.dumps(tunnel))
+        verdict = weg.migrate_legacy_state_file()
+        self.assertTrue(verdict.startswith("skip"))
+        self.assertIn("не тронут", verdict)
+        self.assertFalse(self.new_file.exists())
+        # файл стража туннеля не изменился ни битом
+        self.assertEqual(json.loads(self.legacy_file.read_text()), tunnel)
+
+    def test_mixed_file_extracts_exit_keys_only(self):
+        # смешанный файл (живой кейс двух стражей на старом коде):
+        # забираем ТОЛЬКО exit-ключи, legacy остаётся стражу туннеля
+        mixed = {"enabled": True,                       # пересечение схем
+                 "check_interval_min": 4,               # exit-подпись
+                 "fallback_action": "routes",
+                 "state": weg.ST_ARMED,
+                 "auto_heal": True,                     # подпись стража туннеля
+                 "probe_ip": "1.1.1.1"}
+        self.legacy_file.write_text(json.dumps(mixed))
+        verdict = weg.migrate_legacy_state_file()
+        self.assertTrue(verdict.startswith("migrated"))
+        self.assertTrue(self.new_file.exists())
+        self.assertTrue(self.legacy_file.exists())      # стражу туннеля — его
+        extracted = json.loads(self.new_file.read_text())
+        self.assertEqual(extracted["check_interval_min"], 4)
+        self.assertNotIn("auto_heal", extracted)         # чужие ключи не тащим
+        left = json.loads(self.legacy_file.read_text())
+        self.assertEqual(left["probe_ip"], "1.1.1.1")
+
+    def test_idempotent_and_garbage_safe(self):
+        # нового нет, legacy нет → тихий skip; битый JSON → skip, файл жив
+        self.assertTrue(weg.migrate_legacy_state_file().startswith("skip"))
+        self.legacy_file.write_text("{ not json !!!")
+        self.assertTrue(weg.migrate_legacy_state_file().startswith("skip"))
+        self.assertTrue(self.legacy_file.exists())
+        # новый файл уже есть → миграция больше никогда не сработает
+        self.new_file.write_text(json.dumps({"enabled": True}))
+        self.legacy_file.write_text(json.dumps(
+            _cfg(check_interval_min=9)))
+        verdict = weg.migrate_legacy_state_file()
+        self.assertEqual(verdict, "skip: новый файл уже есть")
+        self.assertEqual(json.loads(self.legacy_file.read_text())
+                         ["check_interval_min"], 9)
+
+    def test_run_check_cycle_migrates_automatically(self):
+        # cron-цикл старой установки сам поднимает состояние (без
+        # переустановки): миграция вызывается до чтения конфига
+        legacy = _cfg(enabled=False)      # выключен — цикл сразу выйдет
+        legacy["check_interval_min"] = 6
+        self.legacy_file.write_text(json.dumps(legacy))
+        with patch.object(weg, "_run") as mock_run:
+            res = weg.run_check_cycle()
+        mock_run.assert_not_called()
+        self.assertEqual(res["action"], "disabled")
+        # состояние переехало, настройка сохранилась
+        self.assertTrue(self.new_file.exists())
+        self.assertFalse(self.legacy_file.exists())
+        self.assertEqual(weg.load_config()["check_interval_min"], 6)
 
 
 class TestCoreMenuIntegration(unittest.TestCase):

@@ -80,16 +80,33 @@
 # (провал → мгновенный повторный fallback); stop/stop_disable-режимы —
 # scout-проба wg-guard-probe (конфиг в /etc/wireguard — AppArmor-профиль
 # wg, Table=off, без PostUp/PostDown); resync при внешнем FULL; ремайндеры
-# TG. Персист /var/lib/xray-installer/warp-guard.json (config+runtime,
+# TG. Персист /var/lib/xray-installer/warp-exit-guard.json (config+runtime,
 # sanitize с клампами); dry-run; кастомизация в TUI (пороги/интервал/
 # действия/верификация/транзит/уведомления/журнал). Интеграции: Сеть → G
 # (_core диспетчеризация, паттерн v6_adaptive), status_panel строка
 # «Guard: …», шапка W (warp_exit_toggle, guarded lazy import).
+# v55: +6 тестов (test_warp_exit_guard 51→57) — fix(warp-exit-guard):
+# разъезд state-файла со стражем туннеля — warp_exit_guard.py хранил
+# конфиг+runtime в /var/lib/xray-installer/warp-guard.json, ТОМ ЖЕ файле,
+# что и конфиг стража туннеля (warp_guard.py WARP_GUARD_CONFIG_FILE):
+# оба cron-стража на одной ноде писали один файл разными схемами
+# (save_runtime после каждого цикла ↔ save_cfg из TUI), локи/кроны/
+# обёртки разные, тесты патчат пути в разные tmp — не ловилось. Новый
+# путь /var/lib/xray-installer/warp-exit-guard.json + one-shot миграция
+# по exit-подписи (migrate_legacy_state_file: чистое состояние → перенос
+# целиком; смешанное → забрать только свои ключи, legacy остаётся стражу
+# туннеля; конфиг стража туннеля не трогается вовсе) в run_check_cycle/
+# install_guard; install сообщает о сосуществовании со стражем туннеля.
+# +6: TestLegacyMigration (чистое/туннельное-не-тронуто/смешанное/
+# идемпотентность+битый-JSON/авто-миграция-в-цикле) + ко-экзистенс-нота
+# в install. Регресс чанками: exit_guard 57, exit_toggle+guard+ssh_guard
+# 179, warp-семейство 650 — все зелёные.
 # test_warp_exit_guard: решатель (матрица состояний/гистерезис/cooldown/
 # scout/ремайндер), санитайзеры, парсеры WGF/WGS/WGP/WGR/WGN,
 # команды-строители (fallback/transit-WAN/scout/restore-node_ip),
 # персист, цикл с мок-_run (fallback/restore/verify-fail/эскалация/
-# dry-run/disabled), install/uninstall/header_payload, интеграции.
+# dry-run/disabled), install/uninstall/header_payload (+ко-экзистенс
+# со стражем туннеля), миграция legacy-файла (5), интеграции.
 # v51: +9 ассертов формата — fix(xray-flat-26.12.22): релиз Xray-core
 # v26.12.22 УДАЛИЛ vnext/servers-обёртки outbound-ов (vless/vmess
 # settings.vnext, trojan/ss/socks/http settings.servers мигрированы в flat
@@ -936,10 +953,12 @@ tests.test_linkqr_lib
 tests.test_logrotate
 tests.test_mask_gate
 tests.test_mieru
+tests.test_mieru_cascade_b4_exempt_guard
 tests.test_mieru_cascade_b4qlog
 tests.test_mieru_cascade_egress
 tests.test_mieru_cascade_health_timer
 tests.test_mieru_cascade_lb_exits
+tests.test_mieru_cascade_mita_v4only
 tests.test_mieru_cascade_monitor
 tests.test_mieru_cascade_realm
 tests.test_mieru_cascade_redsocks_guard

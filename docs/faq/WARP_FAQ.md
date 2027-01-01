@@ -2453,7 +2453,10 @@ tail -f /var/log/warp-guard.log                        # журнал цикло
 Артефакты: cron `/etc/cron.d/warp-guard` + wrapper
 `/usr/local/bin/warp-guard-check.sh` (flock -n — медленный scout не
 накладывается на следующий цикл) · конфиг+runtime
-`/var/lib/xray-installer/warp-guard.json` · журнал
+`/var/lib/xray-installer/warp-exit-guard.json` (свой файл с 02.01.2027;
+до этого был общий со стражем туннеля `warp-guard.json` — схемы разные,
+файлы разъехались; старые установки мигрируют автоматически при первом
+же цикле/переустановке — конфиг стража туннеля не трогается) · журнал
 `/var/log/warp-guard.log` + события в конфиге (TUI: G → 4).
 
 ---
