@@ -17,6 +17,10 @@ Unit-тесты для chimera/modules/smart_balancer.py.
  10. _sb_native_balancer_selector_tags — selector живого chain-balancer
  11. run_once — сценарии: наблюдение при нативной ротации, классический
      патч без балансировщика, зонд релейной ноды в хоп
+ 12. _sb_install_cron — nginx-гвард cron-обёртки: unix-сокеты из nginx -T
+     должны существовать (-S) И слушаться (ss -lx) — вместо рестарта nginx
+     после каждого probe (инцидент RU2: холостой restart каждые 15 мин;
+     ss -lx видит unlinked-инод по старому пути — потому нужен [ -S ])
 """
 from __future__ import annotations
 
@@ -1299,6 +1303,185 @@ class TestRunOncePinnedGuard(unittest.TestCase):
         self.assertIn("a.example:443", saved["nodes_meta"])
         # гвард сработал ДО выбора/переключения — active_node_idx не тронут
         self.assertEqual(saved.get("active_node_idx"), -1)
+
+
+class TestCronScriptNginxGuard(unittest.TestCase):
+    """Cron-обёртка _sb_install_cron: nginx-гвард вместо рестарта после каждого probe.
+
+    История (инцидент RU2 138.124.255.238, 12.2026-01.2027): обёртка
+    делала systemctl restart nginx ПОСЛЕ КАЖДОГО probe безусловно; живой
+    хот-патч 13.12 (инод-гард, в репо не попадал) зацикливался — инод сокета
+    читался ДО рестарта nginx, рестарт пересоздавал сокет, каждый следующий
+    запуск видел «изменение» → холостой restart каждые 15 мин, ~1 сек рвались
+    REALITY-хендшейки на :443 (75 холостых рестартов в логе). Новый гвард:
+    сокеты unix:/dev/shm/*.socket из nginx -T должны существовать (-S) И
+    слушаться (ss -lx). Критичная тонкость: xray ExecStartPre УДАЛЯЕТ файл
+    сокета, а ядро продолжает показывать unlinked-инод по старому пути в
+    ss -lx — проверки «только ss» недостаточно, нужен именно [ -S ].
+    """
+
+    def setUp(self):
+        _setup_core_in_sysmodules()
+        self._tmpdir = Path(tempfile.mkdtemp())
+        self._sock = Path(f"/dev/shm/sb-guard-test-{os.getpid()}.socket")
+        self._clean_sock()
+
+    def tearDown(self):
+        import shutil
+        self._clean_sock()
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _clean_sock(self):
+        try:
+            self._sock.unlink()
+        except FileNotFoundError:
+            pass
+
+    # ---------- генерация обёртки и песочница ----------
+
+    def _gen(self):
+        """Сгенерировать cron-обёртку в tmp: артефакты и sys.argv[0] патчатся,
+        чтобы скрипт не залез в реальные /usr/local/bin и /etc/cron.d."""
+        import chimera.modules.smart_balancer as sbm
+        installer = self._tmpdir / "installer.py"
+        installer.write_text("# test installer\n")
+        with patch("chimera.modules.smart_balancer._SB_CRON_SCRIPT",
+                   self._tmpdir / "sb.sh"), \
+             patch("chimera.modules.smart_balancer._SB_CRON_FILE",
+                   self._tmpdir / "cron"), \
+             patch("sys.argv", [str(installer)]):
+            sbm._sb_install_cron(15)
+        return (self._tmpdir / "sb.sh").read_text(encoding="utf-8")
+
+    def _bin_dir(self, nginx_conf_text):
+        """tmp-PATH с фейками nginx (дампит конфиг на -T), systemctl (пишет
+        вызовы в файл) и python3 (no-op); настоящий ss остаётся из системы."""
+        bindir = self._tmpdir / "bin"
+        bindir.mkdir()
+        (bindir / "nginx").write_text(
+            "#!/bin/bash\n"
+            '[ "$1" = "-T" ] && cat "$NGINX_CONF_FAKE"\n'
+            "exit 0\n"
+        )
+        (bindir / "systemctl").write_text(
+            "#!/bin/bash\n"
+            'echo "$@" >> "$SYSTEMCTL_CALLS"\n'
+            "exit 0\n"
+        )
+        (bindir / "python3").write_text("#!/bin/bash\nexit 0\n")
+        for f in bindir.iterdir():
+            f.chmod(0o755)
+        conf = self._tmpdir / "nginx.conf.fake"
+        conf.write_text(nginx_conf_text)
+        return bindir, conf
+
+    def _run(self, script_text, bindir, conf, calls):
+        """Прогнать обёртку (LOG/LOCK переписаны в tmp): (rc, текст лога)."""
+        import subprocess as _sp
+        run_sh = self._tmpdir / "run.sh"
+        calls.write_text("")                        # файл вызовов есть даже при покое
+        txt = script_text.replace(
+            'LOG="/var/log/xray-smart-balancer.log"',
+            f'LOG="{self._tmpdir}/sb.log"').replace(
+            'LOCK="/var/run/xray-smart-balancer.lock"',
+            f'LOCK="{self._tmpdir}/sb.lock"')
+        run_sh.write_text(txt)
+        run_sh.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}:{env.get('PATH', '')}"
+        env["NGINX_CONF_FAKE"] = str(conf)
+        env["SYSTEMCTL_CALLS"] = str(calls)
+        r = _sp.run(["bash", str(run_sh)], capture_output=True, text=True,
+                    timeout=60, env=env, cwd=str(self._tmpdir))
+        log = self._tmpdir / "sb.log"
+        return r.returncode, (log.read_text(encoding="utf-8") if log.exists() else "")
+
+    def _listen_sock(self):
+        """Живой слушающий unix-сокет в /dev/shm (как nginx REALITY-dest)."""
+        import socket as _socket
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.bind(str(self._sock))
+        s.listen(1)
+        self.addCleanup(s.close)
+        return s
+
+    # ---------- тесты ----------
+
+    def test_script_content_guard_not_inode(self):
+        """Шаблон: гвард [ -S ] + ss -lx с автоопределением сокетов из nginx -T
+        (NGINX_BIN-fallback для cron-PATH без /usr/sbin); следов инод-гарда и
+        рестарта вне гварда — нет; bash -n чист; cron */15 и путь скрипта."""
+        import subprocess as _sp
+        script = self._gen()
+        self.assertIn("ss -lx", script)
+        self.assertIn('[ ! -S "$S" ]', script)
+        self.assertIn("nginx guard", script)
+        self.assertIn("NGINX_BIN=$(command -v nginx", script)
+        self.assertNotIn("sockinode", script)   # инод-гвард 13.12 не возвращается
+        self.assertNotIn("stat -c", script)
+        # ровно одна точка рестарта — внутри гварда, не после каждого probe
+        self.assertEqual(script.count("systemctl restart nginx"), 1)
+        run_sh = self._tmpdir / "syntax.sh"
+        run_sh.write_text(script)
+        r = _sp.run(["bash", "-n", str(run_sh)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cron = (self._tmpdir / "cron").read_text(encoding="utf-8")
+        self.assertIn("*/15", cron)
+        self.assertIn(str(self._tmpdir / "sb.sh"), cron)
+
+    def test_healthy_socket_no_restart(self):
+        """Сокет существует и слушается → restart НЕ вызывается (главный кейс:
+        15-минутный cron больше не рвёт REALITY-хендшейки холостым рестартом)."""
+        self._listen_sock()
+        script = self._gen()
+        bindir, conf = self._bin_dir(
+            "server {\n listen unix:%s ssl http2;\n}\n" % self._sock)
+        calls = self._tmpdir / "systemctl.calls"
+        rc, log = self._run(script, bindir, conf, calls)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls.read_text(), "")     # ни одного вызова systemctl
+        self.assertIn("сокеты слушаются", log)
+
+    def test_unlinked_socket_triggers_restart(self):
+        """ПРОД-СЦЕНАРИЙ: xray ExecStartPre удалил файл сокета, nginx держит
+        unlinked-инод (ss -lx ВСЁ ЕЩЁ показывает путь!) → [ -S ] ловит,
+        restart вызывается. Доказывает недостаточность проверки только по ss."""
+        import subprocess as _sp
+        self._listen_sock()
+        self._sock.unlink()                        # файл удалён, слушатель жив
+        ss_out = _sp.run(["ss", "-lx"], capture_output=True, text=True).stdout
+        self.assertIn(str(self._sock), ss_out)     # ядро всё ещё показывает путь
+        script = self._gen()
+        bindir, conf = self._bin_dir(
+            "server {\n listen unix:%s ssl http2;\n}\n" % self._sock)
+        calls = self._tmpdir / "systemctl.calls"
+        rc, log = self._run(script, bindir, conf, calls)
+        self.assertEqual(calls.read_text().strip(), "restart nginx")
+        self.assertIn("restart nginx", log)
+
+    def test_stale_socket_file_without_listener_restarts(self):
+        """Файл сокета есть (stale после падения), но НИКТО не слушает →
+        ss -lx молчит → restart (nginx сам вычистит мёртвый файл и перевяжет)."""
+        s = self._listen_sock()
+        s.close()                                  # слушателя нет, файл остался
+        script = self._gen()
+        bindir, conf = self._bin_dir(
+            "server {\n listen unix:%s ssl http2;\n}\n" % self._sock)
+        calls = self._tmpdir / "systemctl.calls"
+        rc, log = self._run(script, bindir, conf, calls)
+        self.assertEqual(calls.read_text().strip(), "restart nginx")
+
+    def test_no_unix_sockets_no_restart(self):
+        """В конфиге nginx unix-сокетов нет (TCP-dest) → покой: рестарт
+        после каждого probe на таких нодах был чистым вредом."""
+        script = self._gen()
+        bindir, conf = self._bin_dir(
+            "server {\n listen 443 ssl http2;\n}\n")
+        calls = self._tmpdir / "systemctl.calls"
+        rc, log = self._run(script, bindir, conf, calls)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls.read_text(), "")
+        self.assertIn("unix-сокетов в конфиге nginx нет", log)
 
 
 if __name__ == "__main__":

@@ -1220,12 +1220,45 @@ def _sb_install_cron(interval_min: int = PROBE_INTERVAL_MIN) -> None:
 
         echo "[$DATE] Smart Balancer probe start" >> "$LOG"
         python3 "$INSTALLER" --smart-balance >> "$LOG" 2>&1
-        # Перезапускаем nginx после каждого probe — гарантируем что Unix-сокет
-        # /dev/shm/XXXX.socket существует. Нужен restart (не reload) т.к. только
-        # restart пересоздаёт сокет после того как xray его удалил через ExecStartPre.
-        systemctl restart nginx >> "$LOG" 2>&1 \
-            && echo "[$DATE] nginx restart — OK" >> "$LOG" \
-            || echo "[$DATE] nginx restart — FAIL" >> "$LOG"
+        # --- nginx-гвард: unix-сокеты REALITY-dest должны существовать и слушаться.
+        # xray ExecStartPre удаляет /dev/shm/XXXX.socket при СВОЁМ рестарте, nginx
+        # продолжает держать unlinked-инод (ядро всё ещё показывает путь в ss -lx!),
+        # а новые dial-ы по этому пути получают ENOENT → REALITY-клиентам EOF.
+        # Пересоздать сокет может только restart nginx (reload конфиг не
+        # пересоздаёт — см. _sb_reload_xray). Критерий: каждый unix:/dev/shm/*.socket
+        # из nginx -T существует (-S) И слушается (ss -lx) → покой; иначе — restart.
+        # Unix-сокетов в конфиге нет (TCP-dest) → тоже покой.
+        # [2027-01-02] история: до 13.12 — безусловный restart после каждого probe;
+        # 13.12-01.2027 — инод-гвард зацикливался (инод читался ДО рестарта nginx,
+        # рестарт пересоздавал сокет → «изменение» на каждом запуске → холостой
+        # restart каждые 15 мин, ~1 сек рвались REALITY-хендшейки на :443;
+        # инцидент RU2 138.124.255.238, 75 холостых рестартов в логе).
+        NGINX_BIN=$(command -v nginx 2>/dev/null || echo /usr/sbin/nginx)
+        SOCKS=$("$NGINX_BIN" -T 2>/dev/null | grep -o 'unix:/dev/shm/[a-zA-Z0-9_.-]*[.]socket' | sort -u | sed 's/^unix://')
+        GUARD_OK=1
+        GUARD_WHY=""
+        for S in $SOCKS; do
+            if [ ! -S "$S" ]; then
+                GUARD_OK=0
+                GUARD_WHY="нет файла сокета $S"
+                break
+            fi
+            if command -v ss >/dev/null 2>&1 && ! ss -lx 2>/dev/null | grep -qF "$S"; then
+                GUARD_OK=0
+                GUARD_WHY="$S не слушается"
+                break
+            fi
+        done
+        if [ -z "$SOCKS" ]; then
+            echo "[$DATE] nginx guard: unix-сокетов в конфиге nginx нет — restart не нужен" >> "$LOG"
+        elif [ "$GUARD_OK" = "1" ]; then
+            echo "[$DATE] nginx guard: сокеты слушаются — restart не нужен" >> "$LOG"
+        else
+            echo "[$DATE] nginx guard: $GUARD_WHY — restart nginx" >> "$LOG"
+            systemctl restart nginx >> "$LOG" 2>&1 \
+                && echo "[$DATE] nginx restart — OK" >> "$LOG" \
+                || echo "[$DATE] nginx restart — FAIL" >> "$LOG"
+        fi
         echo "[$DATE] Smart Balancer probe done (exit 0)" >> "$LOG"
     """)
     _SB_CRON_SCRIPT.write_text(sh_script)
